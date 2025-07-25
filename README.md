@@ -165,6 +165,7 @@ All commands support these global options:
 - `--port, -p <PORT>`: SSH port (default: 22)
 - `--target <TARGET>`: Target triple (default: x86_64-unknown-linux-gnu)
 - `--env, -e <ENV>`: Environment variables to pass to remote cargo commands (can be specified multiple times)
+- `--sync-git`: Copies the .git directory to the target (necessary in case the build runs `git` commands)
 - `--copy-all-artifacts`: Copy all artifacts from target directory (including deps, build, etc.)
 - `--forward, -L <PORT_SPEC>`: Forward ports from remote to local (format: `local_port:remote_port` or just `port`)
 

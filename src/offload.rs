@@ -14,6 +14,7 @@ pub struct CargoOffload {
     remote_dir: String,
     toolchain: Option<String>,
     target: String,
+    sync_git: bool,
     copy_all_artifacts: bool,
     progress_flag: String,
 }
@@ -54,6 +55,7 @@ impl CargoOffload {
             remote_dir,
             toolchain: final_toolchain,
             target,
+            sync_git: cli.sync_git,
             copy_all_artifacts: cli.copy_all_artifacts,
             progress_flag,
         })
@@ -98,10 +100,15 @@ impl CargoOffload {
             .arg(format!("ssh -p {}", self.port))
             .arg(&self.progress_flag)
             .arg("--exclude=target/")
-            .arg("--exclude=.git/")
             .arg("--exclude=*.swp")
             .arg("--exclude=*.tmp")
-            .arg("--exclude=.cargo/")
+            .arg("--exclude=.cargo/");
+
+        if !self.sync_git {
+            rsync_cmd.arg("--exclude=.git/");
+        }
+
+        rsync_cmd
             .arg(".")
             .arg(format!("{}:{}/", self.host, self.remote_dir))
             .stdout(Stdio::inherit())

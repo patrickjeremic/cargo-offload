@@ -33,6 +33,11 @@ pub struct Cli {
     #[arg(short = 'e', long = "env", global = true)]
     env_vars: Vec<String>,
 
+    /// Copies the .git directory to the target
+    /// Might be necessary case the build process executes `git` commands
+    #[arg(long = "sync-git", global = true)]
+    sync_git: bool,
+
     /// Copy all artifacts from target directory (including deps, build, etc.)
     #[arg(long = "copy-all-artifacts", global = true)]
     copy_all_artifacts: bool,
