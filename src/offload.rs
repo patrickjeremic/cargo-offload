@@ -91,6 +91,7 @@ impl CargoOffload {
 
         let mut cmd = self.rsync_base();
         cmd.arg("--delete")
+            .arg("--filter=:- .gitignore")
             .arg("--exclude=target/")
             .arg("--exclude=*.swp")
             .arg("--exclude=*.tmp")
