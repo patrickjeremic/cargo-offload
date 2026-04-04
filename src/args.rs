@@ -3,7 +3,7 @@
 //! These functions operate on string slices with no I/O, making them
 //! straightforward to test.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 /// Extract a `+toolchain` argument from the raw arg list.
 ///

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use log::{debug, info};
 
@@ -17,7 +17,7 @@ use cli::{Cli, Commands};
 use offload::CargoOffload;
 
 /// Verify rsync and ssh are available. Returns the best progress flag for rsync.
-fn check_prerequisites() -> Result<String> {
+fn check_prerequisites() -> Result<Option<String>> {
     let progress_flag = match std::process::Command::new("rsync")
         .arg("--version")
         .output()
@@ -35,11 +35,24 @@ fn check_prerequisites() -> Result<String> {
             {
                 Ok(test) if test.status.success() => {
                     debug!("rsync supports --info=progress2");
-                    "--info=progress2"
+                    Some("--info=progress2".to_string())
                 }
                 _ => {
-                    debug!("rsync does not support --info=progress2, falling back to --progress");
-                    "--progress"
+                    #[cfg(target_os = "macos")]
+                    {
+                        debug!(
+                            "rsync does not support --info=progress2 on macOS, disabling noisy progress output"
+                        );
+                        None
+                    }
+
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        debug!(
+                            "rsync does not support --info=progress2, falling back to --progress"
+                        );
+                        Some("--progress".to_string())
+                    }
                 }
             }
         }
@@ -53,7 +66,7 @@ fn check_prerequisites() -> Result<String> {
         Err(_) => eprintln!("Warning: ssh is not installed or not found in PATH"),
     }
 
-    Ok(progress_flag.to_string())
+    Ok(progress_flag)
 }
 
 fn main() -> Result<()> {

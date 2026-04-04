@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{fs, io};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use log::{debug, info};
 use shell_escape::escape;
 
@@ -19,7 +19,7 @@ pub struct CargoOffload {
     target: String,
     sync_git: bool,
     copy_all_artifacts: bool,
-    progress_flag: String,
+    progress_flag: Option<String>,
 }
 
 impl CargoOffload {
@@ -27,7 +27,11 @@ impl CargoOffload {
     ///
     /// Resolves the SSH host/port, remote directory, target triple, and
     /// toolchain. Fails if no host is configured.
-    pub fn new(cli: &Cli, toolchain: Option<String>, progress_flag: String) -> Result<Self> {
+    pub fn new(
+        cli: &Cli,
+        toolchain: Option<String>,
+        progress_flag: Option<String>,
+    ) -> Result<Self> {
         let (host, port) = Self::parse_host_and_port(cli)?;
         info!("Executing command on {host}:{port}");
 
@@ -345,8 +349,12 @@ impl CargoOffload {
         cmd.arg("-a")
             .arg("--compress")
             .arg("-e")
-            .arg(format!("ssh -p {}", self.port))
-            .arg(&self.progress_flag);
+            .arg(format!("ssh -p {}", self.port));
+
+        if let Some(progress_flag) = &self.progress_flag {
+            cmd.arg(progress_flag);
+        }
+
         cmd
     }
 
