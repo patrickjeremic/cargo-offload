@@ -1,0 +1,244 @@
+//! The errors of a Cargo command, and the exit codes of Cargo and of
+//! `cargo offload`.
+
+use std::{
+    error::Error,
+    fmt::{self, Display, Formatter},
+    io,
+    path::PathBuf,
+    process::ExitStatus,
+};
+
+use offload_core::{KeyError, QuoteError, Repair, Status};
+
+use crate::{
+    local_state::LocalStateError,
+    nix::{NixError, ToolchainRefused},
+    runner::RunError,
+    ssh_session::SessionError,
+    sync::{confirmed::ConfirmedError, snapshot::SnapshotError},
+};
+
+/// `ssh` exits with 255 when the connection fails, and when the remote
+/// command ends by a signal, as after a stop by the remote watchdog.
+const SSH_FAILED: i32 = 255;
+
+/// A Cargo command that did not run to the end of Cargo.
+#[derive(Debug)]
+pub enum CargoError {
+    /// The current folder cannot be read.
+    CurrentDir(io::Error),
+    /// The local state folder or the client ID is not usable.
+    LocalState(LocalStateError),
+    /// The snapshot or its pack failed.
+    Snapshot(SnapshotError),
+    /// The snapshot or its pack failed again after the reset of the tool
+    /// index.
+    SnapshotAfterReset(SnapshotError),
+    /// The record of confirmed snapshots is not usable.
+    Confirmed(ConfirmedError),
+    /// The project has no `flake.nix`, and plain mode does not exist yet.
+    PlainMode,
+    /// `run`, which needs the target sync.
+    RunNotYet,
+    /// A `+toolchain` argument in Nix mode.
+    Toolchain(ToolchainRefused),
+    /// The current folder is not inside the worktree that git reports.
+    OutsideWorktree {
+        current_dir: PathBuf,
+        worktree: PathBuf,
+    },
+    /// The current folder, relative to the worktree, is not valid UTF-8.
+    FolderNotUtf8(PathBuf),
+    /// A Cargo argument cannot go into the remote script.
+    Argument {
+        argument: String,
+        source: QuoteError,
+    },
+    /// A key of the remote layout cannot be derived.
+    Key(KeyError),
+    /// The SSH connection cannot start.
+    Session(SessionError),
+    /// A Nix step failed: the remote system, the evaluation, the state, or
+    /// the copy of the derivation.
+    Nix(NixError),
+    /// The remote call failed outside Cargo.
+    Run(RunError),
+    /// The remote host answered a repair status again after its repair.
+    RepeatedRepair(Repair),
+    /// The remote host answered a repair status that this mode does not
+    /// expect.
+    UnexpectedRepair(Repair),
+    /// `ssh` exited with 255: the connection failed or broke, or the
+    /// remote watchdog stopped the call (D-027).
+    Connection,
+    /// The transport ended by a signal.
+    Signal(ExitStatus),
+}
+
+impl CargoError {
+    /// A call that ended without a status line and with exit code 255 lost
+    /// its connection.
+    pub(super) fn from_run(error: RunError) -> Self {
+        match &error {
+            RunError::Status { exit, .. } if exit.code() == Some(SSH_FAILED) => Self::Connection,
+            _ => Self::Run(error),
+        }
+    }
+
+    /// The exit code of `cargo offload` for this error: 255 when `ssh`
+    /// failed, as `ssh` itself exits, else 1.
+    pub fn exit_code(&self) -> u8 {
+        const SSH_EXIT: u8 = 255;
+        match self {
+            Self::Connection => SSH_EXIT,
+            Self::Session(SessionError::OpenMaster(status))
+                if status.code() == Some(SSH_FAILED) =>
+            {
+                SSH_EXIT
+            }
+            _ => 1,
+        }
+    }
+}
+
+impl Display for CargoError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CurrentDir(_) => f.write_str("cannot read the current folder"),
+            Self::LocalState(error) => error.fmt(f),
+            Self::Snapshot(error) => error.fmt(f),
+            Self::SnapshotAfterReset(error) => {
+                write!(f, "{error}, also after a reset of the snapshot index")
+            }
+            Self::Confirmed(error) => error.fmt(f),
+            Self::PlainMode => f.write_str(
+                "this project has no flake.nix at the top of its git worktree; \
+                 cargo offload supports only Nix mode for now, plain mode with rustup \
+                 is not available yet",
+            ),
+            Self::RunNotYet => f.write_str(
+                "`cargo offload run` builds remotely and runs locally; it arrives with the \
+                 target sync",
+            ),
+            Self::Toolchain(error) => error.fmt(f),
+            Self::OutsideWorktree {
+                current_dir,
+                worktree,
+            } => write!(
+                f,
+                "the current folder {} is not inside the git worktree {}",
+                current_dir.display(),
+                worktree.display()
+            ),
+            Self::FolderNotUtf8(relative) => write!(
+                f,
+                "the current folder {} in the worktree is not valid UTF-8; the remote \
+                 script takes only UTF-8 paths",
+                relative.display()
+            ),
+            Self::Argument { argument, .. } => {
+                write!(
+                    f,
+                    "the Cargo argument {argument:?} cannot go to the remote host"
+                )
+            }
+            Self::Key(error) => error.fmt(f),
+            Self::Session(error) => error.fmt(f),
+            Self::Nix(error) => error.fmt(f),
+            Self::Run(error) => error.fmt(f),
+            Self::RepeatedRepair(repair) => write!(
+                f,
+                "the remote host answered `{}` again after its repair",
+                Status::Repair(*repair).line()
+            ),
+            Self::UnexpectedRepair(repair) => write!(
+                f,
+                "the remote host answered `{}`, which Nix mode does not expect",
+                Status::Repair(*repair).line()
+            ),
+            Self::Connection => {
+                f.write_str("the SSH connection failed or broke (ssh exit code 255)")
+            }
+            Self::Signal(status) => write!(f, "the remote call ended by a signal ({status})"),
+        }
+    }
+}
+
+impl Error for CargoError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::CurrentDir(error) => Some(error),
+            Self::Argument { source, .. } => Some(source),
+            // These display as the inner error, so the chain skips it.
+            Self::LocalState(error) => error.source(),
+            Self::Snapshot(error) | Self::SnapshotAfterReset(error) => error.source(),
+            Self::Confirmed(error) => error.source(),
+            Self::Toolchain(error) => error.source(),
+            Self::Key(error) => error.source(),
+            Self::Session(error) => error.source(),
+            Self::Nix(error) => error.source(),
+            Self::Run(error) => error.source(),
+            Self::PlainMode
+            | Self::RunNotYet
+            | Self::OutsideWorktree { .. }
+            | Self::FolderNotUtf8(_)
+            | Self::RepeatedRepair(_)
+            | Self::UnexpectedRepair(_)
+            | Self::Connection
+            | Self::Signal(_) => None,
+        }
+    }
+}
+
+impl From<LocalStateError> for CargoError {
+    fn from(error: LocalStateError) -> Self {
+        Self::LocalState(error)
+    }
+}
+
+impl From<SnapshotError> for CargoError {
+    fn from(error: SnapshotError) -> Self {
+        Self::Snapshot(error)
+    }
+}
+
+impl From<ConfirmedError> for CargoError {
+    fn from(error: ConfirmedError) -> Self {
+        Self::Confirmed(error)
+    }
+}
+
+impl From<ToolchainRefused> for CargoError {
+    fn from(error: ToolchainRefused) -> Self {
+        Self::Toolchain(error)
+    }
+}
+
+impl From<KeyError> for CargoError {
+    fn from(error: KeyError) -> Self {
+        Self::Key(error)
+    }
+}
+
+impl From<SessionError> for CargoError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+impl From<NixError> for CargoError {
+    fn from(error: NixError) -> Self {
+        Self::Nix(error)
+    }
+}
+
+/// The exit code of Cargo from the exit status of the transport after
+/// `ready`.
+pub(super) fn cargo_exit(status: ExitStatus) -> Result<u8, CargoError> {
+    match status.code() {
+        Some(SSH_FAILED) => Err(CargoError::Connection),
+        Some(code) => Ok(u8::try_from(code).expect("an exit code on Unix is 0 to 255")),
+        None => Err(CargoError::Signal(status)),
+    }
+}

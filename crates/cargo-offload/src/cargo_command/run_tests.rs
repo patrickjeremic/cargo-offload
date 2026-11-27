@@ -15,15 +15,17 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::unix::{ffi::OsStringExt, fs::PermissionsExt, process::CommandExt},
-    process::Stdio,
+    path::PathBuf,
+    process::{Command, Stdio},
     thread,
     time::{Duration, UNIX_EPOCH},
 };
 
-use offload_core::BOOTSTRAP_COMMAND;
+use offload_core::{BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair};
 use tempfile::TempDir;
 
 use super::*;
+use crate::nix::NixError;
 
 const CLIENT: ClientId = ClientId::from_bytes([7; ClientId::LEN]);
 const DRV_A: &str = "/nix/store/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc-nix-shell.drv";
