@@ -204,21 +204,52 @@ fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
     }
 }
 
-/// Takes the workspace lock on descriptor 9 with the first tool the host
-/// has (`docs/transport.md`, section "Workspace lock"). All three call
-/// `flock(2)` on the same open file, so they exclude each other. The lock
-/// tools themselves keep descriptor 9; every other child closes it.
-const LOCK_STEP: &str = r#"if command -v flock >/dev/null 2>&1; then
-  flock 9
-elif command -v lockf >/dev/null 2>&1; then
-  lockf -s 9
-elif command -v perl >/dev/null 2>&1; then
-  perl -MFcntl=:flock -e 'open(my $h, ">&=", 9) or die "$!"; flock($h, LOCK_EX) or die "$!"'
-else
-  echo 'cargo-offload: the remote host has none of flock, lockf, and perl for the workspace lock' >&2
-  exit 1
-fi
-"#;
+/// Locks descriptor `fd` with the first tool the host has
+/// (`docs/transport.md`, section "Workspace lock"). All three call
+/// `flock(2)` on the open file of `fd`, so they exclude each other. The lock
+/// tools themselves keep `fd`; every other child closes it. `lock` names
+/// the lock in the error when the host has none of the tools.
+pub(crate) fn lock_step(fd: u8, lock: &str) -> String {
+    debug_assert!(
+        (3..=9).contains(&fd),
+        "a single-digit descriptor above standard error: `9>&-` and `>&=` take one digit"
+    );
+    debug_assert!(
+        lock.bytes().all(|b| b.is_ascii_lowercase() || b == b' '),
+        "lock names are fixed literals of this crate and go into single quotes"
+    );
+
+    let fd = fd.to_string();
+    let mut text = String::new();
+
+    push_line(&mut text, &["if command -v flock >/dev/null 2>&1; then"]);
+    push_line(&mut text, &["  flock ", &fd]);
+    push_line(&mut text, &["elif command -v lockf >/dev/null 2>&1; then"]);
+    push_line(&mut text, &["  lockf -s ", &fd]);
+
+    push_line(&mut text, &["elif command -v perl >/dev/null 2>&1; then"]);
+    push_line(
+        &mut text,
+        &[
+            "  perl -MFcntl=:flock -e 'open(my $h, \">&=\", ",
+            &fd,
+            ") or die \"$!\"; flock($h, LOCK_EX) or die \"$!\"'",
+        ],
+    );
+
+    push_line(&mut text, &["else"]);
+    push_line(
+        &mut text,
+        &[
+            "  echo 'cargo-offload: the remote host has none of flock, lockf, and perl for the ",
+            lock,
+            " lock' >&2",
+        ],
+    );
+    push_line(&mut text, &["  exit 1"]);
+    push_line(&mut text, &["fi"]);
+    text
+}
 
 /// Counts heartbeat lines from the saved standard input, and stops the
 /// process group of the call at end of file. sshd starts a session without
@@ -324,14 +355,18 @@ impl ScriptBuilder {
 
         // Lock the workspace; every later child closes descriptor 9. The
         // steps run in brace groups with descriptor 9 closed, so their
-        // children close it too.
+        // children close it too. The workspace becomes absolute first, so
+        // the heartbeat file stays the same file after the `cd` to the
+        // work folder, whatever form the caller passes. An empty `CDPATH`
+        // keeps `cd` from searching other folders and from printing.
         push_line(&mut text, &["ws=", self.workspace.as_str()]);
         text.push_str("mkdir -p -- \"$ws\"\n");
+        text.push_str("ws=$(CDPATH= cd -- \"$ws\" && pwd -P)\n");
         push_line(
             &mut text,
             &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""],
         );
-        text.push_str(LOCK_STEP);
+        text.push_str(&lock_step(9, "workspace"));
         push_steps(&mut text, &self.guards, " 9>&-");
 
         // Read the pack; nothing else may write to standard output before

@@ -14,6 +14,7 @@
 //! - [`limits`] holds the agreed time limits of the transport.
 
 pub mod limits;
+mod nix;
 mod remote_script;
 mod shell_word;
 mod ssh_options;
@@ -21,6 +22,7 @@ mod status;
 mod sync;
 mod workspace_key;
 
+pub use nix::{DerivationPathError, NixSteps, StoreDerivation};
 pub use remote_script::{
     BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCommand, ScriptStep, TerminalStyle,
 };

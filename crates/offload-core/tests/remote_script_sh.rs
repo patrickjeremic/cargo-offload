@@ -169,14 +169,22 @@ struct Call {
 
 impl Call {
     fn start(script: &RemoteScript) -> Self {
-        let mut child = Command::new("sh")
+        Self::start_in(script, None)
+    }
+
+    /// Starts the call in `start_dir`, or in the folder of the test runner.
+    fn start_in(script: &RemoteScript, start_dir: Option<&Path>) -> Self {
+        let mut command = Command::new("sh");
+        command
             .arg("-c")
             .arg(BOOTSTRAP_COMMAND)
             .process_group(0)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh runs");
+            .stdout(Stdio::piped());
+        if let Some(dir) = start_dir {
+            command.current_dir(dir);
+        }
+        let mut child = command.spawn().expect("sh runs");
         let mut stdin = child.stdin.take().expect("piped");
         stdin
             .write_all(&script.stdin_prefix())
@@ -253,9 +261,23 @@ struct EchoCall {
     ping: PathBuf,
 }
 
+/// How the script names its workspace and work folder.
+#[derive(Clone, Copy)]
+enum Paths {
+    /// Absolute paths.
+    Absolute,
+    /// Paths relative to the start folder of the call, the test root, as a
+    /// relative path on the remote host is relative to the home folder.
+    Relative,
+}
+
 impl EchoCall {
     /// Starts the call; each watchdog tick exits with `tick_exit`.
     fn start(tick_exit: u8) -> Self {
+        Self::start_in(tick_exit, Paths::Absolute)
+    }
+
+    fn start_in(tick_exit: u8, paths: Paths) -> Self {
         let fixture = Fixture::new();
         let ticks = fixture.ticks_with_exit("ticks", tick_exit);
         let ping = fixture.fifo("ping");
@@ -263,7 +285,15 @@ impl EchoCall {
             r#"echo started; exec 4<>"$1"; while IFS= read -r line <&4; do echo "$line"; done"#,
             &[ping.as_path()],
         );
-        let mut call = Call::start(&fixture.script(command, &ticks));
+        let mut call = match paths {
+            Paths::Absolute => Call::start(&fixture.script(command, &ticks)),
+            Paths::Relative => {
+                let script = RemoteScript::builder(word("work space's"), word("src"), command)
+                    .watchdog_tick(ticks.command())
+                    .build();
+                Call::start_in(&script, Some(&fixture.root))
+            }
+        };
         assert_eq!(call.read_line(), "cargo-offload ready\n");
         assert_eq!(call.read_line(), "started\n");
         Self {
@@ -340,6 +370,27 @@ fn heartbeats_keep_the_watchdog_quiet() {
         echo.ticks.pass();
     }
     echo.reach_tick_while_alive(7);
+    drop(echo.call.stdin.take());
+    assert_stopped_by_sigterm(echo.call);
+}
+
+/// A workspace and a work folder relative to the start folder stay valid
+/// after the script changes to the work folder: the call reaches `ready`,
+/// the watcher counts heartbeats in the workspace, and the watchdog reads
+/// that count, so one heartbeat buys one more tick.
+#[test]
+fn relative_workspace_keeps_the_heartbeat_after_the_cd() {
+    let mut echo = EchoCall::start_in(0, Paths::Relative);
+    echo.call.stdin().write_all(b"\n").expect("heartbeat");
+    println!("step: wait until the watcher counted the heartbeat");
+    while echo.fixture.heartbeat_count() < 1 {
+        thread::yield_now();
+    }
+    for tick in 1..=4 {
+        echo.reach_tick_while_alive(tick);
+        echo.ticks.pass();
+    }
+    echo.reach_tick_while_alive(5);
     drop(echo.call.stdin.take());
     assert_stopped_by_sigterm(echo.call);
 }
