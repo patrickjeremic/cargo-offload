@@ -1,0 +1,110 @@
+use clap::{CommandFactory, Parser};
+
+use super::*;
+
+fn parse(args: &[&str]) -> Result<OffloadArgs, clap::Error> {
+    let argv = ["cargo-offload", "offload"].iter().chain(args);
+    CargoCli::try_parse_from(argv).map(|CargoCli::Offload(args)| args)
+}
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn clap_definition_is_valid() {
+    CargoCli::command().debug_assert();
+}
+
+#[test]
+fn passes_cargo_arguments_through_verbatim() {
+    let args = parse(&[
+        "--host",
+        "box",
+        "test",
+        "-p",
+        "x",
+        "--release",
+        "--",
+        "--nocapture",
+        "--host",
+        "gc",
+    ])
+    .unwrap();
+    assert_eq!(args.host.as_deref(), Some("box"));
+    assert_eq!(
+        args.command,
+        Command::Cargo(os(&[
+            "test",
+            "-p",
+            "x",
+            "--release",
+            "--",
+            "--nocapture",
+            "--host",
+            "gc"
+        ]))
+    );
+}
+
+#[test]
+fn parses_host_with_equals_sign() {
+    let args = parse(&["--host=box", "build"]).unwrap();
+    assert_eq!(args.host.as_deref(), Some("box"));
+    assert_eq!(args.command, Command::Cargo(os(&["build"])));
+}
+
+#[test]
+fn parses_reserved_subcommands() {
+    assert_eq!(parse(&["--host", "h", "gc"]).unwrap().command, Command::Gc);
+    assert_eq!(
+        parse(&["--host", "h", "doctor"]).unwrap().command,
+        Command::Doctor
+    );
+}
+
+#[test]
+fn requires_a_subcommand() {
+    assert!(parse(&["--host", "h"]).is_err());
+}
+
+#[test]
+fn requires_offload_as_first_argument() {
+    assert!(CargoCli::try_parse_from(["cargo-offload", "build"]).is_err());
+}
+
+#[test]
+fn resolves_host_and_command() {
+    let invocation = parse(&["--host", "user@box", "check"])
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        invocation,
+        Invocation {
+            host: Host("user@box".to_owned()),
+            command: Command::Cargo(os(&["check"])),
+        }
+    );
+}
+
+#[test]
+fn missing_host_is_an_error() {
+    let args = OffloadArgs {
+        host: None,
+        command: Command::Gc,
+    };
+    assert_eq!(args.resolve(), Err(CliError::MissingHost));
+}
+
+#[test]
+fn rejects_empty_host_and_option_like_host() {
+    assert_eq!(
+        Host::parse(String::new()),
+        Err(CliError::InvalidHost(String::new()))
+    );
+    assert_eq!(
+        Host::parse("-oProxyCommand=x".to_owned()),
+        Err(CliError::InvalidHost("-oProxyCommand=x".to_owned()))
+    );
+}

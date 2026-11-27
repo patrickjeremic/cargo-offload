@@ -64,7 +64,7 @@ Target workflow: agent-orchestration
   Depends on: none
   Parallel: no - design slice; it runs first and alone.
 
-- [ ] Slice 2: Workspace skeleton and core crate
+- [x] Slice 2: Workspace skeleton and core crate
   Goal: Add `crates/offload-core` and `crates/cargo-offload` next to the old root package.
   Acceptance: The root `Cargo.toml` becomes a workspace with members `crates/*`, and the old package still builds. `cargo-offload` parses `cargo offload <args>`, `--host`, and `CARGO_OFFLOAD_HOST` with clap derive. `offload-core` has the argument quoting for the remote script and the workspace key derivation, with unit tests. `rust-toolchain.toml` pins the latest stable release with `clippy` and `rust-src`.
   Verification: `nix develop -c cargo nextest run -p offload-core`; `nix develop -c cargo build -p cargo-offload`.
@@ -81,7 +81,7 @@ Target workflow: agent-orchestration
 - [ ] Slice 4 (Track A): Git snapshot and thin pack sync
   Goal: Sync the working tree as described in `docs/sync.md`.
   Acceptance: The snapshot uses one tool object folder in the common git dir (`git rev-parse --git-common-dir`), shared by all worktrees, and one tool index for each worktree. The record of confirmed snapshots is shared by all worktrees of the repository. The user repository stays unchanged. The remote host keeps one bare repository for each repository and one work tree, index, and ref for each worktree (D-019). The pack uses a helper commit with one parent for each confirmed snapshot of the repository, so changed files go as deltas. The pack goes on the standard input of the Cargo call. The remote script applies it with `git read-tree --reset -u` and the index of the worktree, under the workspace lock, and never with `git reset --hard`. It then runs `git gc --auto` in the shared repository. `stale tree` causes one full pack and one repeat. A second `stale tree` is an error. The LFS filter is off for the snapshot. Each call updates `last-use`.
-  Verification: Shell tests with a local `sh` remote in temporary folders: an unchanged file keeps its file time; a deleted file is removed; a missing base gives `stale tree`, then success; the first sync of a second worktree sends only the objects that differ from the first worktree; two worktrees sync at the same time without a failure.
+  Verification: Shell tests with a local `sh` remote in temporary folders: an unchanged file keeps its file time; a deleted file is removed; a missing base gives `stale tree`, then success; the first sync of a second worktree sends only the objects that differ from the first worktree; two worktrees sync at the same time without a failure; after a snapshot with staged, unstaged, renamed, deleted, and untracked changes, the refs, the index, and the object store of the user repository are unchanged (compare `git for-each-ref`, `git ls-files -s`, and the object folder before and after).
   Depends on: Slice 3
   Parallel: yes - touches only the sync modules; Track B touches only the environment modules.
 

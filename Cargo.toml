@@ -1,5 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.dependencies]
+# Command line
+clap = { version = "4.5", features = ["derive", "env"] }
+
+# Hashing
+sha2 = "0.10"
+
+# Old tool. The new tool replaces this package and `src/`. Its name
+# differs from the new `crates/cargo-offload` package, because package names
+# are unique in a workspace.
 [package]
-name = "cargo-offload"
+name = "cargo-offload-legacy"
 version = "0.1.0"
 edition = "2024"
 

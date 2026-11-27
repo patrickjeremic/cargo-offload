@@ -1,0 +1,14 @@
+[package]
+name = "cargo-offload"
+version = "0.1.0"
+edition = "2024"
+description = "Run Cargo on a remote host and continue locally."
+license = "MIT"
+
+[[bin]]
+name = "cargo-offload"
+path = "src/main.rs"
+
+[dependencies]
+# Command line
+clap.workspace = true

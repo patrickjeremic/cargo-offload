@@ -77,6 +77,7 @@
           default = pkgs.mkShell {
             buildInputs = [
               rustToolchain
+              pkgs.cargo-nextest
               pkgs.rsync
               pkgs.openssh
             ];

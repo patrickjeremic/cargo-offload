@@ -33,6 +33,9 @@ Then it runs `git add -A`, `git write-tree`, and `git commit-tree`.
 
 - The index persists between calls. git hashes only the files with changed file status, so the cost is close to `git status`.
 - New objects go to the folder of the tool. The refs, the index, and the object store of the user stay unchanged.
+- The client runs only git commands that write no ref: `add`, `write-tree`, `commit-tree`, `pack-objects`, and read-only commands. `GIT_OBJECT_DIRECTORY` redirects objects only. A command such as `update-ref` or `commit` still writes into the refs of the user repository. The client keeps snapshot IDs in its own state file.
+- The client sets the git variables for each child process only, never in its own environment.
+- The snapshot reads the files on disk. Staged and unstaged changes, staged renames, unstaged deletions, and untracked files that git does not ignore are all part of it. The staging area of the user stays unchanged.
 - The snapshot turns the Git LFS filter off, so the remote host receives the file content and not the LFS pointers.
 
 Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. The user object store kept 26 files before and after, and `git status` stayed clean.
