@@ -18,6 +18,7 @@ mod remote_script;
 mod shell_word;
 mod ssh_options;
 mod status;
+mod sync;
 mod workspace_key;
 
 pub use remote_script::{
@@ -26,4 +27,5 @@ pub use remote_script::{
 pub use shell_word::{QuoteError, ShellWord};
 pub use ssh_options::{ControlDir, ControlDirError, ControlDirProblem, SshCall, SshOptions};
 pub use status::{Repair, Status, StatusError};
+pub use sync::{CommitId, CommitIdError, SourceSync, SyncPlan};
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};
