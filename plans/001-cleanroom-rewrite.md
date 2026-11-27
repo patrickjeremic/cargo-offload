@@ -113,11 +113,18 @@ Target workflow: agent-orchestration
   Depends on: Slice 4, Slice 6
   Parallel: no - join gate of Track A and Track B.
 
+- [ ] Slice 8b: Dev shell build in parallel with the source upload
+  Goal: A new dev shell builds on the remote host while the sources upload, with short phase lines (D-034).
+  Acceptance: After `stale env` and `nix copy --derivation`, the repeated call starts the dev shell build in the background under the dev shell lock before the pack read, and the after-pack step waits for it and fails the call with the build's exit code when the build fails. A call that finds the profile starts nothing. The remote script prints phase lines on standard error: that the dev shell builds on this host while the sources upload (the first time for this dev shell), and that it is ready, with the elapsed time. The client prints one line when it sends the recipe. No Nix log format is parsed. The background build closes descriptors 8 and 9 and stops when the call stops before `ready`.
+  Verification: Shell tests with the local `sh` transport and a fake `nix` that blocks on a FIFO: the pack is read while the build still runs; Cargo starts only after both; a failing build fails the call; two calls build once; the phase lines appear on standard error and the status line stays first on standard output. Manual on `hetzner` with a scratch flake project whose dev shell is new to the host: the phase lines, and a total time close to the longer one of the upload and the build.
+  Depends on: Slice 8
+  Parallel: no - changes the Nix steps and the remote script that the next slices use.
+
 - [ ] Slice 9: Same paths
   Goal: The remote Cargo sees the local `CARGO_HOME` path and the local worktree path, as described in `docs/target-sync.md` (D-026).
   Acceptance: The client sends both absolute paths. On Linux with unprivileged user namespaces, the script runs Cargo in a mount namespace with a `tmpfs` root and `pivot_root`, with `~/.cache/cargo-offload/cargo-home` at the local `CARGO_HOME` path and the remote work tree at the local worktree path. It never writes to the real filesystem at those paths. Otherwise it sets `CARGO_HOME` to the local path when the remote user can use it, without mirroring the work tree. Otherwise it runs Cargo with its normal `CARGO_HOME`, and the client prints one warning for each host that names the reason. Any failed namespace step selects the next method; an exit trap removes temporary folders. The core crate selects the method from facts that the script reports.
   Verification: Core tests for the method selection. Manual calls against `hetzner` for a worktree under `/home`, one under `/tmp`, and a path with a missing top-level folder: inside the namespace, `pwd` and `CARGO_HOME` show the local paths, and the real filesystem of the host is unchanged.
-  Depends on: Slice 8
+  Depends on: Slice 8b
   Parallel: no - extends the end-to-end command.
 
 - [ ] Slice 10: Target sync and local run
@@ -182,3 +189,4 @@ Target workflow: agent-orchestration
 - Cross-system use (D-025). Gate: test on a macOS client whether a synced `target/<triple>/` stays `Fresh` before this ships.
 - A first path method that uses `profile.trim-paths` when a project turns it on and Cargo removes absolute paths from fingerprints (rust-lang/cargo#17556).
 - An include list for ignored files that a build needs.
+- Opt-in push of the local dev shell closure for fast upload links (D-035).

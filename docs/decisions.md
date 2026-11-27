@@ -198,6 +198,22 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: The check gives a clear early error. The `--` also protects a call path that does not use the checked host type.
 - Owning architecture section: [SSH session](transport.md#ssh-session)
 
+**D-034 - The server builds the dev shell while the sources upload**
+- Status: Accepted
+- Decision: The client sends only the dev shell recipe (`nix copy --derivation`). The remote host downloads cached paths and builds the rest itself. The remote script starts the dev shell build in the background before it reads the source pack, so the build and the upload run at the same time; Cargo starts when both are done. The remote script prints short phase lines on standard error. The tool parses no Nix log format.
+- Alternatives considered: Push the built closure of the laptop by default. Show progress from the internal JSON log format of Nix. Show the full Nix build logs.
+- Rationale: User: "usually upload is super bad, so the more the server can just download and build the faster it will probably be in the end? We should rather use the time (while the server builds the dev shell) to upload the repo and stuff? So we can parallelize it." Upload speeds are "quite capped (5-20mbits)". On progress output: "lets keep it simple for now without internal formats or nix parsing".
+- Consequences/constraints: The waiting time on a new host is the longer one of the upload and the build, not their sum. The Nix store of the host is shared, so a package such as mbx builds once for each host and pin.
+- Owning architecture section: [Realisation on the remote host](environment.md#realisation-on-the-remote-host)
+
+**D-035 - Opt-in push of the local dev shell closure**
+- Status: Deferred follow-up
+- Decision: A later opt-in setting pushes the dev shell closure that the laptop already has (`nix copy --substitute-on-destination`), for users with a fast upload link.
+- Alternatives considered: No push option.
+- Rationale: The user chose the server-side build as default (D-034) and asked for the push as an addition.
+- Consequences/constraints: The default stays D-034. The push applies only on the same system.
+- Owning architecture section: [Realisation on the remote host](environment.md#realisation-on-the-remote-host)
+
 ## Workflow
 
 **D-018 - Check every commit with dlint**
