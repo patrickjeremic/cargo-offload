@@ -67,3 +67,21 @@ fn default_watchdog_tick_waits_the_agreed_interval() {
         "D-027: one watchdog tick is 15 s"
     );
 }
+
+/// The workspace lock text from before the generator took a descriptor.
+#[test]
+fn workspace_lock_step_keeps_its_text() {
+    let expected = r#"if command -v flock >/dev/null 2>&1; then
+  flock 9
+elif command -v lockf >/dev/null 2>&1; then
+  lockf -s 9
+elif command -v perl >/dev/null 2>&1; then
+  perl -MFcntl=:flock -e 'open(my $h, ">&=", 9) or die "$!"; flock($h, LOCK_EX) or die "$!"'
+else
+  echo 'cargo-offload: the remote host has none of flock, lockf, and perl for the workspace lock' >&2
+  exit 1
+fi
+"#;
+    assert_eq!(lock_step(9, "workspace"), expected);
+    assert!(builder().build().as_str().contains(expected));
+}

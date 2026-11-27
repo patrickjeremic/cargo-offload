@@ -44,3 +44,16 @@ fn sh_reads_quoted_words_back_unchanged() {
         assert_eq!(sh_round_trip(value), value, "round trip of {value:?}");
     }
 }
+
+#[test]
+fn sh_reads_a_home_path_as_the_same_path_after_cd() {
+    let word = ShellWord::home_path(".cache/it's $x").expect("relative path");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("cd /; printf %s {word}"))
+        .env("HOME", "/home/some one")
+        .output()
+        .expect("sh runs");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"/home/some one/.cache/it's $x");
+}

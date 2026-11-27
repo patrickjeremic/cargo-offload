@@ -43,3 +43,19 @@ fn quotes_utf8_os_string() {
     let word = ShellWord::quote_os(OsStr::new("--release")).unwrap();
     assert_eq!(word.as_str(), "'--release'");
 }
+
+#[test]
+fn home_path_anchors_the_quoted_path_at_home() {
+    let word = ShellWord::home_path(".cache/it's").unwrap();
+    assert_eq!(word.as_str(), r#""$HOME"/'.cache/it'\''s'"#);
+}
+
+#[test]
+fn home_path_rejects_an_empty_absolute_or_nul_path() {
+    assert_eq!(ShellWord::home_path(""), Err(QuoteError::EmptyHomePath));
+    assert_eq!(
+        ShellWord::home_path("/home/me/.cache"),
+        Err(QuoteError::AbsoluteHomePath)
+    );
+    assert_eq!(ShellWord::home_path("a\0b"), Err(QuoteError::Nul));
+}

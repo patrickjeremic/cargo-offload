@@ -16,8 +16,9 @@ use std::{
 ///
 /// The text is a single shell word that `sh` reads back as exactly the
 /// original string: empty strings, spaces, newlines, `$`, backslashes,
-/// single quotes, and non-ASCII text included. No argument goes into the
-/// remote script text except through this type.
+/// single quotes, and non-ASCII text included. A word from
+/// [`ShellWord::home_path`] reads back as that path under `$HOME`. No
+/// argument goes into the remote script text except through this type.
 ///
 /// ```
 /// use offload_core::ShellWord;
@@ -73,6 +74,38 @@ impl ShellWord {
         Self::quote(value)
     }
 
+    /// A path relative to the home folder of the remote user, as one word
+    /// that `sh` reads back as `$HOME/<rel>`: `"$HOME"/'<rel>'`, with `rel`
+    /// quoted as in [`ShellWord::quote`].
+    ///
+    /// The word names the same file after any `cd` of the script, so this
+    /// is the form for every remote path under the home folder.
+    ///
+    /// ```
+    /// use offload_core::ShellWord;
+    ///
+    /// let word = ShellWord::home_path(".cache/cargo-offload")?;
+    /// assert_eq!(word.as_str(), r#""$HOME"/'.cache/cargo-offload'"#);
+    /// assert!(ShellWord::home_path("/etc").is_err());
+    /// # Ok::<(), offload_core::QuoteError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`QuoteError::EmptyHomePath`] when `rel` is empty,
+    /// [`QuoteError::AbsoluteHomePath`] when it starts with `/`, and
+    /// [`QuoteError::Nul`] as in [`ShellWord::quote`].
+    pub fn home_path(rel: &str) -> Result<Self, QuoteError> {
+        if rel.is_empty() {
+            return Err(QuoteError::EmptyHomePath);
+        }
+        if rel.starts_with('/') {
+            return Err(QuoteError::AbsoluteHomePath);
+        }
+        let rel = Self::quote(rel)?;
+        Ok(Self(format!("\"$HOME\"/{}", rel.0)))
+    }
+
     /// The quoted text, ready to go into the script.
     #[inline]
     #[must_use]
@@ -94,6 +127,11 @@ pub enum QuoteError {
     Nul,
     /// The value is not valid UTF-8.
     NotUtf8,
+    /// A path under the home folder is empty, so it would name the home
+    /// folder itself.
+    EmptyHomePath,
+    /// A path under the home folder is absolute.
+    AbsoluteHomePath,
 }
 
 impl Display for QuoteError {
@@ -101,6 +139,8 @@ impl Display for QuoteError {
         match self {
             Self::Nul => f.write_str("argument contains a NUL byte"),
             Self::NotUtf8 => f.write_str("argument is not valid UTF-8"),
+            Self::EmptyHomePath => f.write_str("a path under the home folder is empty"),
+            Self::AbsoluteHomePath => f.write_str("a path under the home folder must be relative"),
         }
     }
 }

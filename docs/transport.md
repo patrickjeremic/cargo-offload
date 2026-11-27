@@ -47,6 +47,7 @@ The script runs these steps in this order:
 9. Watchdog: stop the call when the heartbeat stops (D-027).
 
 - The guards and the after-pack steps run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
+- The script makes the workspace path absolute right after it creates the folder, with `ws=$(CDPATH= cd -- "$ws" && pwd -P)`. The lock file and the heartbeat file then stay the same files after the change to the work folder. The client can therefore pass the workspace relative to the home folder. On `hetzner` on 2026-11-27, a relative workspace without this rule stopped each call before `ready` with `heartbeats: No such file or directory`.
 - Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9.
 - A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
 - The watcher and the watchdog stop the prefix and the command together.

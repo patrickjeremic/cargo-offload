@@ -8,6 +8,11 @@ mod cli;
 mod local_state;
 #[allow(
     dead_code,
+    reason = "the Cargo commands enter Nix mode once they are wired"
+)]
+mod nix;
+#[allow(
+    dead_code,
     reason = "the Cargo commands use the transport once a remote workspace exists"
 )]
 mod runner;
