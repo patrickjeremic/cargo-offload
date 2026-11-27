@@ -78,7 +78,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 2
   Parallel: no - Track A and Track B both need the runner.
 
-- [ ] Slice 4 (Track A): Git snapshot and thin pack sync
+- [x] Slice 4 (Track A): Git snapshot and thin pack sync
   Goal: Sync the working tree as described in `docs/sync.md`.
   Acceptance: The snapshot uses one tool object folder in the common git dir (`git rev-parse --git-common-dir`), shared by all worktrees, and one tool index for each worktree. The record of confirmed snapshots is shared by all worktrees of the repository. The user repository stays unchanged. The remote host keeps one bare repository for each repository and one work tree, index, and ref for each worktree (D-019). The pack uses a helper commit with one parent for each confirmed snapshot of the repository, so changed files go as deltas. The pack goes on the standard input of the Cargo call. The remote script applies it with `git read-tree --reset -u` and the index of the worktree, under the workspace lock, and never with `git reset --hard`. It then runs `git gc --auto` in the shared repository. `stale tree` causes one full pack and one repeat. A second `stale tree` is an error. The LFS filter is off for the snapshot. Each call updates `last-use`.
   Verification: Shell tests with a local `sh` remote in temporary folders: an unchanged file keeps its file time; a deleted file is removed; a missing base gives `stale tree`, then success; the first sync of a second worktree sends only the objects that differ from the first worktree; two worktrees sync at the same time without a failure; after a snapshot with staged, unstaged, renamed, deleted, and untracked changes, the refs, the index, and the object store of the user repository are unchanged (compare `git for-each-ref`, `git ls-files -s`, and the object folder before and after).
@@ -87,7 +87,7 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 5 (Track C): Submodules and path dependencies outside the repository
   Goal: Sync inputs that the plain snapshot does not contain.
-  Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout.
+  Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout. The snapshot takes the raw file content with no git attributes applied, so no clean filter (for example git-crypt) and no line-ending conversion changes what the remote host builds.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
   Depends on: Slice 10
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
@@ -108,7 +108,7 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 8: End-to-end Cargo command (join gate)
   Goal: `cargo offload <cargo args>` runs Cargo in the remote work tree in Nix mode and returns its output and exit code.
-  Acceptance: The binary drops its placeholder for Cargo commands. The client resolves the git dirs and the worktree, derives the repository and worktree keys from the `ClientId`, takes the snapshot, finds the dev shell derivation with the parallel check of D-021, and runs the script through the runner with the pack and the environment step, in the remote layout of `docs/architecture.md`. It repairs `stale tree` with a full pack and `stale env` with `nix copy --derivation`, one repeat each, and records the confirmed snapshot and derivation only after `ready`. A project without `flake.nix` stops with a clear error until plain mode exists. `gc` and `doctor` keep a clear error until their slice.
+  Acceptance: The binary drops its placeholder for Cargo commands. The client resolves the git dirs and the worktree, derives the repository and worktree keys from the `ClientId`, takes the snapshot, finds the dev shell derivation with the parallel check of D-021, and runs the script through the runner with the pack and the environment step, in the remote layout of `docs/architecture.md`. It repairs `stale tree` with a full pack and `stale env` with `nix copy --derivation`, one repeat each, and records the confirmed snapshot and derivation only after `ready`. When `write-tree` or `pack-objects` fails because `git gc` of the user removed an object that the tool index names, the client resets the tool index and the confirmed record of the host and sends one full pack. A project without `flake.nix` stops with a clear error until plain mode exists. `gc` and `doctor` keep a clear error until their slice.
   Verification: Shell tests end to end with the local `sh` transport. A manual run against `hetzner` in this repository: `cargo offload test` runs the tests remotely and passes the exit code through; a second run after a one-line edit sends a small pack; an edit of `flake.nix` that changes the dev shell restarts the call with the new derivation.
   Depends on: Slice 4, Slice 6
   Parallel: no - join gate of Track A and Track B.
@@ -136,7 +136,7 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 12: `gc` and `doctor`
   Goal: Remote housekeeping and diagnosis.
-  Acceptance: `cargo offload gc` lists and deletes remote workspaces with `last-use` older than 30 days (D-014). It deletes environment profiles that no workspace used for 30 days, and prunes the objects of each shared repository that no remaining worktree ref reaches. Pruning holds the repository lock, so it never runs during a sync. `cargo offload doctor` checks the connection, the remote system, git, rsync, and Nix or rustup, and names each missing tool. It reports the path method of the host. It warns when the agent that remote Cargo sees differs from the forwarded agent (D-022), and when the path method is not the namespace while the dev shell uses mbx and the local `target/` is not mbx-managed (D-026).
+  Acceptance: `cargo offload gc` lists and deletes remote workspaces with `last-use` older than 30 days (D-014). It deletes environment profiles that no workspace used for 30 days, and prunes the objects of each shared repository that no remaining worktree ref reaches. Syncs take the repository lock shared and pruning takes it exclusive, so pruning never runs during a sync; the shared mode needs a portable primitive (macOS `lockf -s` means silent, not shared). `cargo offload doctor` checks the connection, the remote system, git, rsync, and Nix or rustup, and names each missing tool. It reports the path method of the host. It warns when the agent that remote Cargo sees differs from the forwarded agent (D-022), and when the path method is not the namespace while the dev shell uses mbx and the local `target/` is not mbx-managed (D-026).
   Verification: Shell tests with a local `sh` remote and workspaces with set file times. A manual `doctor` against the test host.
   Depends on: Slice 11
   Parallel: no - small slice at the end of the chain.
