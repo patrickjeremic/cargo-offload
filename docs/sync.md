@@ -1,0 +1,121 @@
+# Source sync
+
+The tool syncs the sources as git snapshots (D-009).
+
+## Requirements
+
+1. The remote work tree holds exactly the files that git tracks or would add. It holds no ignored file.
+2. The sync never rewrites an unchanged file. Cargo decides a rebuild from file times.
+3. Deletions and renames reach the remote host.
+4. A sync without changes costs almost nothing.
+5. Ignored files, for example `.env`, never leave the local machine.
+
+## Snapshot
+
+The tool keeps its own git state in two places, so that all worktrees of a repository share the objects (D-019):
+
+| State | Place | Shared by |
+|---|---|---|
+| Object folder | `<common git dir>/cargo-offload/objects` | All worktrees of the repository |
+| Index | `<git dir>/cargo-offload/index` | One worktree |
+
+`<common git dir>` is the folder that `git rev-parse --git-common-dir` prints. `<git dir>` is the folder that `git rev-parse --git-dir` prints.
+
+For each snapshot, the tool runs git with these variables:
+
+| Variable | Value |
+|---|---|
+| `GIT_INDEX_FILE` | `<git dir>/cargo-offload/index` |
+| `GIT_OBJECT_DIRECTORY` | `<common git dir>/cargo-offload/objects` |
+| `GIT_ALTERNATE_OBJECT_DIRECTORIES` | the object folder of the user repository |
+
+Then it runs `git add -A`, `git write-tree`, and `git commit-tree`.
+
+- The index persists between calls. git hashes only the files with changed file status, so the cost is close to `git status`.
+- New objects go to the folder of the tool. The refs, the index, and the object store of the user stay unchanged.
+- The snapshot turns the Git LFS filter off, so the remote host receives the file content and not the LFS pointers.
+
+Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. The user object store kept 26 files before and after, and `git status` stayed clean.
+
+## Transfer
+
+- The tool sends a delta pack of the objects that the remote host does not have. The pack excludes every snapshot that the remote host confirmed for any worktree of the repository (D-019).
+- The client writes a helper commit `git commit-tree <new tree> -p <confirmed 1> -p <confirmed 2> ...` in its own object folder, with one parent for each confirmed snapshot. It then runs `git pack-objects --revs --thin --stdout` with the input lines `<new>`, `<helper>`, and `^<confirmed>` for each confirmed snapshot.
+- The parent edges let git send changed files as deltas against the remote objects. No ref points to the helper commit, so a prune removes it.
+- The first sync of a new worktree therefore sends only the changes against the other worktrees, also when they are on other branches.
+- Without any confirmed snapshot of the repository, the tool sends a full pack.
+- The pack goes on the standard input of the Cargo call. See [Round trips](transport.md#round-trips).
+
+Measured on 2026-11-27, first sync of a second worktree, pack bytes:
+
+| Repository and difference to worktree 1 | Full pack | `^<confirmed>^{tree}` | Helper commit |
+|---|---|---|---|
+| This repository, 3 files edited | 17,502 | 6,097 | 578 |
+| ripgrep, 3 files edited | 692,123 | 11,217 | 674 |
+| ripgrep, tree of `HEAD~20` | 675,667 | 244,973 | 8,312 |
+| tokio, 3 files edited | 1,568,422 | 7,576 | 548 |
+| tokio, tree of `HEAD~200` | 1,468,555 | 1,019,960 | 127,351 |
+
+Both reduced packs applied correctly into the shared bare repository on `hetzner`, in 104 to 112 ms.
+
+## Apply on the remote host
+
+The remote host keeps one bare repository for each repository, `repos/<repository key>/repo.git`. Each worktree has its own work tree, index, and ref. See [Remote layout](architecture.md#remote-layout).
+
+The remote script indexes the pack into the shared `repo.git` and updates `refs/offload/<worktree key>`. Then it runs `git read-tree --reset -u <snapshot>` with `GIT_INDEX_FILE` set to the index of that worktree and `GIT_WORK_TREE` set to its work tree.
+
+- `read-tree --reset -u` writes only the files with changed content. Unchanged files keep their file times and inodes, so Cargo does not rebuild them.
+- It deletes the files that the snapshot removed and restores tracked files that changed on the remote host. Untracked files, for example `target/`, stay.
+- It touches no shared ref. `git reset --hard` is rejected: it updates `HEAD` and `ORIG_HEAD` of the shared repository, so parallel worktrees fail.
+- Applying needs no repository lock. `index-pack` and `update-ref` on separate refs are safe in parallel.
+- Each sync adds one pack file. The remote script runs `git gc --auto` in `repo.git` after the apply, with the built-in thresholds of git: a repack above 50 pack files, and removal of unreachable objects after 2 weeks (D-024). The 2 weeks keep a pack safe until its ref update in a parallel sync.
+- git hashes the content, so an edit that keeps the size and the file time still syncs.
+
+Measured on `hetzner` on 2026-11-27, two worktrees applying at the same time, 20 rounds each:
+
+| Update step | Failed rounds |
+|---|---|
+| `git reset --hard` in a shared bare repository | 10 of 20 and 12 of 20: `cannot lock ref 'HEAD'` or `'ORIG_HEAD'` |
+| `git read-tree --reset -u` with an index for each worktree | 0 of 20 |
+| One `git worktree` for each workspace | 0 of 20 |
+
+## Confirmed state
+
+The client records, for each host and repository, the last snapshot that the remote host confirmed for each worktree. The number of exclusion lines of a pack is therefore at most the number of worktrees.
+
+- Each call names the snapshots that it assumes. The remote script checks that `repo.git` has each of them.
+- When it does not, the script answers `stale tree`. The client then sends a full pack and repeats the call once.
+- A full pack has no prerequisite. A second `stale tree` is therefore an error and not a retry. This bound follows from the protocol, not from a tunable limit.
+
+## Inputs outside the snapshot
+
+- Submodules: `git add` stores only a commit pointer. The tool snapshots each submodule and joins the trees.
+- Path dependencies outside the repository: the tool finds them with `cargo metadata`. It syncs them with the same relative layout.
+
+## Object growth
+
+The commits have no parent. After a prune, the local object folder and `repo.git` keep only the objects of the last confirmed snapshot of each worktree. Pruning holds the repository lock, so it never runs during a sync.
+
+A pack against a commit without a shared history must exclude the tree of that commit, not only the commit:
+
+- `^<confirmed>` alone excludes nothing. git marks the trees of an excluded commit as known only when that commit is a parent of a sent commit. The pack then holds the full tree.
+- `^<confirmed>^{tree}` marks all objects of the confirmed tree as known. The pack then holds only the new commit, the changed trees, and the changed blobs.
+- The changed blobs go as whole objects and not as deltas. git uses delta bases from the remote side only along a parent edge, so `--thin` has no effect here.
+
+Measured on 2026-11-27, with a scratch copy of this repository (13 files). `c1` and `c2` have no parent. `c2` is the tree of `c1` with one change:
+
+| Change in `c2` | Full pack of `c2` | `c2 ^c1`, `--thin` | `c2 ^c1^{tree}` | Same change with `c1` as parent, `--thin` |
+|---|---|---|---|---|
+| One line added to `src/main.rs` (7,687 bytes) | 17,489 bytes | 17,489 bytes | 2,688 bytes, 4 objects | 336 bytes |
+| One byte changed in `Cargo.lock` (12,516 bytes) | | 17,482 bytes | 3,677 bytes | 271 bytes |
+| One new file `src/new.rs` | | 17,531 bytes | 657 bytes | |
+
+Remote apply on `hetzner` (git 2.56.1), 2026-11-27:
+
+- A bare `repo.git` with only `c1` received the 2,688-byte pack through `git index-pack --stdin --fix-thin`. `git fsck --no-dangling` reported no problem, and `git reset --hard` wrote the change.
+
+A delta pack is possible without a parent chain. The client writes a temporary helper commit `git commit-tree <new tree> -p <confirmed>` in its own object folder. It then packs `<new>`, `<helper>`, and `^<confirmed>` with `--thin`.
+
+- For the `src/main.rs` change, this pack was 399 bytes, with 3 deltas against objects of `c1`.
+- On `hetzner`, `git index-pack --stdin --fix-thin` completed the pack, and `git fsck --no-dangling` reported no problem. No ref points to the helper commit, so a prune removes it.
+- The design selects the helper commit, with one parent for each confirmed snapshot. See [Transfer](#transfer).

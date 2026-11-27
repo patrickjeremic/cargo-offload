@@ -1,0 +1,228 @@
+# Decision ledger
+
+This file records the decisions of the user, with the reason and the history of each decision.
+
+- IDs are stable. Never renumber or delete an entry.
+- When a decision changes, mark the old entry `Superseded` and add a new entry.
+- Statuses:
+  - `Accepted`: the decision is binding.
+  - `Rejected`: the entry names an alternative, and the rejection of that alternative is binding.
+  - `Superseded`: a later entry replaced this decision. The entry names the later ID.
+  - `Deferred follow-up`: the decision needs more evidence or a later version before adoption.
+
+## Project
+
+**D-001 - Rewrite the tool as a cleanroom project in this repository**
+- Status: Accepted
+- Decision: Rewrite cargo-offload from first principles, in this repository. Do not keep the old code.
+- Alternatives considered: Refactor the old code. Start a new repository.
+- Rationale: The defects of the old code are structural: argument quoting, the remote directory, the forced target triple, artifact discovery, and exit codes. User: "i think we should make this a cleanroom project instead", and "we can rewrite it in place, yes".
+- Consequences/constraints: The old root package stays until the new tool replaces it. The cutover then removes it.
+- Owning architecture section: [Overview](architecture.md#overview)
+
+**D-002 - Run the whole workspace remotely; do not intercept rustc**
+- Status: Accepted
+- Decision: The tool syncs the workspace and runs Cargo on the remote host. It does not send single rustc invocations to the remote host.
+- Alternatives considered: rustc interception in the style of sccache-dist. Nix remote builders with one derivation for each crate.
+- Rationale: Measured on this repository, the intermediates in `target/debug/deps` are 203,295,631 bytes. The compressed rsync delta of the final binary after a one-line change is 1,783,053 bytes. Interception also breaks proc macros across systems. It also stops mbx caching, because mbx does not cache when another rustc wrapper is set. The agent proposed this design with these measurements. The user continued the design on this basis. Plan approval confirms it.
+- Consequences/constraints: Build scripts, proc macros, linking, and tests run on the remote host. The local machine receives only output and selected artifacts.
+- Owning architecture section: [Execution model](architecture.md#execution-model)
+
+**D-003 - Nix first, with a plain fallback**
+- Status: Accepted
+- Decision: A project with a `flake.nix` uses its dev shell on the remote host. A project without a flake uses plain mode with rustup.
+- Alternatives considered: Nix only. rustup only.
+- Rationale: User: "Maybe we can target nix first but we probably need a fallback (or we make this project nix specific)."
+- Consequences/constraints: The project selects the mode. The tool never changes the mode silently.
+- Owning architecture section: [Modes](environment.md#modes)
+
+**D-004 - The remote host needs almost no setup**
+- Status: Accepted
+- Decision: The remote host needs only common tools: an SSH server, git, and rsync. Nix mode also needs Nix. The tool installs no agent and no service on the remote host.
+- Alternatives considered: A remote agent or a cache service on the remote host.
+- Rationale: User: "The remote should ideally need very little setup if any at all, thats kinda nice with our current approach."
+- Consequences/constraints: Each call sends its own remote script. The only permanent install is the rustup bootstrap of D-012, after a prompt.
+- Owning architecture section: [Remote requirements](architecture.md#remote-requirements)
+
+**D-005 - The remote side is a generated POSIX sh script**
+- Status: Accepted
+- Decision: The tool generates one POSIX `sh` script for each remote call. It does not deploy a remote agent binary.
+- Alternatives considered: A remote agent binary that `nix copy` deploys.
+- Rationale: User: "The simplest solution is the best (script is fine)."
+- Consequences/constraints: The script must run in POSIX `sh` on Linux and macOS hosts.
+- Owning architecture section: [Remote script](transport.md#remote-script)
+
+**D-006 - Support a client and a remote host on different systems**
+- Status: Accepted
+- Decision: A client on one system can use a remote host on another system, for example a macOS client with a Linux host.
+- Alternatives considered: Same system only.
+- Rationale: User: "cross system would be nice (e.g. using a linux build host for macs if possible?)".
+- Consequences/constraints: A build produces binaries for the system of the remote host. macOS binaries from a Linux host are a non-goal. nixpkgs cannot build Darwin targets on Linux, and the license of the macOS SDK limits its use to Apple hardware. A local run of a binary for another system fails with a clear error.
+- Amendment (2026-11-27, user): Version 1 focuses on a Linux client with a Linux host. Cross-system support is a deferred follow-up (D-025).
+- Owning architecture section: [Cross-system use](architecture.md#cross-system-use)
+
+**D-007 - Version 1 compiles remotely and runs binaries locally**
+- Status: Accepted
+- Decision: Version 1 builds on the remote host and runs the binaries on the local machine.
+- Alternatives considered: Run binaries on the remote host with port forwarding, as the old `run-remote -L` did.
+- Rationale: User: "i think our v1 should focus on running binaries locally again but compiling it remotely". Also: "The whole port forward thing was also just a workaround because we couldnt copy artifacts over cleanly after the build."
+- Consequences/constraints: Version 1 has no remote run, no port forwarding, and no generic remote command. See D-008.
+- Amendment (2026-11-27, user): The binary copy into a separate folder is replaced. The remote target state syncs into the local `target/` (D-015).
+- Owning architecture section: [Command surface](architecture.md#command-surface)
+
+**D-008 - Remote run, port forwarding, and generic exec are a follow-up**
+- Status: Deferred follow-up
+- Decision: A later version can add a remote run with port forwarding and a generic remote command (`exec`).
+- Alternatives considered: Include them in version 1.
+- Rationale: User: "keep the port forward + remote run/exec as a follow-up."
+- Consequences/constraints: Version 1 keeps the remote call able to carry a terminal and port forwards later, but does not expose them.
+- Owning architecture section: [Non-goals](architecture.md#non-goals)
+
+**D-009 - Require git; sync the sources as git snapshots**
+- Status: Accepted
+- Decision: The tool requires a git repository. It syncs a git tree snapshot of the working tree. The snapshot includes untracked files that git does not ignore.
+- Alternatives considered: rsync for each command. A background sync watcher. An rsync fallback for projects without git.
+- Rationale: User: "git is fine". A prototype on this repository took 8 to 11 ms for a snapshot. The transfer after one added file was 342 bytes. The user repository stayed unchanged.
+- Consequences/constraints: The remote host needs git. Ignored files never leave the local machine, unless a later include list adds them.
+- Owning architecture section: [Source sync](sync.md)
+
+**D-010 - Forward the SSH agent for build dependencies**
+- Status: Accepted
+- Decision: The call that runs Cargo forwards the local SSH agent, so that remote Cargo can fetch private git dependencies.
+- Alternatives considered: Never forward the agent.
+- Rationale: User: "ssh agent forward should be fine as well for build deps".
+- Consequences/constraints: While a call runs, the root user of the remote host can use the agent. Only the Cargo call forwards the agent. The artifact transfer does not.
+- Owning architecture section: [Agent forwarding](transport.md#agent-forwarding)
+
+**D-011 - Design for internet latency; the agent chooses the call shape**
+- Status: Accepted
+- Decision: Design for an internet link between the client and the remote host, not for a LAN. The user gave the exact call shape to the agent.
+- Alternatives considered: A LAN-first design.
+- Rationale: User: "idm, you decide the cleanest sahpe but we work over the internet not lan right now".
+- Consequences/constraints: Steady state uses one SSH call for commands without artifacts and two calls for commands with artifacts.
+- Owning architecture section: [Round trips](transport.md#round-trips)
+
+**D-012 - Ask before plain mode installs rustup on the remote host**
+- Status: Accepted
+- Decision: When the remote host has no `rustup`, plain mode may install rustup into a folder that the tool owns. The tool first asks with a `[y/N]` prompt.
+- Alternatives considered: Install without a prompt. Never install.
+- Rationale: User: "rustup installation should be fine, but ask the user with [y/N] during setup first before modifying the remote machine".
+- Consequences/constraints: The default answer is no. Without an interactive terminal, the tool does not install and tells the user to run the command interactively.
+- Owning architecture section: [Plain mode](environment.md#plain-mode)
+
+**D-015 - A remote build counts as a local build**
+- Status: Accepted
+- Decision: After a remote Cargo command, local Cargo treats the result as its own build. The remote target state syncs into the local `target/`. The tool keeps no separate artifact folder.
+- Alternatives considered: Copy selected binaries to `target/offload/`, as the old tool did. Copy them to `.offload/` in the checkout. Copy them to a cache folder outside the checkout.
+- Rationale: User: "Ideally i want to build remotely and continue locally whenever i want to. a seamless well built integration not something bolted on? That was one of the big issues iwth the old approach". The user also rejected a separate folder: "pushing it to a seperate folder is just a workaround and doesnt work well with local tooling".
+- Consequences/constraints: Both sides must give Cargo the same fingerprint inputs: toolchain, flags, environment, output layout, and crate source paths (D-017). The tool never adds `--target` by itself.
+- Owning architecture section: [Target sync](target-sync.md#goal)
+
+**D-016 - `test` and `nextest` run on the remote host**
+- Status: Accepted
+- Decision: `cargo offload test` and `cargo offload nextest` run the tests on the remote host and stream the output.
+- Alternatives considered: Build remotely and run the tests locally after the sync.
+- Rationale: User: "test should run remotely ideally, yes. same as nextest".
+- Consequences/constraints: The test binaries still sync back, so a later local `cargo test` does not rebuild.
+- Owning architecture section: [Commands that sync](target-sync.md#commands-that-sync)
+
+**D-017 - The remote Cargo uses the local crate path**
+- Status: Superseded by D-026
+- Decision: The remote Cargo sees its crate folder at the absolute path of the local `CARGO_HOME`. The remote script uses the path directly when it can. Otherwise, on Linux, it uses a private mount namespace. Otherwise it builds and warns that local Cargo will rebuild.
+- Alternatives considered: A one-time root setup on the remote host. A `CARGO_HOME` inside each workspace on both sides. No local continuation when the paths differ.
+- Rationale: Cargo records the absolute source path of each dependency. A different `CARGO_HOME` path made all 37 units of this repository rebuild locally. User: "your ladder is good (2, else 1, else warn)".
+- Consequences/constraints: The namespace method needs unprivileged user namespaces on the remote host. macOS remote hosts use only the direct method or the warning.
+- Owning architecture section: [Same paths](target-sync.md#same-paths)
+
+**D-019 - Parallel worktrees of one repository share all work**
+- Status: Accepted
+- Decision: The tool handles parallel builds from several worktrees of the same repository without repeated transfer or work. Sources upload once, target content downloads once, a dev shell realises once, and a dependency compiles once.
+- Alternatives considered: Independent state for each worktree.
+- Rationale: User: "our tool should handle multiple parallel builds of the same repo (from different worktrees) exceptionally well (e.g. not uploading/downloading the same stuff constantly)". A local test on 2026-11-27 found 72% of the target bytes identical in path and content between two worktrees.
+- Consequences/constraints: Remote state splits into shared parts (repository objects, environment profiles, crate folder, mbx store) and parts for each worktree (work tree, index, ref, lock). The target sync deduplicates by content.
+- Owning architecture section: [Remote layout](architecture.md#remote-layout)
+
+**D-020 - Build cargo-offload; do not adopt an existing tool**
+- Status: Accepted
+- Decision: Continue the cleanroom tool. Borrow ideas from other tools, but adopt or fork none.
+- Alternatives considered: Fork cargo-remote-3000. Adopt sccache-dist, Bazel or Buck2 remote execution, or a remote development environment.
+- Rationale: A survey of about 25 tools on 2026-11-27 found none where local Cargo continues from a remote build. The SSH wrappers leave out the Cargo build state on purpose. The other tools intercept rustc or replace Cargo, which conflicts with D-002 and with mbx. The closest wrapper, cargo-remote-3000, would need a rewrite. The user chose "build".
+- Consequences/constraints: Keep the tool a thin SSH, git, and Nix orchestrator, and let mbx cache and schedule. Keep the path method, the timestamp rule, and the local deduplication replaceable, because future Cargo releases can take them over.
+- Owning architecture section: [Overview](architecture.md#overview)
+
+**D-021 - Use the last known dev shell and check it in parallel**
+- Status: Accepted
+- Decision: In Nix mode, the client starts the remote call with the last known dev shell derivation. It evaluates the flake in parallel. When the result differs, it stops the remote call and runs it again with the new derivation.
+- Alternatives considered: Re-evaluate only when files of a watch list change, as nix-direnv does. Always evaluate before the call.
+- Rationale: After an edit of a tracked file, the evaluation took about 2 s on 2026-11-27, also when the derivation did not change. Without an edit it took 45 ms. The parallel check stays exact and overlaps with the remote work. The user chose this option.
+- Consequences/constraints: The client accepts a result only after the evaluation confirms the derivation. A command can therefore wait for the evaluation when the remote work finishes first.
+- Owning architecture section: [Evaluation on the local machine](environment.md#evaluation-on-the-local-machine)
+
+**D-022 - Document a login shell that replaces the forwarded agent**
+- Status: Accepted
+- Decision: When the login shell of the remote user replaces `SSH_AUTH_SOCK`, the tool does not change it. The documentation explains the effect, and `cargo offload doctor` warns.
+- Alternatives considered: The user changes the shell configuration. The tool finds the forwarded socket and sets the variable.
+- Rationale: On `hetzner`, the start-up of fish sets `SSH_AUTH_SOCK` to an agent of the host. Remote Cargo then uses the keys of the host, not the forwarded keys. The user chose to keep this as user configuration.
+- Consequences/constraints: `doctor` compares the agent that Cargo sees with the forwarded agent.
+- Owning architecture section: [Agent forwarding](transport.md#agent-forwarding)
+
+**D-023 - Accept the OpenSSH fallback beyond the session limit**
+- Status: Accepted
+- Decision: When parallel calls exceed the session limit of one connection, the tool lets `ssh` open an extra connection. The tool adds no queue and no second shared connection.
+- Alternatives considered: A local queue for each host. A second shared connection.
+- Rationale: `hetzner` refused sessions 11 and 12 on one connection. `ssh` then opened a new connection about 0.5 s slower and exited with 0. The user chose this option.
+- Consequences/constraints: The documentation states that an extra connection can ask for a smartcard PIN or a touch.
+- Owning architecture section: [SSH session](transport.md#ssh-session)
+
+**D-025 - Version 1 focuses on Linux; cross-system support is a follow-up**
+- Status: Deferred follow-up
+- Decision: Version 1 supports a Linux client with a Linux host. Cross-system use, for example a macOS client with a Linux host, follows later.
+- Alternatives considered: Cross-system support in version 1.
+- Rationale: User: "there is none yet, for now continue with the foucs on linux". No macOS machine is available for tests. Cargo puts the `host:` line of `rustc -vV` into each fingerprint, so a macOS client probably rebuilds a target synced from Linux [inference].
+- Consequences/constraints: Gate: before cross-system support ships, test on a macOS client whether a synced `target/<triple>/` stays `Fresh`. If it does not, cross-system calls copy only the final artifacts into `target/<triple>/<profile>/`.
+- Owning architecture section: [Cross-system use](architecture.md#cross-system-use)
+
+**D-026 - The remote Cargo uses the local paths**
+- Status: Accepted
+- Decision: Inside a private mount namespace, the remote Cargo sees its crate folder at the local `CARGO_HOME` path and its work tree at the local worktree path. A new root with `pivot_root` makes any absolute path possible. Without the namespace, the script uses the local `CARGO_HOME` path directly when it can and does not mirror the work tree. Otherwise it builds and warns that local Cargo will rebuild.
+- Alternatives considered: Mirror only the crate folder (D-017).
+- Rationale: A test on `hetzner` on 2026-11-27 with both paths mirrored gave 37 `Fresh` units locally. A build script that ran again locally then worked also with a plain local `target/`, and the debug information named only local paths. The user chose full mirroring.
+- Consequences/constraints: Without the namespace, a dev shell with mbx needs an mbx-managed local `target/`, and `doctor` warns. The work tree never goes to the local path on the remote disk, because it could collide with a real checkout there.
+- Owning architecture section: [Same paths](target-sync.md#same-paths)
+
+## Workflow
+
+**D-018 - Check every commit with dlint**
+- Status: Accepted
+- Decision: Before each commit of this project, run `dlint --staged` and fix each rule finding in the cleanroom code under `crates/`. Improve the hygiene marks on the changed lines when the improvement is clear. The old code at the repository root is exempt.
+- Alternatives considered: Run dlint only at the end of the plan.
+- Rationale: User: "while writing this project i want you to check every commit with dlint."
+- Amendment (2026-11-27, user): The rule applies only to the cleanroom implementation: "we dont need to apply to the old code, just to the new cleanroom impl".
+- Consequences/constraints: A commit with a dlint rule finding does not go in. A fix must change the code to fit the rule, not silence the finding. A finding that needs a refactor outside the slice goes to the user.
+- Owning architecture section: [Crate layout](architecture.md#crate-layout)
+
+## Limits
+
+**D-013 - The SSH connection stays open for 60 minutes after the last call**
+- Status: Accepted
+- Decision: The shared SSH connection closes after 60 minutes without a call (`ControlPersist`).
+- Alternatives considered: A shorter time.
+- Rationale: Over the internet, a new connection costs a full handshake of about one second. An idle connection costs almost nothing. 60 minutes covers a normal work break. The user agreed this value (2026-11-27).
+- Consequences/constraints: None beyond one idle SSH connection for each host.
+- Owning architecture section: [SSH session](transport.md#ssh-session)
+
+**D-014 - `cargo offload gc` deletes remote workspaces that are unused for 30 days**
+- Status: Accepted
+- Decision: A manual `gc` command deletes each remote workspace that no call used for 30 days, with its Nix GC root. Nothing deletes workspaces automatically.
+- Alternatives considered: Automatic deletion.
+- Rationale: A workspace pins its dev shell closure, which can hold several GB. The mbx store keeps the compiled results. The user agreed this value (2026-11-27).
+- Consequences/constraints: Each call updates the last-use time of its workspace.
+- Owning architecture section: [Remote layout](architecture.md#remote-layout)
+
+**D-024 - Use the built-in thresholds of `git gc --auto`**
+- Status: Accepted
+- Decision: After each apply, the remote script runs `git gc --auto` in the shared repository with the built-in thresholds of git: a repack above 50 pack files, and removal of unreachable objects after 2 weeks.
+- Alternatives considered: Own values.
+- Rationale: Each sync adds one pack file. The 2 weeks keep parallel syncs safe, because a pack can stay unreferenced until its ref update. The user agreed to the git values (2026-11-27).
+- Consequences/constraints: The script sets no `gc.*` option.
+- Owning architecture section: [Apply on the remote host](sync.md#apply-on-the-remote-host)
