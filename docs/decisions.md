@@ -206,6 +206,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Run dlint only at the end of the plan.
 - Rationale: User: "while writing this project i want you to check every commit with dlint."
 - Amendment (2026-11-27, user): The rule applies only to the cleanroom implementation: "we dont need to apply to the old code, just to the new cleanroom impl".
+- Amendment (2026-11-27, agent, from the intent of the user): The commits of this project go through a private git index, so `dlint --staged` sees nothing. The check before each commit is `dlint --diff HEAD`, which covers the uncommitted changes.
 - Consequences/constraints: A commit with a dlint rule finding does not go in. A fix must change the code to fit the rule, not silence the finding. A finding that needs a refactor outside the slice goes to the user.
 - Owning architecture section: [Crate layout](architecture.md#crate-layout)
 
@@ -274,3 +275,11 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: A new connection to `hetzner` took about 0.45 s on 2026-11-27. 30 s is an upper bound for slow networks and a VPN that still connects. Smartcard PIN entry comes after this phase and does not count against it. The user agreed this value (2026-11-27).
 - Consequences/constraints: None.
 - Owning architecture section: [SSH session](transport.md#ssh-session)
+
+**D-033 - No own timeout for the local dev shell evaluation**
+- Status: Accepted
+- Decision: The client sets no timeout on `nix path-info --derivation`. The network stall limits of Nix (`stalled-download-timeout`, 300 s by default, and `connect-timeout`) from the Nix configuration of the user bound its network work, and Ctrl-C stops it.
+- Alternatives considered: An overall timeout in the tool.
+- Rationale: The evaluation touches the network only when flake inputs are missing locally. An overall timeout would also stop a valid first evaluation that fetches a large input over a slow link. The user chose the Nix limits (2026-11-27).
+- Consequences/constraints: A command waits for the evaluation before it accepts a result (D-021), so a stalled evaluation delays the command until Nix gives up or the user presses Ctrl-C.
+- Owning architecture section: [Evaluation on the local machine](environment.md#evaluation-on-the-local-machine)

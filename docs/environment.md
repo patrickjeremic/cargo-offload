@@ -49,6 +49,8 @@ The host keeps one profile for each derivation, `envs/<derivation hash>/profile`
 - The lock makes a dev shell realise once, also when two worktrees start at the same time.
 - Each call updates `envs/<derivation hash>/last-use` and points `ws/<worktree key>/env` to the profile.
 - The profile is a GC root, so Nix garbage collection keeps the dev shell.
+- The first realisation of a dev shell on a host can fetch the nixpkgs registry entry, because `nix develop` looks up the shell that it starts. On `hetzner` on 2026-11-27 it printed `unpacking 'https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst' into the Git cache...` once. Entering an existing profile fetched nothing.
+- The client sets no own timeout on the evaluation (D-033). The network stall limits of Nix and Ctrl-C bound it.
 
 Measured on 2026-11-27: `nix develop` accepted a store derivation path. Entering an existing profile with `nix develop <profile> -c true` took 0.33 s.
 

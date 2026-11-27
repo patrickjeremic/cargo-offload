@@ -10,7 +10,7 @@
 
 Check every commit of the cleanroom code with `dlint` (D-018).
 
-- Run `dlint --staged` after you stage a change and before you commit it.
+- Before each commit, run `dlint --diff HEAD`. It checks exactly the changes that are not committed yet, also when the commit does not go through the git index. With a commit from the git index, `dlint --staged` checks the same.
 - Fix each rule finding in `crates/`. A commit with a rule finding does not go in.
 - Change the code so it fits the rule. Do not rename, merge, or move code only to silence a finding.
 - Improve the hygiene marks on the changed lines when the improvement is clear.

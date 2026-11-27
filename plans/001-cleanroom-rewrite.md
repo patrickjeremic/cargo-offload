@@ -92,7 +92,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 10
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
-- [ ] Slice 6 (Track B): Nix mode
+- [x] Slice 6 (Track B): Nix mode
   Goal: Run Cargo in the project dev shell on the remote host, as described in `docs/environment.md`.
   Acceptance: The remote system is detected once and cached for each host. The client finds `devShells.<remote system>.default.drvPath` locally with `nix path-info --derivation`. It starts the call with the last known path and checks it in parallel; on a different path it closes the call and repeats it with the new path, and it starts the target sync only after the check (D-021). The script keeps one profile for each derivation on the host, shared by all workspaces, under a lock for each derivation (D-019). It enters that profile, realises it from the derivation, or answers `stale env`. On `stale env`, the client runs `nix copy --derivation` over the shared connection and repeats once. `+toolchain` is refused in Nix mode.
   Verification: Core tests for the environment step of the script. A manual run against the test host: the first call realises the profile, the second call enters it without evaluation on the remote host.

@@ -80,7 +80,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
   ws/<worktree key>/
     index                   git index of this work tree
     src/                    work tree; Cargo runs here
-    env -> ../../envs/<derivation hash>
+    env -> ../../envs/<derivation hash>/profile
     lock                    serializes calls on this worktree
     last-use                time of the last call
   envs/<derivation hash>/
