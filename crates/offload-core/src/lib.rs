@@ -7,8 +7,8 @@
 //! - [`ShellWord`] quotes one argument for the remote POSIX `sh` script.
 //! - [`RepositoryKey`] and [`WorktreeKey`] name the remote folders of a
 //!   repository and of a worktree.
-//! - [`RemoteScript`] generates the remote script, and
-//!   [`BOOTSTRAP_COMMAND`] starts it under any login shell.
+//! - [`RemoteScript`] generates the remote script from [`ScriptStep`]
+//!   values, and [`BOOTSTRAP_COMMAND`] starts it under any login shell.
 //! - [`Status`] parses the status line of the remote script.
 //! - [`SshOptions`] gives the `ssh` arguments of each call kind.
 //! - [`limits`] holds the agreed time limits of the transport.
@@ -21,7 +21,7 @@ mod status;
 mod workspace_key;
 
 pub use remote_script::{
-    BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCommand, TerminalStyle,
+    BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCommand, ScriptStep, TerminalStyle,
 };
 pub use shell_word::{QuoteError, ShellWord};
 pub use ssh_options::{ControlDir, ControlDirError, ControlDirProblem, SshCall, SshOptions};

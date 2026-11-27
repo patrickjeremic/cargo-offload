@@ -20,7 +20,9 @@ use std::{
     thread,
 };
 
-use offload_core::{BOOTSTRAP_COMMAND, RemoteScript, ScriptCommand, ShellWord};
+use offload_core::{
+    BOOTSTRAP_COMMAND, RemoteScript, Repair, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord,
+};
 use tempfile::TempDir;
 
 const SIGTERM: i32 = 15;
@@ -55,22 +57,24 @@ fn write_fifo(path: &Path, line: &str) {
 
 /// The test side of the watchdog ticks. Each tick command first writes
 /// `tick` into the `reach` FIFO, then waits for one line on the `pass`
-/// FIFO. The test therefore knows when the watchdog has reached a tick,
-/// which is after it checked the tick before, and decides when the tick
-/// ends. Each FIFO carries one line per tick: the test writes `pass` only
-/// after it read the `reach` line of the same tick, and the next tick
-/// starts only after this one ended.
+/// FIFO, then exits with `exit_code`. The test therefore knows when the
+/// watchdog has reached a tick, which is after it checked the tick before,
+/// and decides when the tick ends. Each FIFO carries one line per tick: the
+/// test writes `pass` only after it read the `reach` line of the same tick,
+/// and the next tick starts only after this one ended.
 struct Ticks {
     reach: PathBuf,
     pass: PathBuf,
+    exit_code: u8,
 }
 
 impl Ticks {
     fn command(&self) -> ScriptCommand {
         sh(
-            r#"echo tick >"$1"; read -r _ <"$2""#,
+            r#"echo tick >"$1"; read -r _ <"$2"; exit "$3""#,
             &[self.reach.as_path(), self.pass.as_path()],
         )
+        .arg(word(&self.exit_code.to_string()))
     }
 
     /// Waits until the watchdog runs tick `tick`.
@@ -119,17 +123,24 @@ impl Fixture {
     }
 
     fn ticks(&self, name: &str) -> Ticks {
+        self.ticks_with_exit(name, 0)
+    }
+
+    fn ticks_with_exit(&self, name: &str, exit_code: u8) -> Ticks {
         Ticks {
             reach: self.fifo(name),
             pass: self.fifo(&format!("{name}-pass")),
+            exit_code,
         }
+    }
+
+    fn builder(&self, command: ScriptCommand) -> ScriptBuilder {
+        RemoteScript::builder(path_word(&self.workspace), path_word(&self.work_dir), command)
     }
 
     /// A script for `command` whose watchdog ticks come from `ticks`.
     fn script(&self, command: ScriptCommand, ticks: &Ticks) -> RemoteScript {
-        RemoteScript::builder(path_word(&self.workspace), path_word(&self.work_dir), command)
-            .watchdog_tick(ticks.command())
-            .build()
+        self.builder(command).watchdog_tick(ticks.command()).build()
     }
 
     fn heartbeat_count(&self) -> usize {
@@ -199,18 +210,24 @@ impl Drop for Call {
     }
 }
 
+/// Starts `script`, whose command prints `first_line` and then runs until
+/// it is stopped, and proves that closing standard input stops the call.
+fn assert_closing_stdin_stops(script: &RemoteScript, first_line: &str) {
+    let mut call = Call::start(script);
+    assert_eq!(call.read_line(), "cargo-offload ready\n");
+    assert_eq!(call.read_line(), first_line);
+
+    println!("step: close stdin");
+    drop(call.stdin.take());
+    assert_stopped_by_sigterm(call);
+}
+
 #[test]
 fn closing_stdin_stops_a_long_child() {
     let fixture = Fixture::new();
     let ticks = fixture.ticks("ticks");
     let script = fixture.script(sh("echo started; exec sleep 1000", &[]), &ticks);
-    let mut call = Call::start(&script);
-    assert_eq!(call.read_line(), "cargo-offload ready\n");
-    assert_eq!(call.read_line(), "started\n");
-
-    println!("step: close stdin");
-    drop(call.stdin.take());
-    assert_stopped_by_sigterm(call);
+    assert_closing_stdin_stops(&script, "started\n");
 }
 
 /// A call whose command echoes each line of the `ping` FIFO back, so the
@@ -225,9 +242,11 @@ struct EchoCall {
 }
 
 impl EchoCall {
-    fn start() -> Self {
+    /// Starts the call; each watchdog tick exits with `tick_exit`.
+    fn start(tick_exit: u8) -> Self {
         let fixture = Fixture::new();
-        let (ticks, ping) = (fixture.ticks("ticks"), fixture.fifo("ping"));
+        let ticks = fixture.ticks_with_exit("ticks", tick_exit);
+        let ping = fixture.fifo("ping");
         let command = sh(
             r#"echo started; exec 4<>"$1"; while IFS= read -r line <&4; do echo "$line"; done"#,
             &[ping.as_path()],
@@ -262,7 +281,33 @@ fn assert_stopped_by_sigterm(mut call: Call) {
 
 #[test]
 fn watchdog_stops_the_call_after_the_fourth_tick_without_a_heartbeat() {
-    let mut echo = EchoCall::start();
+    let mut echo = EchoCall::start(0);
+    for tick in 1..=4 {
+        echo.reach_tick_while_alive(tick);
+        echo.ticks.pass();
+    }
+    assert_stopped_by_sigterm(echo.call);
+}
+
+/// A tick command that fails counts as a quiet tick and does not end the
+/// watchdog under `set -e`.
+#[test]
+fn failed_ticks_count_as_quiet_ticks() {
+    let mut echo = EchoCall::start(3);
+    for tick in 1..=4 {
+        echo.reach_tick_while_alive(tick);
+        echo.ticks.pass();
+    }
+    assert_stopped_by_sigterm(echo.call);
+}
+
+/// Without a heartbeat file the count fails. Each such tick is quiet, so the
+/// watchdog still stops the call and does not end under `set -e`.
+#[test]
+fn watchdog_stops_the_call_when_the_heartbeat_file_is_gone() {
+    let mut echo = EchoCall::start(0);
+    let heartbeats = echo.fixture.workspace.join(RemoteScript::HEARTBEAT_FILE);
+    fs::remove_file(heartbeats).expect("the script created the heartbeat file before ready");
     for tick in 1..=4 {
         echo.reach_tick_while_alive(tick);
         echo.ticks.pass();
@@ -272,7 +317,7 @@ fn watchdog_stops_the_call_after_the_fourth_tick_without_a_heartbeat() {
 
 #[test]
 fn heartbeats_keep_the_watchdog_quiet() {
-    let mut echo = EchoCall::start();
+    let mut echo = EchoCall::start(0);
     for beat in 1..=6 {
         echo.call.stdin().write_all(b"\n").expect("heartbeat");
         println!("step: wait until the watcher counted heartbeat {beat}");
@@ -373,4 +418,61 @@ fn two_calls_on_one_workspace_serialize() {
     let mut second = reader.join().expect("reader thread");
     let (rest, status) = second.finish();
     assert_eq!((rest.as_str(), status.code()), ("started\n", Some(0)));
+}
+
+/// A step command that fails unless descriptor 9 is closed, then appends
+/// `entry` to `log`.
+fn log_entry(log: &Path, entry: &str) -> ScriptCommand {
+    sh(r#"test ! -e /dev/fd/9 || exit 9; echo "$2" >>"$1""#, &[log]).arg(word(entry))
+}
+
+#[test]
+fn steps_run_in_order_around_the_pack_read() {
+    let fixture = Fixture::new();
+    let ticks = fixture.ticks("ticks");
+    let log = fixture.root.join("log");
+    let script = fixture
+        .builder(sh(r#"echo ran; echo command >>"$1""#, &[log.as_path()]))
+        .guard(ScriptStep::command(log_entry(&log, "guard 1")))
+        .guard(ScriptStep::command(log_entry(&log, "guard 2")))
+        .pack_reader(log_entry(&log, "pack"))
+        .after_pack(ScriptStep::command(log_entry(&log, "after 1")))
+        .after_pack(ScriptStep::command(sh("echo after-pack output", &[])))
+        .after_pack(ScriptStep::command(log_entry(&log, "after 2")))
+        .watchdog_tick(ticks.command())
+        .build();
+
+    let (output, status) = Call::start(&script).finish();
+    assert_eq!((output.as_str(), status.code()), ("cargo-offload ready\nran\n", Some(0)));
+    let log = fs::read_to_string(&log).expect("read log");
+    assert_eq!(log, "guard 1\nguard 2\npack\nafter 1\nafter 2\ncommand\n");
+}
+
+#[test]
+fn a_guard_repair_ends_the_script_before_the_command() {
+    let fixture = Fixture::new();
+    let log = fixture.root.join("log");
+    let script = fixture
+        .builder(sh(r#"echo command >>"$1""#, &[log.as_path()]))
+        .guard(ScriptStep::command(log_entry(&log, "guard 1")))
+        .guard(ScriptStep::repair(Repair::StaleTree))
+        .guard(ScriptStep::command(log_entry(&log, "guard 3")))
+        .pack_reader(log_entry(&log, "pack"))
+        .build();
+
+    let (output, status) = Call::start(&script).finish();
+    assert_eq!((output.as_str(), status.code()), ("cargo-offload stale tree\n", Some(0)));
+    assert_eq!(fs::read_to_string(&log).expect("read log"), "guard 1\n");
+}
+
+#[test]
+fn closing_stdin_stops_a_prefixed_command() {
+    let fixture = Fixture::new();
+    let ticks = fixture.ticks("ticks");
+    let script = fixture
+        .builder(sh(r#"echo "$FOO"; exec sleep 1000"#, &[]))
+        .command_prefix(ScriptCommand::new(word("env")).arg(word("FOO=from prefix")))
+        .watchdog_tick(ticks.command())
+        .build();
+    assert_closing_stdin_stops(&script, "from prefix\n");
 }

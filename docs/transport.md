@@ -34,6 +34,23 @@ Each remote call runs one generated POSIX `sh` script (D-005).
 - The script starts with `set -eu`.
 - The script takes the workspace lock before it changes the work tree, and holds it until Cargo exits. See [Workspace lock](#workspace-lock).
 
+The script runs these steps in this order:
+
+1. Lock: open the lock file on descriptor 9 and lock it.
+2. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them.
+3. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
+4. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client.
+5. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
+6. `ready`: reset the heartbeat count and print the status line `cargo-offload ready`.
+7. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list.
+8. Watcher: stop the call at end of standard input.
+9. Watchdog: stop the call when the heartbeat stops (D-027).
+
+- The guards and the after-pack steps run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
+- Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9.
+- A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
+- The watcher and the watchdog stop the prefix and the command together.
+
 ### Bootstrap
 
 The command line of every remote script call is exactly this text:
@@ -164,6 +181,7 @@ The script therefore also runs a watchdog (D-027):
 - The watcher counts the lines in a file of the workspace. A second loop checks that count every 15 s.
 - The loop runs each 15 s wait in the background and waits for it. When Cargo exits, the script sends `SIGUSR1` to the loop, which stops its running wait and exits; the script waits for the loop, so no process outlives the call. The loop traps `SIGUSR1` and not `SIGTERM`: a child that a shell forks while a trap is set can lose a signal before it resets the trap, so the wait would survive a `SIGTERM`.
 - When the count has not changed for 60 s, the loop sends `SIGTERM` to the process group, as the watcher does at end of file.
+- A tick that fails, and a heartbeat file that is missing or gives no count, count as a tick without a change. No error ends the loop, so a broken heartbeat file also stops the call after 60 s.
 - The client starts the heartbeat only after `ready`. The remote script has read the whole pack at that point, so no heartbeat byte mixes with the pack.
 
 Evidence on `hetzner`, 2026-11-27, through the ControlMaster, with `sleep 600` in place of Cargo:

@@ -181,4 +181,3 @@ Target workflow: agent-orchestration
 - Cross-system use (D-025). Gate: test on a macOS client whether a synced `target/<triple>/` stays `Fresh` before this ships.
 - A first path method that uses `profile.trim-paths` when a project turns it on and Cargo removes absolute paths from fingerprints (rust-lang/cargo#17556).
 - An include list for ignored files that a build needs.
-- Harden the watchdog loop of the remote script against `set -e`: a failed read of the heartbeat file must not end the watchdog silently (D-027). Do it with the next change to the remote script.

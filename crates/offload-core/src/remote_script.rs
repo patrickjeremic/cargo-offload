@@ -10,7 +10,7 @@ use std::num::NonZeroU16;
 use crate::{
     ShellWord,
     limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
-    status::Status,
+    status::{Repair, Status},
 };
 
 /// The command line of every remote script call.
@@ -76,6 +76,67 @@ impl ScriptCommand {
     }
 }
 
+/// One step of the script: POSIX `sh` text that runs in the script shell
+/// itself, so it can end the script with `exit`. Every value in the text is
+/// a [`ShellWord`]; the rest is fixed text of this crate.
+///
+/// A failing command of a step ends the script with its exit code
+/// (`set -e`).
+///
+/// ```
+/// use offload_core::{RemoteScript, Repair, ScriptCommand, ScriptStep, ShellWord};
+///
+/// let gc = ScriptCommand::new(ShellWord::quote("git")?)
+///     .arg(ShellWord::quote("gc")?)
+///     .arg(ShellWord::quote("--auto")?);
+/// let script = RemoteScript::builder(
+///     ShellWord::quote("ws")?,
+///     ShellWord::quote("ws/src")?,
+///     ScriptCommand::new(ShellWord::quote("cargo")?),
+/// )
+/// .guard(ScriptStep::repair(Repair::StaleEnv))
+/// .after_pack(ScriptStep::command(gc))
+/// .build();
+/// assert!(script.as_str().contains("'cargo-offload stale env'"));
+/// # Ok::<(), offload_core::QuoteError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptStep(String);
+
+impl ScriptStep {
+    /// Runs `command`.
+    #[must_use]
+    pub fn command(command: ScriptCommand) -> Self {
+        let mut text = String::new();
+        command.push_to(&mut text);
+        text.push('\n');
+        Self::trusted(text)
+    }
+
+    /// Prints the status line of `repair` and ends the script with exit
+    /// code 0. The client reads the status line as the first line, so only
+    /// a [guard](ScriptBuilder::guard) can report a repair.
+    #[must_use]
+    pub fn repair(repair: Repair) -> Self {
+        let mut text = String::new();
+        push_status_line(&mut text, Status::Repair(repair));
+        text.push_str("exit 0\n");
+        Self::trusted(text)
+    }
+
+    /// A step from `text` of this crate. The caller makes sure that `text`
+    /// holds only fixed text and [`ShellWord`] values, and that it is
+    /// complete `sh` commands, each line with its newline.
+    pub(crate) fn trusted(text: String) -> Self {
+        debug_assert!(
+            text.ends_with('\n') && !text.trim().is_empty(),
+            "the builder puts each step into a brace group, which needs a command and a \
+             closing newline"
+        );
+        Self(text)
+    }
+}
+
 /// How remote Cargo writes for the local terminal (`docs/transport.md`,
 /// section "Terminal"). The call has no TTY, so Cargo cannot see the local
 /// terminal itself.
@@ -128,6 +189,21 @@ fn push_line(text: &mut String, parts: &[&str]) {
     text.push('\n');
 }
 
+fn push_status_line(text: &mut String, status: Status) {
+    let line = ShellWord::quote(status.line()).expect("status lines hold no NUL byte");
+    push_line(text, &["printf '%s\\n' ", line.as_str()]);
+}
+
+/// Runs each step in order as a brace group with `redirects`. A brace group
+/// runs in the script shell, so an `exit` of a step ends the script.
+fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
+    for step in steps {
+        text.push_str("{\n");
+        text.push_str(&step.0);
+        push_line(text, &["}", redirects]);
+    }
+}
+
 /// Takes the workspace lock on descriptor 9 with the first tool the host
 /// has (`docs/transport.md`, section "Workspace lock"). All three call
 /// `flock(2)` on the same open file, so they exclude each other. The lock
@@ -157,9 +233,10 @@ w=$!
 
 /// Builds the remote script of one call.
 ///
-/// The script locks the workspace, reads the pack, prints the status line
-/// `ready`, and runs the command as an asynchronous list. A watcher stops
-/// the call at end of standard input, and a watchdog stops it after
+/// The script locks the workspace, runs the guards, reads the pack, runs the
+/// after-pack steps, prints the status line `ready`, and runs the command as
+/// an asynchronous list. A watcher stops the call at end of standard input,
+/// and a watchdog stops it after
 /// [`WATCHDOG_QUIET_TICKS`](crate::limits::WATCHDOG_QUIET_TICKS) ticks
 /// without a heartbeat line (D-027). The script exits with the exit code of
 /// the command.
@@ -184,17 +261,47 @@ pub struct ScriptBuilder {
     work_dir: ShellWord,
     command: ScriptCommand,
     pack_reader: Option<ScriptCommand>,
+    guards: Vec<ScriptStep>,
+    after_pack: Vec<ScriptStep>,
+    command_prefix: Option<ScriptCommand>,
     terminal: TerminalStyle,
     watchdog_tick: ScriptCommand,
 }
 
 impl ScriptBuilder {
+    /// Adds a step that runs after the workspace lock and before the pack
+    /// read, after the guards added before it. A guard can end the script
+    /// with a [repair](ScriptStep::repair) status. Its standard output is
+    /// the standard output of the call, so a guard writes to it only
+    /// through a repair step.
+    pub fn guard(mut self, step: ScriptStep) -> Self {
+        self.guards.push(step);
+        self
+    }
+
     /// Reads the pack from standard input before the status line. The
     /// reader must stop at the end of the pack, because standard input
     /// stays open after it; `git index-pack --stdin` does. Its standard
     /// output goes to `/dev/null`, so the status line stays the first line.
     pub fn pack_reader(mut self, reader: ScriptCommand) -> Self {
         self.pack_reader = Some(reader);
+        self
+    }
+
+    /// Adds a step that runs after the pack read and before the status line
+    /// `ready`, after the steps added before it. Its standard output goes to
+    /// `/dev/null`, so the status line stays the first line; its standard
+    /// error passes through.
+    pub fn after_pack(mut self, step: ScriptStep) -> Self {
+        self.after_pack.push(step);
+        self
+    }
+
+    /// Puts the words of `prefix` before the command, for example an
+    /// environment wrapper. The watcher and the watchdog stop the prefix
+    /// and the command together. A later call replaces the prefix.
+    pub fn command_prefix(mut self, prefix: ScriptCommand) -> Self {
+        self.command_prefix = Some(prefix);
         self
     }
 
@@ -215,11 +322,14 @@ impl ScriptBuilder {
     pub fn build(self) -> RemoteScript {
         let mut text = String::from("set -eu\n");
 
-        // Lock the workspace; every later child closes descriptor 9.
+        // Lock the workspace; every later child closes descriptor 9. The
+        // steps run in brace groups with descriptor 9 closed, so their
+        // children close it too.
         push_line(&mut text, &["ws=", self.workspace.as_str()]);
         text.push_str("mkdir -p -- \"$ws\"\n");
         push_line(&mut text, &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""]);
         text.push_str(LOCK_STEP);
+        push_steps(&mut text, &self.guards, " 9>&-");
 
         // Read the pack; nothing else may write to standard output before
         // the status line.
@@ -227,6 +337,7 @@ impl ScriptBuilder {
             reader.push_to(&mut text);
             text.push_str(" >/dev/null 9>&-\n");
         }
+        push_steps(&mut text, &self.after_pack, " >/dev/null 9>&-");
         push_line(&mut text, &["cd -- ", self.work_dir.as_str()]);
         self.terminal.push_exports(&mut text);
 
@@ -234,13 +345,16 @@ impl ScriptBuilder {
         // the heartbeat only after this line.
         push_line(&mut text, &["hb=\"$ws/", RemoteScript::HEARTBEAT_FILE, "\""]);
         text.push_str(": >\"$hb\"\n");
-        let ready = ShellWord::quote(Status::Ready.line()).expect("status lines hold no NUL byte");
-        push_line(&mut text, &["printf '%s\\n' ", ready.as_str()]);
+        push_status_line(&mut text, Status::Ready);
 
         // Run the command with its watcher and watchdog, and exit with its
         // exit code. The script waits for the watchdog, which waits for its
         // tick, so no process outlives the call.
         text.push_str("exec 3<&0\n");
+        if let Some(prefix) = &self.command_prefix {
+            prefix.push_to(&mut text);
+            text.push(' ');
+        }
         self.command.push_to(&mut text);
         text.push_str(" </dev/null 9>&- &\nc=$!\n");
         text.push_str(WATCHER);
@@ -270,16 +384,21 @@ impl ScriptBuilder {
     /// signal that arrives in between. With no `SIGTERM` trap, the tick
     /// takes `SIGTERM` with the default action at every moment, also from
     /// `kill -TERM 0`.
+    ///
+    /// The loop inherits `set -e`, but no command in it can end it: a failed
+    /// tick, and a heartbeat file that is missing or does not give a count,
+    /// count as a quiet tick. The count is compared with `[`, not in
+    /// `$((...))`, because an arithmetic error ends `sh` at once.
     fn push_watchdog(&self, text: &mut String) {
         text.push_str(
             "(\n  trap 'kill -s TERM \"$!\" 2>/dev/null || :; wait \"$!\" || :; exit 0' USR1\n  \
              seen=0\n  quiet=0\n  while :; do\n    ",
         );
         self.watchdog_tick.push_to(text);
-        text.push_str(" &\n    wait \"$!\"");
+        text.push_str(" &\n    wait \"$!\" || :\n");
         text.push_str(
-            "\n    n=$(($(wc -l <\"$hb\")))\n    \
-             if [ \"$n\" -ne \"$seen\" ]; then seen=$n; quiet=0; else quiet=$((quiet + 1)); fi\n",
+            "    if n=$(wc -l <\"$hb\") && [ \"$n\" -ne \"$seen\" ]; then seen=$n; quiet=0; \
+             else quiet=$((quiet + 1)); fi\n",
         );
         push_line(
             text,
@@ -323,6 +442,9 @@ impl RemoteScript {
             work_dir,
             command,
             pack_reader: None,
+            guards: Vec::new(),
+            after_pack: Vec::new(),
+            command_prefix: None,
             terminal: TerminalStyle::Plain,
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
