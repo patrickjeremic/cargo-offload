@@ -41,9 +41,7 @@ pub fn control_dir_path(xdg_runtime_dir: Option<OsString>, temp_dir: &Path, uid:
 }
 
 fn absolute(value: Option<OsString>) -> Option<PathBuf> {
-    value
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
 /// Checks the control socket folder, then creates it with mode `0700`.
@@ -65,9 +63,8 @@ pub fn prepare_control_dir(path: &Path, uid: u32) -> Result<ControlDir, LocalSta
         Err(error) => return Err(io_error(error)),
     }
     let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    let private = metadata.is_dir()
-        && metadata.uid() == uid
-        && metadata.permissions().mode() & 0o077 == 0;
+    let private =
+        metadata.is_dir() && metadata.uid() == uid && metadata.permissions().mode() & 0o077 == 0;
     if !private {
         return Err(LocalStateError::NotPrivate(path.to_path_buf()));
     }

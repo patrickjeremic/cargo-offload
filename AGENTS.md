@@ -23,7 +23,8 @@ Check every commit of the cleanroom code with `dlint` (D-018).
 
 - Run the tests with `nix develop -c cargo nextest run --workspace`. nextest kills a test after 60 seconds; a slower test is a defect (D-032).
 - Run `nix develop -c cargo test --doc --workspace` when a change touches a doc comment or a public API.
-- Run `nix develop -c cargo clippy --workspace --all-targets -- -D warnings -D clippy::all`.
+- Run `nix develop -c cargo clippy -p offload-core -p cargo-offload --all-targets -- -D warnings -D clippy::all`. The old root package is exempt until the cutover, then the command becomes `--workspace`.
+- Run `nix develop -c cargo fmt -p offload-core -p cargo-offload --check`. The code uses the default rustfmt style.
 
 ## Repo Facts
 

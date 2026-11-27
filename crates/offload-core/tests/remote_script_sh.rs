@@ -45,13 +45,19 @@ fn sh(body: &str, args: &[&Path]) -> ScriptCommand {
 }
 
 fn mkfifo(path: &Path) {
-    let status = Command::new("mkfifo").arg(path).status().expect("mkfifo runs");
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo runs");
     assert!(status.success(), "mkfifo {}", path.display());
 }
 
 /// Writes one line into a FIFO. The open blocks until a reader opens it.
 fn write_fifo(path: &Path, line: &str) {
-    let mut fifo = OpenOptions::new().write(true).open(path).expect("open FIFO");
+    let mut fifo = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open FIFO");
     writeln!(fifo, "{line}").expect("write FIFO");
 }
 
@@ -135,7 +141,11 @@ impl Fixture {
     }
 
     fn builder(&self, command: ScriptCommand) -> ScriptBuilder {
-        RemoteScript::builder(path_word(&self.workspace), path_word(&self.work_dir), command)
+        RemoteScript::builder(
+            path_word(&self.workspace),
+            path_word(&self.work_dir),
+            command,
+        )
     }
 
     /// A script for `command` whose watchdog ticks come from `ticks`.
@@ -168,7 +178,9 @@ impl Call {
             .spawn()
             .expect("sh runs");
         let mut stdin = child.stdin.take().expect("piped");
-        stdin.write_all(&script.stdin_prefix()).expect("write script");
+        stdin
+            .write_all(&script.stdin_prefix())
+            .expect("write script");
         let stdout = BufReader::new(child.stdout.take().expect("piped"));
         Self {
             child,
@@ -382,7 +394,10 @@ fn two_calls_on_one_workspace_serialize() {
     let fixture = Fixture::new();
     let release = fixture.fifo("release");
     let first_script = fixture.script(
-        sh(r#"echo started; read -r _ <"$1"; echo done"#, &[release.as_path()]),
+        sh(
+            r#"echo started; read -r _ <"$1"; echo done"#,
+            &[release.as_path()],
+        ),
         &fixture.ticks("ticks-1"),
     );
     let second_script = fixture.script(sh("echo started", &[]), &fixture.ticks("ticks-2"));
@@ -399,7 +414,9 @@ fn two_calls_on_one_workspace_serialize() {
     });
 
     let lock = fixture.workspace.join(RemoteScript::LOCK_FILE);
-    let inode = fs::metadata(&lock).expect("first call created the lock").ino();
+    let inode = fs::metadata(&lock)
+        .expect("first call created the lock")
+        .ino();
     println!("step: wait until the second call waits for the lock");
     while !lock_has_waiter(inode) {
         if let Ok(line) = line_rx.try_recv() {
@@ -414,7 +431,10 @@ fn two_calls_on_one_workspace_serialize() {
     assert_eq!((rest.as_str(), status.code()), ("", Some(0)));
 
     println!("step: wait for the second call to take the lock");
-    assert_eq!(line_rx.recv().expect("reader sends"), "cargo-offload ready\n");
+    assert_eq!(
+        line_rx.recv().expect("reader sends"),
+        "cargo-offload ready\n"
+    );
     let mut second = reader.join().expect("reader thread");
     let (rest, status) = second.finish();
     assert_eq!((rest.as_str(), status.code()), ("started\n", Some(0)));
@@ -443,7 +463,10 @@ fn steps_run_in_order_around_the_pack_read() {
         .build();
 
     let (output, status) = Call::start(&script).finish();
-    assert_eq!((output.as_str(), status.code()), ("cargo-offload ready\nran\n", Some(0)));
+    assert_eq!(
+        (output.as_str(), status.code()),
+        ("cargo-offload ready\nran\n", Some(0))
+    );
     let log = fs::read_to_string(&log).expect("read log");
     assert_eq!(log, "guard 1\nguard 2\npack\nafter 1\nafter 2\ncommand\n");
 }
@@ -461,7 +484,10 @@ fn a_guard_repair_ends_the_script_before_the_command() {
         .build();
 
     let (output, status) = Call::start(&script).finish();
-    assert_eq!((output.as_str(), status.code()), ("cargo-offload stale tree\n", Some(0)));
+    assert_eq!(
+        (output.as_str(), status.code()),
+        ("cargo-offload stale tree\n", Some(0))
+    );
     assert_eq!(fs::read_to_string(&log).expect("read log"), "guard 1\n");
 }
 

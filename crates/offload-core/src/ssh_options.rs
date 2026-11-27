@@ -47,7 +47,9 @@ impl ControlDir {
         if !path.is_absolute() {
             return Err(error(ControlDirProblem::Relative));
         }
-        let text = path.to_str().ok_or_else(|| error(ControlDirProblem::NotUtf8))?;
+        let text = path
+            .to_str()
+            .ok_or_else(|| error(ControlDirProblem::NotUtf8))?;
         if text.chars().any(char::is_whitespace) {
             return Err(error(ControlDirProblem::WhiteSpace));
         }

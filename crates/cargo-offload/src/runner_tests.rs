@@ -97,7 +97,10 @@ impl Write for ReleaseOnFirstLine {
 fn streams_output_in_order_while_the_command_runs() {
     let fixture = Fixture::new();
     let release = fixture.path("release");
-    let status = Command::new("mkfifo").arg(&release).status().expect("mkfifo");
+    let status = Command::new("mkfifo")
+        .arg(&release)
+        .status()
+        .expect("mkfifo");
     assert!(status.success());
     let release_arg = release.to_str().expect("UTF-8");
     let script = fixture
@@ -149,7 +152,10 @@ fn pack_reaches_the_script_byte_exact() {
     let outcome = run(local_bootstrap(), &script, Some(&pack), &mut output).expect("run");
     assert_eq!(finished_code(outcome), Some(0));
     assert_eq!(output, b"ran\n");
-    assert!(fs::read(&received).expect("read") == pack, "pack bytes differ");
+    assert!(
+        fs::read(&received).expect("read") == pack,
+        "pack bytes differ"
+    );
 }
 
 /// A transport that answers with a fixed first line and ignores its input.
@@ -169,8 +175,13 @@ fn repair_status_returns_to_the_caller() {
     let script = fixture.script(sh("true", &[])).build();
     let mut output = Vec::new();
 
-    let outcome = run(answering("cargo-offload stale tree"), &script, None, &mut output)
-        .expect("run");
+    let outcome = run(
+        answering("cargo-offload stale tree"),
+        &script,
+        None,
+        &mut output,
+    )
+    .expect("run");
     assert!(matches!(outcome, RunOutcome::Repair(Repair::StaleTree)));
     assert!(output.is_empty());
 }

@@ -16,14 +16,21 @@ fn state_dir_prefers_an_absolute_xdg_state_home() {
 fn state_dir_ignores_an_empty_or_relative_xdg_state_home() {
     for xdg in [None, os(""), os("relative/state")] {
         let dir = state_dir(xdg.clone(), os("/home/me")).expect("dir");
-        assert_eq!(dir, Path::new("/home/me/.local/state/cargo-offload"), "{xdg:?}");
+        assert_eq!(
+            dir,
+            Path::new("/home/me/.local/state/cargo-offload"),
+            "{xdg:?}"
+        );
     }
 }
 
 #[test]
 fn state_dir_needs_a_home() {
     for home in [None, os(""), os("relative")] {
-        assert!(matches!(state_dir(None, home), Err(LocalStateError::NoHome)));
+        assert!(matches!(
+            state_dir(None, home),
+            Err(LocalStateError::NoHome)
+        ));
     }
 }
 
@@ -104,7 +111,11 @@ fn client_id_is_created_once_and_read_back() {
         .expect("list")
         .map(|entry| entry.expect("entry").file_name())
         .collect();
-    assert_eq!(names, [OsString::from(CLIENT_ID_FILE)], "no temporary file stays");
+    assert_eq!(
+        names,
+        [OsString::from(CLIENT_ID_FILE)],
+        "no temporary file stays"
+    );
 }
 
 #[test]

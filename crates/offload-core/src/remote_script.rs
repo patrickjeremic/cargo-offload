@@ -327,7 +327,10 @@ impl ScriptBuilder {
         // children close it too.
         push_line(&mut text, &["ws=", self.workspace.as_str()]);
         text.push_str("mkdir -p -- \"$ws\"\n");
-        push_line(&mut text, &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""]);
+        push_line(
+            &mut text,
+            &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""],
+        );
         text.push_str(LOCK_STEP);
         push_steps(&mut text, &self.guards, " 9>&-");
 
@@ -343,7 +346,10 @@ impl ScriptBuilder {
 
         // Reset the heartbeat count, then report `ready`. The client starts
         // the heartbeat only after this line.
-        push_line(&mut text, &["hb=\"$ws/", RemoteScript::HEARTBEAT_FILE, "\""]);
+        push_line(
+            &mut text,
+            &["hb=\"$ws/", RemoteScript::HEARTBEAT_FILE, "\""],
+        );
         text.push_str(": >\"$hb\"\n");
         push_status_line(&mut text, Status::Ready);
 

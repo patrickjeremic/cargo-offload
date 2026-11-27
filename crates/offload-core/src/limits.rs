@@ -34,6 +34,8 @@ pub const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(60);
 pub const WATCHDOG_QUIET_TICKS: u64 = WATCHDOG_TIMEOUT.as_secs() / WATCHDOG_TICK.as_secs();
 
 const _: () = assert!(
-    WATCHDOG_TIMEOUT.as_secs().is_multiple_of(WATCHDOG_TICK.as_secs()),
+    WATCHDOG_TIMEOUT
+        .as_secs()
+        .is_multiple_of(WATCHDOG_TICK.as_secs()),
     "D-027: the watchdog timeout is a whole number of ticks"
 );

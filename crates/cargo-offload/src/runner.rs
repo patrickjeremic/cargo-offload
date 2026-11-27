@@ -88,7 +88,9 @@ pub fn run(
         // `drive` owns the sender. It drops it when it returns, which stops
         // the heartbeat, also on an error.
         let outcome = drive(&mut child, stdout, output, ready_tx);
-        let fed = feeder.join().unwrap_or_else(|payload| panic::resume_unwind(payload));
+        let fed = feeder
+            .join()
+            .unwrap_or_else(|payload| panic::resume_unwind(payload));
         match (outcome, fed) {
             (Err(error), _) => Err(error),
             // The transport exits without reading all input when the script
