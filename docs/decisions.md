@@ -209,6 +209,22 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: A commit with a dlint rule finding does not go in. A fix must change the code to fit the rule, not silence the finding. A finding that needs a refactor outside the slice goes to the user.
 - Owning architecture section: [Crate layout](architecture.md#crate-layout)
 
+**D-031 - Adopt the Rust build optimizations in the dev shell**
+- Status: Accepted
+- Decision: The flake dev shell provides mbx 1.31.0 (flake input `github:jdx/mr-boxington/v1.31.0`), clang and mold on Linux, and cargo-nextest. Cargo runs through the mbx wrapper. The host target links with clang and mold. The dev shell sets `MBX_LINKER=system`, `MBX_RESTORE_HARDLINK=false`, `MBX_TARGET_SEED=false`, and `MBX_TARGET_LANES=true`. The workspace dev profile uses `debug = "line-tables-only"`, and dependencies use `opt-level = 1` without debug information. mbx manages `target/` as a symbolic link.
+- Alternatives considered: Only the Cargo profile settings, without new tools.
+- Rationale: The user asked to run the build optimization skill and to make sure that mbx adopted the target folder as a symbolic link. The user approved all listed tools and settings (2026-11-27).
+- Consequences/constraints: The first entry into the dev shell after a change of the mbx pin compiles mbx from source. Restores as copies cost about 3.2 GiB more disk for each target. The repository has no CI, so it has no CI cache. The global mbx configuration of the user is a Nix store link and keeps its own limits.
+- Owning architecture section: [AGENTS.md, Repo Facts](../AGENTS.md#repo-facts)
+
+**D-032 - Kill a test after 60 seconds**
+- Status: Accepted
+- Decision: `.config/nextest.toml` kills a test after 60 seconds (`slow-timeout = { period = "60s", terminate-after = 1 }`). A slower test is a defect.
+- Alternatives considered: None. The user agreed this value as a general rule for all projects (D-104 of the global rules of the user).
+- Rationale: The global rule D-104 of the user.
+- Consequences/constraints: `cargo nextest run` skips doctests, so `cargo test --doc` runs separately.
+- Owning architecture section: [AGENTS.md, Repo Facts](../AGENTS.md#repo-facts)
+
 ## Limits
 
 **D-013 - The SSH connection stays open for 60 minutes after the last call**

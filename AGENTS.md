@@ -19,7 +19,15 @@ Check every commit of the cleanroom code with `dlint` (D-018).
 - The old code at the repository root (`src/`) is exempt. The cutover removes it.
 - Read the rules with `dlint skill` and `dlint explain <rule>`.
 
+## Verification
+
+- Run the tests with `nix develop -c cargo nextest run --workspace`. nextest kills a test after 60 seconds; a slower test is a defect (D-032).
+- Run `nix develop -c cargo test --doc --workspace` when a change touches a doc comment or a public API.
+- Run `nix develop -c cargo clippy --workspace --all-targets -- -D warnings -D clippy::all`.
+
 ## Repo Facts
 
 - Dev shell: `flake.nix` (rust-overlay toolchain from `rust-toolchain.toml`). Run Cargo through `nix develop -c`.
+- Build cache: the dev shell runs Cargo through mbx 1.31.0 and links the host target with clang and mold (D-031). `target/` is a symbolic link into the mbx cache. Never set `CARGO_TARGET_DIR`, `RUSTC_WRAPPER`, or `MBX_DISABLE` in a shell that builds this project. `MBX_DISABLE=1` runs plain Cargo for one command only.
+- Run local experiments in a subshell or with variables set on the command line only. A variable exported in a persistent shell, for example a `GIT_*` or `MBX_*` variable, changes every later command.
 - Test host for remote checks: the SSH alias `hetzner`. Its login shell is fish.

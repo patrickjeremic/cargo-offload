@@ -18,6 +18,13 @@ tempfile = "3.27"
 # Workspace crates
 offload-core = { path = "crates/offload-core" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
 # Old tool. The new tool replaces this package and `src/`. Its name
 # differs from the new `crates/cargo-offload` package, because package names
 # are unique in a workspace.
