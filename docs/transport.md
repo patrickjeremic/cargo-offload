@@ -11,6 +11,11 @@ The tool owns one multiplexed connection for each host:
 | `ControlMaster` | `auto` |
 | `ControlPath` | `$XDG_RUNTIME_DIR/cargo-offload/%C`. Without `XDG_RUNTIME_DIR`, a folder with mode `0700` in the temporary folder |
 | `ControlPersist` | 60 minutes (D-013) |
+| `ConnectTimeout` | 30 s (D-029) |
+| `ServerAliveInterval`, `ServerAliveCountMax` | 15 s, 4 (D-028) |
+| `ForwardAgent` | `yes` on the master only. See [Agent forwarding](#agent-forwarding). |
+
+Every `ssh` call ends its options with `--` before the host, and the client rejects a host that is empty or starts with `-` (D-030).
 
 rsync and `nix copy` reuse the same connection.
 
@@ -147,9 +152,19 @@ exit "$rc"
 - The script sends `SIGTERM` and not `SIGINT`. POSIX `sh` starts an asynchronous list with `SIGINT` ignored when job control is off.
 - The script does not use `set -m`. bash and dash accept it without a TTY, but zsh and busybox sh refuse it.
 - The script does not use `setsid`. macOS has no `setsid` command: <https://stackoverflow.com/questions/36590905/is-setsid-command-missing-on-os-x>.
-- When Cargo exits, the script stops the watcher and exits with the exit code of Cargo. The open standard input does not delay the exit.
+- When Cargo exits, the script stops the watcher and the watchdog (see below) and exits with the exit code of Cargo. The open standard input does not delay the exit.
 
 The watcher is necessary. sshd sends no signal to a session without a TTY when the client stops. A child that writes output stops on `SIGPIPE`, but a silent child continues. A long rustc step writes nothing.
+
+The end of file arrives only when the connection closes. A connection that dies without a close, for example when a laptop sleeps, sends nothing. On `hetzner` on 2026-11-27, a remote child was still running 30, 60, and 120 s after the local master froze. It stopped only when the master really closed.
+
+The script therefore also runs a watchdog (D-027):
+
+- After the status line `ready`, the client writes one empty line every 15 s on the standard input.
+- The watcher counts the lines in a file of the workspace. A second loop checks that count every 15 s.
+- The loop runs each 15 s wait in the background and waits for it. When Cargo exits, the script sends `SIGUSR1` to the loop, which stops its running wait and exits; the script waits for the loop, so no process outlives the call. The loop traps `SIGUSR1` and not `SIGTERM`: a child that a shell forks while a trap is set can lose a signal before it resets the trap, so the wait would survive a `SIGTERM`.
+- When the count has not changed for 60 s, the loop sends `SIGTERM` to the process group, as the watcher does at end of file.
+- The client starts the heartbeat only after `ready`. The remote script has read the whole pack at that point, so no heartbeat byte mixes with the pack.
 
 Evidence on `hetzner`, 2026-11-27, through the ControlMaster, with `sleep 600` in place of Cargo:
 
@@ -209,10 +224,13 @@ Measured on `hetzner` on 2026-11-27, ping 13.5 ms: one call over the shared conn
 
 A repair (`stale tree` or `stale env`) adds one call. It occurs after a wipe, on a new host, or after a change of the dev shell.
 
-## Limits to agree
+## Limits
 
-These values are not agreed yet. The slice that adds them asks the user first:
+| Setting | Value | Decision |
+|---|---|---|
+| `ConnectTimeout` | 30 s | D-029 |
+| `ServerAliveInterval`, `ServerAliveCountMax` | 15 s, 4 | D-028 |
+| Heartbeat interval, watchdog timeout | 15 s, 60 s | D-027 |
+| `ControlPersist` | 60 minutes | D-013 |
 
-- SSH connect timeout.
-- SSH keepalive interval and count.
-- Timeouts of the rustup download in plain mode.
+Still open: the timeouts of the rustup download in plain mode. The slice that adds plain mode asks the user first.

@@ -9,6 +9,15 @@ clap = { version = "4.5", features = ["derive", "env"] }
 # Hashing
 sha2 = "0.10"
 
+# Operating system
+rustix = { version = "1.1", features = ["process", "termios"] }
+
+# Testing
+tempfile = "3.27"
+
+# Workspace crates
+offload-core = { path = "crates/offload-core" }
+
 # Old tool. The new tool replaces this package and `src/`. Its name
 # differs from the new `crates/cargo-offload` package, because package names
 # are unique in a workspace.

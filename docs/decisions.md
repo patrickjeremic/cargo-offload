@@ -190,6 +190,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: Without the namespace, a dev shell with mbx needs an mbx-managed local `target/`, and `doctor` warns. The work tree never goes to the local path on the remote disk, because it could collide with a real checkout there.
 - Owning architecture section: [Same paths](target-sync.md#same-paths)
 
+**D-030 - Guard the host against option injection twice**
+- Status: Accepted
+- Decision: The client rejects a host that is empty or starts with `-`. Each `ssh` call also puts `--` before the host.
+- Alternatives considered: Only the check.
+- Rationale: A host such as `-oProxyCommand=...` would be an option for `ssh` and could run commands. The user chose both layers.
+- Consequences/constraints: The check gives a clear early error. The `--` also protects a call path that does not use the checked host type.
+- Owning architecture section: [SSH session](transport.md#ssh-session)
+
 ## Workflow
 
 **D-018 - Check every commit with dlint**
@@ -226,3 +234,27 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: Each sync adds one pack file. The 2 weeks keep parallel syncs safe, because a pack can stay unreferenced until its ref update. The user agreed to the git values (2026-11-27).
 - Consequences/constraints: The script sets no `gc.*` option.
 - Owning architecture section: [Apply on the remote host](sync.md#apply-on-the-remote-host)
+
+**D-027 - Stop an orphaned remote build after 60 s without a heartbeat**
+- Status: Accepted
+- Decision: After the status line `ready`, the client writes one heartbeat line every 15 s on the standard input of the Cargo call. When the remote script sees no heartbeat for 60 s, it stops Cargo and releases the workspace lock.
+- Alternatives considered: No heartbeat; an orphan runs until sshd notices.
+- Rationale: On `hetzner` on 2026-11-27, a remote child was still running 30, 60, and 120 s after the local connection froze without a close. 60 s rides out normal network interruptions such as Wi-Fi roaming or a VPN reconnect. An orphan then costs at most 60 s of host time and lock time. The user agreed these values (2026-11-27).
+- Consequences/constraints: The heartbeat starts only after `ready`, so no heartbeat byte can mix with the pack. The watchdog uses only POSIX `sh`.
+- Owning architecture section: [Terminal](transport.md#terminal)
+
+**D-028 - The client gives up on a dead connection after 60 s**
+- Status: Accepted
+- Decision: Every `ssh` call sets `ServerAliveInterval=15` and `ServerAliveCountMax=4`.
+- Alternatives considered: The operating system default, which can wait many minutes.
+- Rationale: The client then reports a dead connection with a clear error after 60 s, the same time as the remote watchdog of D-027. The user agreed these values (2026-11-27).
+- Consequences/constraints: The values apply to the shared connection, so rsync and `nix copy` get them as well.
+- Owning architecture section: [SSH session](transport.md#ssh-session)
+
+**D-029 - Connection timeout of 30 s**
+- Status: Accepted
+- Decision: Every `ssh` call sets `ConnectTimeout=30`.
+- Alternatives considered: The operating system default of about 2 minutes on Linux.
+- Rationale: A new connection to `hetzner` took about 0.45 s on 2026-11-27. 30 s is an upper bound for slow networks and a VPN that still connects. Smartcard PIN entry comes after this phase and does not count against it. The user agreed this value (2026-11-27).
+- Consequences/constraints: None.
+- Owning architecture section: [SSH session](transport.md#ssh-session)

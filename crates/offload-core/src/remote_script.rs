@@ -1,0 +1,369 @@
+//! The remote POSIX `sh` script of one call, and the bootstrap that starts
+//! it under any login shell.
+//!
+//! See `docs/transport.md`, sections "Remote script", "Bootstrap",
+//! "Workspace lock", and "Terminal". Every value goes into the script text
+//! as a [`ShellWord`]; the fixed parts below hold no value of the caller.
+
+use std::num::NonZeroU16;
+
+use crate::{
+    ShellWord,
+    limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
+    status::Status,
+};
+
+/// The command line of every remote script call.
+///
+/// SSH hands it to the login shell of the remote user, which is not always
+/// POSIX (fish on the test host). Inside its single quotes it holds no
+/// backslash and no single quote, so POSIX shells and fish read it the same
+/// way. It reads the script length, then exactly that many script bytes
+/// with `dd bs=1`, and runs the script in the same `sh`. The bytes after
+/// the script stay on standard input for the script.
+pub const BOOTSTRAP_COMMAND: &str =
+    r#"sh -c 'IFS= read -r n && s=$(dd bs=1 count="$n" 2>/dev/null) && eval "$s"'"#;
+
+/// Whether `command` is one single-quoted word after a prefix, with no
+/// backslash anywhere and no single quote inside the quotes. fish and POSIX
+/// shells then split it the same way.
+fn is_fish_safe(command: &str) -> bool {
+    command.matches('\'').count() == 2 && !command.contains('\\')
+}
+
+/// One command of the script: a program and its arguments, each a quoted
+/// word.
+///
+/// ```
+/// use offload_core::{ScriptCommand, ShellWord};
+///
+/// let cargo = ScriptCommand::new(ShellWord::quote("cargo")?)
+///     .arg(ShellWord::quote("build")?);
+/// # Ok::<(), offload_core::QuoteError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptCommand(Vec<ShellWord>);
+
+impl ScriptCommand {
+    /// A command that runs `program` without arguments.
+    #[must_use]
+    pub fn new(program: ShellWord) -> Self {
+        Self(vec![program])
+    }
+
+    /// Appends one argument.
+    #[must_use]
+    pub fn arg(mut self, arg: ShellWord) -> Self {
+        self.0.push(arg);
+        self
+    }
+
+    /// Appends arguments in order.
+    #[must_use]
+    pub fn args(mut self, args: impl IntoIterator<Item = ShellWord>) -> Self {
+        self.0.extend(args);
+        self
+    }
+
+    fn push_to(&self, text: &mut String) {
+        debug_assert!(!self.0.is_empty(), "new() always sets the program");
+        for (index, word) in self.0.iter().enumerate() {
+            if index > 0 {
+                text.push(' ');
+            }
+            text.push_str(word.as_str());
+        }
+    }
+}
+
+/// How remote Cargo writes for the local terminal (`docs/transport.md`,
+/// section "Terminal"). The call has no TTY, so Cargo cannot see the local
+/// terminal itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalStyle {
+    /// The local standard error is no terminal. Cargo keeps its defaults.
+    #[default]
+    Plain,
+    /// The local standard error is a terminal of unknown width:
+    /// `CARGO_TERM_COLOR=always` only. Cargo needs a width for a progress
+    /// bar without a TTY.
+    Color,
+    /// The local standard error is a terminal `width` columns wide:
+    /// color, and a progress bar of that width.
+    ColorAndProgress {
+        /// Terminal width in columns.
+        width: NonZeroU16,
+    },
+}
+
+impl TerminalStyle {
+    fn push_exports(self, text: &mut String) {
+        let (color, progress_width) = match self {
+            Self::Plain => return,
+            Self::Color => ("always", None),
+            Self::ColorAndProgress { width } => ("always", Some(width)),
+        };
+        push_export(text, "CARGO_TERM_COLOR", color);
+        if let Some(width) = progress_width {
+            push_export(text, "CARGO_TERM_PROGRESS_WHEN", "always");
+            push_export(text, "CARGO_TERM_PROGRESS_WIDTH", &width.to_string());
+        }
+    }
+}
+
+/// `name` is a fixed variable name of this module, not a caller value.
+fn push_export(text: &mut String, name: &str, value: &str) {
+    debug_assert!(
+        name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
+        "export names are fixed literals of this module"
+    );
+    let value = ShellWord::quote(value).expect("terminal values hold no NUL byte");
+    push_line(text, &["export ", name, "=", value.as_str()]);
+}
+
+fn push_line(text: &mut String, parts: &[&str]) {
+    for part in parts {
+        text.push_str(part);
+    }
+    text.push('\n');
+}
+
+/// Takes the workspace lock on descriptor 9 with the first tool the host
+/// has (`docs/transport.md`, section "Workspace lock"). All three call
+/// `flock(2)` on the same open file, so they exclude each other. The lock
+/// tools themselves keep descriptor 9; every other child closes it.
+const LOCK_STEP: &str = r#"if command -v flock >/dev/null 2>&1; then
+  flock 9
+elif command -v lockf >/dev/null 2>&1; then
+  lockf -s 9
+elif command -v perl >/dev/null 2>&1; then
+  perl -MFcntl=:flock -e 'open(my $h, ">&=", 9) or die "$!"; flock($h, LOCK_EX) or die "$!"'
+else
+  echo 'cargo-offload: the remote host has none of flock, lockf, and perl for the workspace lock' >&2
+  exit 1
+fi
+"#;
+
+/// Counts heartbeat lines from the saved standard input, and stops the
+/// process group of the call at end of file. sshd starts a session without
+/// a TTY in its own session, so the group holds only this call. `SIGTERM`
+/// and not `SIGINT`: an asynchronous list starts with `SIGINT` ignored.
+const WATCHER: &str = r#"(
+  while IFS= read -r _; do echo >>"$hb"; done
+  kill -TERM 0
+) <&3 >/dev/null 2>&1 9>&- &
+w=$!
+"#;
+
+/// Builds the remote script of one call.
+///
+/// The script locks the workspace, reads the pack, prints the status line
+/// `ready`, and runs the command as an asynchronous list. A watcher stops
+/// the call at end of standard input, and a watchdog stops it after
+/// [`WATCHDOG_QUIET_TICKS`](crate::limits::WATCHDOG_QUIET_TICKS) ticks
+/// without a heartbeat line (D-027). The script exits with the exit code of
+/// the command.
+///
+/// ```
+/// use offload_core::{RemoteScript, ScriptCommand, ShellWord};
+///
+/// let script = RemoteScript::builder(
+///     ShellWord::quote(".cache/cargo-offload/ws/0123")?,
+///     ShellWord::quote(".cache/cargo-offload/ws/0123/src")?,
+///     ScriptCommand::new(ShellWord::quote("cargo")?).arg(ShellWord::quote("test")?),
+/// )
+/// .build();
+/// assert!(script.as_str().starts_with("set -eu\n"));
+/// assert!(script.stdin_prefix().starts_with(format!("{}\n", script.as_str().len()).as_bytes()));
+/// # Ok::<(), offload_core::QuoteError>(())
+/// ```
+#[derive(Clone, Debug)]
+#[must_use = "a builder does nothing until build()"]
+pub struct ScriptBuilder {
+    workspace: ShellWord,
+    work_dir: ShellWord,
+    command: ScriptCommand,
+    pack_reader: Option<ScriptCommand>,
+    terminal: TerminalStyle,
+    watchdog_tick: ScriptCommand,
+}
+
+impl ScriptBuilder {
+    /// Reads the pack from standard input before the status line. The
+    /// reader must stop at the end of the pack, because standard input
+    /// stays open after it; `git index-pack --stdin` does. Its standard
+    /// output goes to `/dev/null`, so the status line stays the first line.
+    pub fn pack_reader(mut self, reader: ScriptCommand) -> Self {
+        self.pack_reader = Some(reader);
+        self
+    }
+
+    /// Sets the terminal environment of the command.
+    pub const fn terminal(mut self, terminal: TerminalStyle) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    /// Replaces the wait of one watchdog tick. The default is
+    /// `sleep 15` (D-027). Tests drive the ticks themselves.
+    pub fn watchdog_tick(mut self, tick: ScriptCommand) -> Self {
+        self.watchdog_tick = tick;
+        self
+    }
+
+    /// Generates the script text.
+    pub fn build(self) -> RemoteScript {
+        let mut text = String::from("set -eu\n");
+
+        // Lock the workspace; every later child closes descriptor 9.
+        push_line(&mut text, &["ws=", self.workspace.as_str()]);
+        text.push_str("mkdir -p -- \"$ws\"\n");
+        push_line(&mut text, &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""]);
+        text.push_str(LOCK_STEP);
+
+        // Read the pack; nothing else may write to standard output before
+        // the status line.
+        if let Some(reader) = &self.pack_reader {
+            reader.push_to(&mut text);
+            text.push_str(" >/dev/null 9>&-\n");
+        }
+        push_line(&mut text, &["cd -- ", self.work_dir.as_str()]);
+        self.terminal.push_exports(&mut text);
+
+        // Reset the heartbeat count, then report `ready`. The client starts
+        // the heartbeat only after this line.
+        push_line(&mut text, &["hb=\"$ws/", RemoteScript::HEARTBEAT_FILE, "\""]);
+        text.push_str(": >\"$hb\"\n");
+        let ready = ShellWord::quote(Status::Ready.line()).expect("status lines hold no NUL byte");
+        push_line(&mut text, &["printf '%s\\n' ", ready.as_str()]);
+
+        // Run the command with its watcher and watchdog, and exit with its
+        // exit code. The script waits for the watchdog, which waits for its
+        // tick, so no process outlives the call.
+        text.push_str("exec 3<&0\n");
+        self.command.push_to(&mut text);
+        text.push_str(" </dev/null 9>&- &\nc=$!\n");
+        text.push_str(WATCHER);
+        self.push_watchdog(&mut text);
+        text.push_str(
+            "exec 3<&-\nset +e\nwait \"$c\"\nrc=$?\n\
+             kill \"$w\" 2>/dev/null\nkill -s USR1 \"$d\" 2>/dev/null\nwait \"$d\"\nexit \"$rc\"\n",
+        );
+        RemoteScript {
+            text,
+            reads_pack: self.pack_reader.is_some(),
+        }
+    }
+
+    /// Compares the heartbeat count after each tick, and stops the process
+    /// group after the agreed number of ticks without a change (D-027).
+    ///
+    /// The tick runs in the background, so that a signal to the watchdog
+    /// interrupts `wait` at once. On `SIGUSR1` from the script, the trap
+    /// stops the running tick and waits for it, so no tick outlives the
+    /// call. `$!` is the newest tick even when the signal arrives right
+    /// after its start; before the first tick it is the watcher, which the
+    /// script stops anyway.
+    ///
+    /// The trap is on `SIGUSR1` and not on `SIGTERM`: a child forked while
+    /// a trap is set keeps the trap handler until it resets it, and drops a
+    /// signal that arrives in between. With no `SIGTERM` trap, the tick
+    /// takes `SIGTERM` with the default action at every moment, also from
+    /// `kill -TERM 0`.
+    fn push_watchdog(&self, text: &mut String) {
+        text.push_str(
+            "(\n  trap 'kill -s TERM \"$!\" 2>/dev/null || :; wait \"$!\" || :; exit 0' USR1\n  \
+             seen=0\n  quiet=0\n  while :; do\n    ",
+        );
+        self.watchdog_tick.push_to(text);
+        text.push_str(" &\n    wait \"$!\"");
+        text.push_str(
+            "\n    n=$(($(wc -l <\"$hb\")))\n    \
+             if [ \"$n\" -ne \"$seen\" ]; then seen=$n; quiet=0; else quiet=$((quiet + 1)); fi\n",
+        );
+        push_line(
+            text,
+            &[
+                "    if [ \"$quiet\" -ge ",
+                &WATCHDOG_QUIET_TICKS.to_string(),
+                " ]; then kill -TERM 0; fi",
+            ],
+        );
+        text.push_str("  done\n) </dev/null >/dev/null 2>&1 9>&- &\nd=$!\n");
+    }
+}
+
+/// The text of one remote script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteScript {
+    text: String,
+    reads_pack: bool,
+}
+
+impl RemoteScript {
+    /// Name of the lock file in the workspace folder.
+    pub const LOCK_FILE: &str = "lock";
+
+    /// Name of the heartbeat count file in the workspace folder. The
+    /// watcher adds one line for each heartbeat.
+    pub const HEARTBEAT_FILE: &str = "heartbeats";
+
+    /// Starts a script that runs `command` in `work_dir`.
+    ///
+    /// `workspace` is the folder of the lock and the heartbeat count; the
+    /// script creates it. A relative path is relative to the home folder of
+    /// the remote user, where SSH starts the login shell.
+    pub fn builder(
+        workspace: ShellWord,
+        work_dir: ShellWord,
+        command: ScriptCommand,
+    ) -> ScriptBuilder {
+        ScriptBuilder {
+            workspace,
+            work_dir,
+            command,
+            pack_reader: None,
+            terminal: TerminalStyle::Plain,
+            watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
+                .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
+        }
+    }
+
+    /// The script text.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the script reads a pack before its status line. The client
+    /// sends a pack exactly then.
+    #[inline]
+    #[must_use]
+    pub const fn reads_pack(&self) -> bool {
+        self.reads_pack
+    }
+
+    /// The start of standard input for [`BOOTSTRAP_COMMAND`]: the script
+    /// length in bytes as decimal digits, a newline, and the script. The
+    /// pack follows when the script reads one; after it the client writes
+    /// only heartbeat lines, and only after the status line `ready`.
+    #[must_use]
+    pub fn stdin_prefix(&self) -> Vec<u8> {
+        debug_assert!(
+            is_fish_safe(BOOTSTRAP_COMMAND),
+            "docs/transport.md: the bootstrap holds no backslash and no single quote \
+             inside its single quotes, so fish reads it as POSIX sh does"
+        );
+        let len = self.text.len().to_string();
+        let mut prefix = Vec::with_capacity(len.len() + 1 + self.text.len());
+        prefix.extend_from_slice(len.as_bytes());
+        prefix.push(b'\n');
+        prefix.extend_from_slice(self.text.as_bytes());
+        prefix
+    }
+}
+
+#[cfg(test)]
+#[path = "remote_script_tests.rs"]
+mod tests;

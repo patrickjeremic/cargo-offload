@@ -1,0 +1,134 @@
+use tempfile::TempDir;
+
+use super::*;
+
+fn os(value: &str) -> Option<OsString> {
+    Some(OsString::from(value))
+}
+
+#[test]
+fn state_dir_prefers_an_absolute_xdg_state_home() {
+    let dir = state_dir(os("/xdg/state"), os("/home/me")).expect("dir");
+    assert_eq!(dir, Path::new("/xdg/state/cargo-offload"));
+}
+
+#[test]
+fn state_dir_ignores_an_empty_or_relative_xdg_state_home() {
+    for xdg in [None, os(""), os("relative/state")] {
+        let dir = state_dir(xdg.clone(), os("/home/me")).expect("dir");
+        assert_eq!(dir, Path::new("/home/me/.local/state/cargo-offload"), "{xdg:?}");
+    }
+}
+
+#[test]
+fn state_dir_needs_a_home() {
+    for home in [None, os(""), os("relative")] {
+        assert!(matches!(state_dir(None, home), Err(LocalStateError::NoHome)));
+    }
+}
+
+#[test]
+fn control_dir_path_falls_back_to_a_folder_per_user() {
+    let temp = Path::new("/tmp");
+    assert_eq!(
+        control_dir_path(os("/run/user/1000"), temp, 1000),
+        Path::new("/run/user/1000/cargo-offload")
+    );
+    assert_eq!(
+        control_dir_path(None, temp, 1000),
+        Path::new("/tmp/cargo-offload-1000")
+    );
+    assert_eq!(
+        control_dir_path(os("run/user/1000"), temp, 1000),
+        Path::new("/tmp/cargo-offload-1000")
+    );
+}
+
+fn own_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+#[test]
+fn prepare_control_dir_creates_a_private_folder() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("sockets");
+    prepare_control_dir(&path, own_uid()).expect("prepared");
+    let mode = fs::metadata(&path).expect("created").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    prepare_control_dir(&path, own_uid()).expect("an existing private folder is fine");
+}
+
+#[test]
+fn prepare_control_dir_rejects_a_folder_open_to_others() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("sockets");
+    fs::create_dir(&path).expect("create");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert!(matches!(
+        prepare_control_dir(&path, own_uid()),
+        Err(LocalStateError::NotPrivate(_))
+    ));
+}
+
+#[test]
+fn prepare_control_dir_rejects_a_folder_of_another_user() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("sockets");
+    assert!(matches!(
+        prepare_control_dir(&path, own_uid().wrapping_add(1)),
+        Err(LocalStateError::NotPrivate(_))
+    ));
+}
+
+#[test]
+fn prepare_control_dir_rejects_white_space_before_it_creates_anything() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("my sockets");
+    assert!(matches!(
+        prepare_control_dir(&path, own_uid()),
+        Err(LocalStateError::ControlDir(_))
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
+fn client_id_is_created_once_and_read_back() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("state");
+    let first = load_or_create_with(&dir, || Ok([1; ClientId::LEN])).expect("created");
+    let second = load_or_create_with(&dir, || panic!("an existing ID needs no random bytes"))
+        .expect("read back");
+    assert_eq!(first, ClientId::from_bytes([1; ClientId::LEN]));
+    assert_eq!(second, first);
+    let names: Vec<OsString> = fs::read_dir(&dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(names, [OsString::from(CLIENT_ID_FILE)], "no temporary file stays");
+}
+
+#[test]
+fn a_racing_first_run_keeps_the_id_that_was_published_first() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("state");
+    let path = dir.join(CLIENT_ID_FILE);
+    // The other run publishes its ID after this run found no file and
+    // before this run publishes its own candidate.
+    let id = load_or_create_with(&dir, || {
+        fs::write(&path, [2; ClientId::LEN]).expect("other run publishes");
+        Ok([3; ClientId::LEN])
+    })
+    .expect("loaded");
+    assert_eq!(id, ClientId::from_bytes([2; ClientId::LEN]));
+    assert_eq!(fs::read(&path).expect("read"), [2; ClientId::LEN]);
+}
+
+#[test]
+fn client_id_of_the_wrong_length_is_an_error() {
+    let temp = TempDir::new().expect("temp dir");
+    fs::write(temp.path().join(CLIENT_ID_FILE), b"short").expect("write");
+    assert!(matches!(
+        load_or_create_with(temp.path(), || panic!("a corrupt ID is not replaced")),
+        Err(LocalStateError::CorruptClientId(_))
+    ));
+}

@@ -1,6 +1,21 @@
 //! `cargo offload`: run Cargo on a remote host and continue locally.
 
 mod cli;
+#[allow(
+    dead_code,
+    reason = "the Cargo commands use the transport once a remote workspace exists"
+)]
+mod local_state;
+#[allow(
+    dead_code,
+    reason = "the Cargo commands use the transport once a remote workspace exists"
+)]
+mod runner;
+#[allow(
+    dead_code,
+    reason = "the Cargo commands use the transport once a remote workspace exists"
+)]
+mod ssh_session;
 
 use std::process::ExitCode;
 

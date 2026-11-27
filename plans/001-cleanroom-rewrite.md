@@ -33,7 +33,7 @@ Target workflow: agent-orchestration
 - The exit code of Cargo, and of a locally run binary, passes through unchanged.
 - The tool never changes the refs, the index, or the object store of the user repository.
 - The tool never adds `--target` by itself.
-- Agree each new limit with the user before it goes into code. Open limits: SSH connect timeout, SSH keepalive interval and count, rustup download timeouts.
+- Agree each new limit with the user before it goes into code. Agreed so far: D-013, D-014, D-024, D-027, D-028, D-029. Still open: rustup download timeouts.
 - Tests need no network and no remote host. Shell tests run the generated script locally with `sh` in a temporary folder.
 - Before each commit, run `dlint --staged` and fix each rule finding in the cleanroom code under `crates/` (D-018). The old code is exempt. Subagents run `dlint --diff` before they hand off and report its output.
 - Keep the old root package working until the cutover slice.
@@ -71,10 +71,10 @@ Target workflow: agent-orchestration
   Depends on: Slice 1
   Parallel: no - all later slices build on it.
 
-- [ ] Slice 3: SSH session, remote script runner, and status line
+- [x] Slice 3: SSH session, remote script runner, and status line
   Goal: Run one generated script on the remote host over the shared connection.
-  Acceptance: The tool owns the `ControlMaster` with `ControlPersist` 60 minutes (D-013). The core crate generates the script and parses the status line (`ready`, `stale tree`, `stale env`, `missing rustup`). The exit code passes through. Color and progress environment come from the local terminal. Cancellation follows the result of Slice 1. The connect timeout and the keepalive values are agreed with the user before they go into code.
-  Verification: Core unit tests for quoting and status parsing. A shell test runs the script locally with `sh`. A manual call against the test host shows streamed output and exit code 101 for a failing test.
+  Acceptance: The tool owns one `ControlMaster` for each host, opened with `ForwardAgent=yes`, with `ControlPersist` 60 minutes (D-013), `ConnectTimeout=30` (D-029), and `ServerAliveInterval=15`, `ServerAliveCountMax=4` (D-028); it checks for a running master with `ssh -O check` and opens one with `-fN` when needed. Every `ssh` call puts `--` before the host (D-030). The client creates a random `ClientId` once and stores it in its local state folder. The core crate generates the script and its bootstrap stream (`docs/transport.md`: Bootstrap, Workspace lock, Terminal) and parses the status line (`ready`, `stale tree`, `stale env`, `missing rustup`). The exit code passes through. Color and progress environment come from the local terminal. The stdin watcher stops the remote process group at end of file, and the heartbeat watchdog stops it after 60 s without a heartbeat line; the client writes a heartbeat every 15 s after `ready` (D-027). The binary keeps its placeholder for Cargo commands until a remote workspace exists.
+  Verification: Core unit tests for the script text, the bootstrap stream, and status parsing. Shell tests run the generated script locally with `sh` in a temporary folder: streamed output, exit code 101, and the stdin watcher. The watchdog test uses no real time: the core generates the watchdog with an injectable tick command (production: `sleep 15`), and the test drives the ticks through a FIFO and asserts the stop after the fourth tick without a heartbeat. A manual run against `hetzner` with a throwaway driver outside the repository: streamed output, exit code 101, Ctrl-C stops the remote child, and a frozen master (SIGSTOP) leads to a stopped remote child within the watchdog time.
   Depends on: Slice 2
   Parallel: no - Track A and Track B both need the runner.
 
@@ -85,12 +85,12 @@ Target workflow: agent-orchestration
   Depends on: Slice 3
   Parallel: yes - touches only the sync modules; Track B touches only the environment modules.
 
-- [ ] Slice 5 (Track A): Submodules and path dependencies outside the repository
+- [ ] Slice 5 (Track C): Submodules and path dependencies outside the repository
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
-  Depends on: Slice 4
-  Parallel: yes - same reason as Slice 4.
+  Depends on: Slice 9
+  Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
 - [ ] Slice 6 (Track B): Nix mode
   Goal: Run Cargo in the project dev shell on the remote host, as described in `docs/environment.md`.
@@ -99,18 +99,18 @@ Target workflow: agent-orchestration
   Depends on: Slice 3
   Parallel: yes - touches only the environment modules.
 
-- [ ] Slice 7 (Track B): Plain mode with the rustup prompt
+- [ ] Slice 7 (Track D): Plain mode with the rustup prompt
   Goal: Run Cargo through rustup when the project has no flake.
   Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`. Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup download timeouts are agreed with the user before they go into code.
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
-  Depends on: Slice 6
-  Parallel: yes - same reason as Slice 6.
+  Depends on: Slice 9
+  Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
 - [ ] Slice 8: Same paths (join gate)
   Goal: The remote Cargo sees the local `CARGO_HOME` path and the local worktree path, as described in `docs/target-sync.md` (D-026).
   Acceptance: The client sends both absolute paths. On Linux with unprivileged user namespaces, the script runs Cargo in a mount namespace with a `tmpfs` root and `pivot_root`, with `~/.cache/cargo-offload/cargo-home` at the local `CARGO_HOME` path and the remote work tree at the local worktree path. It never writes to the real filesystem at those paths. Otherwise it sets `CARGO_HOME` to the local path when the remote user can use it, without mirroring the work tree. Otherwise it runs Cargo with its normal `CARGO_HOME`, and the client prints one warning for each host that names the reason. Any failed namespace step selects the next method; an exit trap removes temporary folders. The core crate selects the method from facts that the script reports.
   Verification: Core tests for the method selection. Manual calls against `hetzner` for a worktree under `/home`, one under `/tmp`, and a path with a missing top-level folder: inside the namespace, `pwd` and `CARGO_HOME` show the local paths, and the real filesystem of the host is unchanged.
-  Depends on: Slice 5, Slice 7
+  Depends on: Slice 4, Slice 6
   Parallel: no - join gate of Track A and Track B.
 
 - [ ] Slice 9: Target sync and local run
@@ -124,8 +124,8 @@ Target workflow: agent-orchestration
   Goal: A second worktree of the same repository downloads only the target content that no local worktree has (D-019).
   Acceptance: The remote script lists the target files to sync with their size and content hash, from a hash cache keyed by inode, size, and file time. The client keeps a local index of the files that earlier syncs wrote into each worktree, with their hashes. Files with a known hash are copied locally from a sibling worktree after a size and time check, with a reflink where the filesystem supports it and never with a hard link. rsync transfers only the remaining files, with delta and compression. Parallel syncs of different worktrees do not corrupt the index.
   Verification: A manual run against `hetzner` with two local worktrees: the first sync of the second worktree transfers only the differing files, and local Cargo is `Fresh` in both worktrees. Core tests for the manifest parsing and the copy decision.
-  Depends on: Slice 9
-  Parallel: no - extends the target sync.
+  Depends on: Slice 5, Slice 7
+  Parallel: no - join gate of Track C and Track D; extends the target sync.
 
 - [ ] Slice 11: `gc` and `doctor`
   Goal: Remote housekeeping and diagnosis.
@@ -158,8 +158,10 @@ Target workflow: agent-orchestration
 
 ## Handoff Notes
 
-- Track A (sync): Slices 4 and 5. Track B (environment): Slices 6 and 7. Both start after Slice 3 is merged and verified.
-- Join gate: Slice 8 starts after both tracks are merged into the integration branch and pass verification.
+- Order (user decision, 2026-11-27): the Nix path first, so that the full flow is testable early. `cargo offload test` works after Slices 4 and 6; local continuation works after Slice 9.
+- Track A (sync): Slice 4. Track B (environment): Slice 6. Both start after Slice 3 is merged and verified.
+- Join gate: Slice 8 starts after Tracks A and B are merged into the integration branch and pass verification. Slice 9 follows.
+- Track C (sync): Slice 5. Track D (environment): Slice 7. Both start after Slice 9. Slice 10 is their join gate.
 - All other slices run one at a time, in order.
 - Every limit value in code cites its ledger ID. Ask the user before any limit that has no ledger entry.
 - The main agent runs `dlint --staged` after staging each slice and before the commit (D-018). Only findings in `crates/` block a commit; the old root package is exempt and the cutover slice removes it.
@@ -172,3 +174,4 @@ Target workflow: agent-orchestration
 - Cross-system use (D-025). Gate: test on a macOS client whether a synced `target/<triple>/` stays `Fresh` before this ships.
 - A first path method that uses `profile.trim-paths` when a project turns it on and Cargo removes absolute paths from fingerprints (rust-lang/cargo#17556).
 - An include list for ignored files that a build needs.
+- Harden the watchdog loop of the remote script against `set -e`: a failed read of the heartbeat file must not end the watchdog silently (D-027). Do it with the next change to the remote script.

@@ -1,0 +1,376 @@
+//! Boundary tests: the generated script runs in a local `sh` through the
+//! same bootstrap command that SSH gives the login shell.
+//!
+//! Each call starts in its own process group, as sshd starts a session
+//! without a TTY in its own session, so that `kill -TERM 0` of the script
+//! stays inside the call. No test waits on time: the watchdog ticks come
+//! from a FIFO that the test writes, and every wait is for an event.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::MetadataExt,
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    thread,
+};
+
+use offload_core::{BOOTSTRAP_COMMAND, RemoteScript, ScriptCommand, ShellWord};
+use tempfile::TempDir;
+
+const SIGTERM: i32 = 15;
+
+fn word(value: &str) -> ShellWord {
+    ShellWord::quote(value).expect("test values have no NUL byte")
+}
+
+fn path_word(path: &Path) -> ShellWord {
+    ShellWord::quote_os(path.as_os_str()).expect("temp paths are UTF-8")
+}
+
+/// `sh -c <body> sh <args>...`: a test command written as shell text.
+fn sh(body: &str, args: &[&Path]) -> ScriptCommand {
+    ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word(body))
+        .arg(word("sh"))
+        .args(args.iter().map(|arg| path_word(arg)))
+}
+
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().expect("mkfifo runs");
+    assert!(status.success(), "mkfifo {}", path.display());
+}
+
+/// Writes one line into a FIFO. The open blocks until a reader opens it.
+fn write_fifo(path: &Path, line: &str) {
+    let mut fifo = OpenOptions::new().write(true).open(path).expect("open FIFO");
+    writeln!(fifo, "{line}").expect("write FIFO");
+}
+
+/// The test side of the watchdog ticks. Each tick command first writes
+/// `tick` into the `reach` FIFO, then waits for one line on the `pass`
+/// FIFO. The test therefore knows when the watchdog has reached a tick,
+/// which is after it checked the tick before, and decides when the tick
+/// ends. Each FIFO carries one line per tick: the test writes `pass` only
+/// after it read the `reach` line of the same tick, and the next tick
+/// starts only after this one ended.
+struct Ticks {
+    reach: PathBuf,
+    pass: PathBuf,
+}
+
+impl Ticks {
+    fn command(&self) -> ScriptCommand {
+        sh(
+            r#"echo tick >"$1"; read -r _ <"$2""#,
+            &[self.reach.as_path(), self.pass.as_path()],
+        )
+    }
+
+    /// Waits until the watchdog runs tick `tick`.
+    fn reach(&self, tick: u32) {
+        println!("step: wait for tick {tick}");
+        let mut line = String::new();
+        File::open(&self.reach)
+            .and_then(|mut fifo| fifo.read_to_string(&mut line))
+            .expect("read tick FIFO");
+        assert_eq!(line, "tick\n");
+    }
+
+    /// Ends the tick that the watchdog runs.
+    fn pass(&self) {
+        write_fifo(&self.pass, "pass");
+    }
+}
+
+/// Folders and FIFOs of one test. The workspace path holds a space and a
+/// single quote, so each run also proves the quoting of caller values.
+struct Fixture {
+    _root: TempDir,
+    workspace: PathBuf,
+    work_dir: PathBuf,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().expect("temp dir");
+        let workspace = root.path().join("work space's");
+        let work_dir = root.path().join("src");
+        fs::create_dir(&work_dir).expect("work dir");
+        Self {
+            root: root.path().to_path_buf(),
+            _root: root,
+            workspace,
+            work_dir,
+        }
+    }
+
+    fn fifo(&self, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        mkfifo(&path);
+        path
+    }
+
+    fn ticks(&self, name: &str) -> Ticks {
+        Ticks {
+            reach: self.fifo(name),
+            pass: self.fifo(&format!("{name}-pass")),
+        }
+    }
+
+    /// A script for `command` whose watchdog ticks come from `ticks`.
+    fn script(&self, command: ScriptCommand, ticks: &Ticks) -> RemoteScript {
+        RemoteScript::builder(path_word(&self.workspace), path_word(&self.work_dir), command)
+            .watchdog_tick(ticks.command())
+            .build()
+    }
+
+    fn heartbeat_count(&self) -> usize {
+        let path = self.workspace.join(RemoteScript::HEARTBEAT_FILE);
+        let bytes = fs::read(path).expect("the script created the heartbeat file before ready");
+        bytes.iter().filter(|&&byte| byte == b'\n').count()
+    }
+}
+
+/// One running call: `sh -c <bootstrap>` with the script on standard input.
+struct Call {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Call {
+    fn start(script: &RemoteScript) -> Self {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(BOOTSTRAP_COMMAND)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh runs");
+        let mut stdin = child.stdin.take().expect("piped");
+        stdin.write_all(&script.stdin_prefix()).expect("write script");
+        let stdout = BufReader::new(child.stdout.take().expect("piped"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
+    }
+
+    fn stdin(&mut self) -> &mut ChildStdin {
+        self.stdin.as_mut().expect("stdin is open")
+    }
+
+    fn read_line(&mut self) -> String {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).expect("read stdout");
+        line
+    }
+
+    /// Waits until every holder of standard output has exited, so the long
+    /// child is gone too, then returns the exit status of the script. It
+    /// borrows the call, so the group kill of `Drop` cannot hide a process
+    /// that outlived the script from the assertions after it.
+    fn finish(&mut self) -> (String, ExitStatus) {
+        let mut rest = String::new();
+        self.stdout.read_to_string(&mut rest).expect("read stdout");
+        let status = self.child.wait().expect("wait");
+        (rest, status)
+    }
+}
+
+impl Drop for Call {
+    /// Stops the process group when a test fails half way.
+    fn drop(&mut self) {
+        let group = format!("-{}", self.child.id());
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[test]
+fn closing_stdin_stops_a_long_child() {
+    let fixture = Fixture::new();
+    let ticks = fixture.ticks("ticks");
+    let script = fixture.script(sh("echo started; exec sleep 1000", &[]), &ticks);
+    let mut call = Call::start(&script);
+    assert_eq!(call.read_line(), "cargo-offload ready\n");
+    assert_eq!(call.read_line(), "started\n");
+
+    println!("step: close stdin");
+    drop(call.stdin.take());
+    assert_stopped_by_sigterm(call);
+}
+
+/// A call whose command echoes each line of the `ping` FIFO back, so the
+/// test can prove that the command still runs. The command opens the FIFO
+/// once, read and write (Linux): a reopen for each line could see the end
+/// of file of the last writer before that writer closed.
+struct EchoCall {
+    fixture: Fixture,
+    call: Call,
+    ticks: Ticks,
+    ping: PathBuf,
+}
+
+impl EchoCall {
+    fn start() -> Self {
+        let fixture = Fixture::new();
+        let (ticks, ping) = (fixture.ticks("ticks"), fixture.fifo("ping"));
+        let command = sh(
+            r#"echo started; exec 4<>"$1"; while IFS= read -r line <&4; do echo "$line"; done"#,
+            &[ping.as_path()],
+        );
+        let mut call = Call::start(&fixture.script(command, &ticks));
+        assert_eq!(call.read_line(), "cargo-offload ready\n");
+        assert_eq!(call.read_line(), "started\n");
+        Self {
+            fixture,
+            call,
+            ticks,
+            ping,
+        }
+    }
+
+    /// Waits for tick `tick`, which proves that the watchdog checked the
+    /// tick before it, and proves that the command still runs.
+    fn reach_tick_while_alive(&mut self, tick: u32) {
+        self.ticks.reach(tick);
+        let line = format!("alive at tick {tick}");
+        write_fifo(&self.ping, &line);
+        assert_eq!(self.call.read_line(), format!("{line}\n"));
+    }
+}
+
+fn assert_stopped_by_sigterm(mut call: Call) {
+    println!("step: wait for the end of stdout");
+    let (rest, status) = call.finish();
+    assert_eq!(rest, "");
+    assert_eq!(status.signal(), Some(SIGTERM), "{status}");
+}
+
+#[test]
+fn watchdog_stops_the_call_after_the_fourth_tick_without_a_heartbeat() {
+    let mut echo = EchoCall::start();
+    for tick in 1..=4 {
+        echo.reach_tick_while_alive(tick);
+        echo.ticks.pass();
+    }
+    assert_stopped_by_sigterm(echo.call);
+}
+
+#[test]
+fn heartbeats_keep_the_watchdog_quiet() {
+    let mut echo = EchoCall::start();
+    for beat in 1..=6 {
+        echo.call.stdin().write_all(b"\n").expect("heartbeat");
+        println!("step: wait until the watcher counted heartbeat {beat}");
+        while echo.fixture.heartbeat_count() < usize::try_from(beat).expect("small") {
+            thread::yield_now();
+        }
+        echo.reach_tick_while_alive(beat);
+        echo.ticks.pass();
+    }
+    echo.reach_tick_while_alive(7);
+    drop(echo.call.stdin.take());
+    assert_stopped_by_sigterm(echo.call);
+}
+
+/// Whether a process has `marker` in its command line. The tick FIFO path
+/// is unique to its test, so it marks the tick processes of that test.
+fn process_with_marker_runs(marker: &Path) -> bool {
+    let marker = marker.as_os_str().as_bytes();
+    let entries = fs::read_dir("/proc").expect("Linux has /proc");
+    entries.filter_map(Result::ok).any(|entry| {
+        let is_process = entry.file_name().as_bytes().iter().all(u8::is_ascii_digit);
+        // A process can exit during the scan; its command line is then gone.
+        is_process
+            && fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|cmdline| cmdline.windows(marker.len()).any(|part| part == marker))
+    })
+}
+
+#[test]
+fn no_tick_outlives_the_call() {
+    let fixture = Fixture::new();
+    let (ticks, release) = (fixture.ticks("ticks"), fixture.fifo("release"));
+    let command = sh(r#"echo started; read -r _ <"$1""#, &[release.as_path()]);
+    let mut call = Call::start(&fixture.script(command, &ticks));
+    assert_eq!(call.read_line(), "cargo-offload ready\n");
+    assert_eq!(call.read_line(), "started\n");
+
+    // The tick now waits for its pass line, which never comes.
+    ticks.reach(1);
+    assert!(process_with_marker_runs(&ticks.reach), "the tick runs");
+    write_fifo(&release, "go");
+    let (rest, status) = call.finish();
+    assert_eq!((rest.as_str(), status.code()), ("", Some(0)));
+    assert!(
+        !process_with_marker_runs(&ticks.reach),
+        "the tick still runs after the call ended"
+    );
+}
+
+/// Whether `/proc/locks` shows a process that waits for a lock on the file
+/// with inode `inode`. A blocked `flock(2)` call shows as `->`.
+fn lock_has_waiter(inode: u64) -> bool {
+    let locks = fs::read_to_string("/proc/locks").expect("Linux has /proc/locks");
+    let inode = format!(":{inode} ");
+    locks
+        .lines()
+        .any(|line| line.contains("->") && line.contains(&inode))
+}
+
+#[test]
+fn two_calls_on_one_workspace_serialize() {
+    let fixture = Fixture::new();
+    let release = fixture.fifo("release");
+    let first_script = fixture.script(
+        sh(r#"echo started; read -r _ <"$1"; echo done"#, &[release.as_path()]),
+        &fixture.ticks("ticks-1"),
+    );
+    let second_script = fixture.script(sh("echo started", &[]), &fixture.ticks("ticks-2"));
+
+    let mut first = Call::start(&first_script);
+    assert_eq!(first.read_line(), "cargo-offload ready\n");
+    assert_eq!(first.read_line(), "started\n");
+
+    let mut second = Call::start(&second_script);
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        line_tx.send(second.read_line()).expect("receiver waits");
+        second
+    });
+
+    let lock = fixture.workspace.join(RemoteScript::LOCK_FILE);
+    let inode = fs::metadata(&lock).expect("first call created the lock").ino();
+    println!("step: wait until the second call waits for the lock");
+    while !lock_has_waiter(inode) {
+        if let Ok(line) = line_rx.try_recv() {
+            panic!("second call passed the lock while the first held it: {line:?}");
+        }
+        thread::yield_now();
+    }
+
+    write_fifo(&release, "go");
+    assert_eq!(first.read_line(), "done\n");
+    let (rest, status) = first.finish();
+    assert_eq!((rest.as_str(), status.code()), ("", Some(0)));
+
+    println!("step: wait for the second call to take the lock");
+    assert_eq!(line_rx.recv().expect("reader sends"), "cargo-offload ready\n");
+    let mut second = reader.join().expect("reader thread");
+    let (rest, status) = second.finish();
+    assert_eq!((rest.as_str(), status.code()), ("started\n", Some(0)));
+}

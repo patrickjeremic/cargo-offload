@@ -12,3 +12,13 @@ path = "src/main.rs"
 [dependencies]
 # Command line
 clap.workspace = true
+
+# Operating system
+rustix.workspace = true
+
+# Workspace crates
+offload-core.workspace = true
+
+[dev-dependencies]
+# Testing
+tempfile.workspace = true
