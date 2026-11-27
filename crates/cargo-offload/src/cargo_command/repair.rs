@@ -35,8 +35,8 @@ impl CargoCommand {
             }
             Repair::StaleEnv => {
                 eprintln!(
-                    "cargo-offload: copying the dev shell derivation to the remote \
-                     host"
+                    "cargo-offload: {} does not have this dev shell yet; sending its recipe",
+                    self.host.as_str()
                 );
                 remote.copy_derivation(drv)?;
             }

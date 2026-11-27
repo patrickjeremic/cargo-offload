@@ -54,18 +54,44 @@ fn guard_checks_the_profile_then_the_store_and_answers_stale_env() {
     let text = script_with(steps(".cache/cargo-offload").guard());
     assert!(text.contains(
         "nix_env=\"$HOME\"/'.cache/cargo-offload/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc'\n\
+         nix_job=\n\
          if [ ! -e \"$nix_env/profile\" ]; then\n"
     ));
     assert!(text.contains(&format!(
         "  if ! nix-store --check-validity '{DRV}' </dev/null >/dev/null 2>&1; then\n    \
-         printf '%s\\n' 'cargo-offload stale env'\n    exit 0\n"
+         printf '%s\\n' 'cargo-offload stale env'\n    exit 0\n  fi\n"
     )));
 }
 
 #[test]
-fn realise_runs_nix_develop_under_the_env_lock_and_links_the_workspace() {
+fn guard_starts_the_build_in_the_background_under_the_env_lock() {
+    let text = script_with(steps(".cache/cargo-offload").guard());
+    for expected in [
+        &format!(
+            "    (\n{}    ) &\n    wait \"$!\"\n    if [ -e \"$nix_env/profile\" ]; then exit 0; fi\n",
+            lock_exec_step(8, "dev shell")
+        ),
+        "  exec flock 8\n",
+        &format!(
+            "    nix develop '{DRV}' --profile \"$nix_env/profile\" -c true </dev/null 8>&- &\n    \
+             wait \"$!\"\n  ) </dev/null >/dev/null 8>>\"$nix_env/lock\" 9>&- &\n  nix_job=$!\n"
+        ),
+        "    trap 'kill -s TERM \"${!:-}\" 2>/dev/null || :; wait \"${!:-}\" 2>/dev/null || :; \
+         exit 1' USR1\n",
+        "  trap 'kill -s USR1 \"$nix_job\" 2>/dev/null || :; wait \"$nix_job\" 2>/dev/null || :' \
+         EXIT\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+}
+
+#[test]
+fn realise_waits_for_the_build_job_then_links_the_workspace() {
     let text = script_with(steps(".cache/cargo-offload").realise());
     for expected in [
+        "if [ -n \"${nix_job:-}\" ]; then\n  nix_rc=0\n  wait \"$nix_job\" || nix_rc=$?\n  \
+         trap - EXIT\n",
+        "    exit \"$nix_rc\"\n",
         &format!(
             "  {{\n{}    if [ ! -e \"$nix_env/profile\" ]; then\n",
             lock_step(8, "dev shell")

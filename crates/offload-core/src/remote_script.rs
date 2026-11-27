@@ -210,6 +210,36 @@ fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
 /// tools themselves keep `fd`; every other child closes it. `lock` names
 /// the lock in the error when the host has none of the tools.
 pub(crate) fn lock_step(fd: u8, lock: &str) -> String {
+    lock_text(fd, lock, LockLaunch::Child)
+}
+
+/// [`lock_step`] for a subshell of its own: the subshell becomes the lock
+/// tool with `exec`, so a signal to the subshell reaches the waiting tool,
+/// and no tool waits on after the subshell is gone. The lock stays on the
+/// open file of `fd`, which the parent of the subshell shares.
+pub(crate) fn lock_exec_step(fd: u8, lock: &str) -> String {
+    lock_text(fd, lock, LockLaunch::Replace)
+}
+
+/// How the lock tool starts.
+#[derive(Clone, Copy)]
+enum LockLaunch {
+    /// The lock tool runs as a child of the shell.
+    Child,
+    /// The lock tool replaces its subshell with `exec`.
+    Replace,
+}
+
+impl LockLaunch {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Child => "",
+            Self::Replace => "exec ",
+        }
+    }
+}
+
+fn lock_text(fd: u8, lock: &str, launch: LockLaunch) -> String {
     debug_assert!(
         (3..=9).contains(&fd),
         "a single-digit descriptor above standard error: `9>&-` and `>&=` take one digit"
@@ -219,19 +249,22 @@ pub(crate) fn lock_step(fd: u8, lock: &str) -> String {
         "lock names are fixed literals of this crate and go into single quotes"
     );
 
+    let launch = launch.prefix();
     let fd = fd.to_string();
     let mut text = String::new();
 
     push_line(&mut text, &["if command -v flock >/dev/null 2>&1; then"]);
-    push_line(&mut text, &["  flock ", &fd]);
+    push_line(&mut text, &["  ", launch, "flock ", &fd]);
     push_line(&mut text, &["elif command -v lockf >/dev/null 2>&1; then"]);
-    push_line(&mut text, &["  lockf -s ", &fd]);
+    push_line(&mut text, &["  ", launch, "lockf -s ", &fd]);
 
     push_line(&mut text, &["elif command -v perl >/dev/null 2>&1; then"]);
     push_line(
         &mut text,
         &[
-            "  perl -MFcntl=:flock -e 'open(my $h, \">&=\", ",
+            "  ",
+            launch,
+            "perl -MFcntl=:flock -e 'open(my $h, \">&=\", ",
             &fd,
             ") or die \"$!\"; flock($h, LOCK_EX) or die \"$!\"'",
         ],

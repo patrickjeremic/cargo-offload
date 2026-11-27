@@ -76,6 +76,8 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
 #[derive(Debug)]
 pub struct CargoCommand {
     repository: Repository,
+    /// The remote host, named in the messages of the repairs.
+    host: Host,
     confirmed: ConfirmedSnapshots,
     flake: Flake,
     worktree: WorktreeKey,
@@ -151,6 +153,7 @@ impl CargoCommand {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             confirmed: repository.confirmed(host),
+            host: host.clone(),
             repository,
             flake,
             worktree,

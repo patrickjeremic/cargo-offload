@@ -4,7 +4,8 @@
 //!
 //! The fakes report events on a FIFO that the test holds open for reading
 //! and writing, so a write never blocks and the test waits for each event
-//! without a sleep. The fake realisation waits on a second FIFO, the gate.
+//! without a sleep. The fake build waits on a second FIFO, the gate, for
+//! its answer: `go` builds the profile, `fail` fails with exit code 3.
 
 use std::{
     env,
@@ -12,20 +13,22 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, NixSteps, RemoteScript, Repair, ScriptCommand, ShellWord,
-    StoreDerivation, WorktreeKey,
+    BOOTSTRAP_COMMAND, ClientId, NixSteps, RemoteScript, Repair, ScriptBuilder, ScriptCommand,
+    ScriptStep, ShellWord, StoreDerivation, WorktreeKey,
 };
 use tempfile::TempDir;
 
-use crate::runner::{CallStop, RunOutcome, run};
+use crate::runner::{CallStop, RunError, RunOutcome, run};
 
 const DRV: &str = "/nix/store/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc-nix-shell.drv";
 const HASH: &str = "0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc";
+const BUILD_LINE: &str = "cargo-offload: building the dev shell on the remote host while the \
+                          sources upload (first use of this dev shell there)";
 
 fn word(value: &str) -> ShellWord {
     ShellWord::quote(value).expect("test values have no NUL byte")
@@ -35,8 +38,28 @@ fn path_str(path: &Path) -> &str {
     path.to_str().expect("temp paths are UTF-8")
 }
 
+/// git without the system and global configuration of the host, with a
+/// fixed identity for the commit of the fixture.
+fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?} failed");
+    output.stdout
+}
+
 /// The state of the remote host in a temporary folder: `bin/` with the
-/// fakes, the remote root `root/`, the invocation log, and the FIFOs.
+/// fakes, the remote root `root/`, the invocation log, the standard error
+/// of the calls, and the FIFOs.
 struct Remote {
     dir: TempDir,
 }
@@ -45,6 +68,19 @@ struct Remote {
 struct Fifos {
     events: BufReader<File>,
     gate: File,
+}
+
+impl Fifos {
+    /// The next event other than `arrive` at the dev shell lock.
+    fn next_event(&mut self) -> String {
+        loop {
+            let mut line = String::new();
+            self.events.read_line(&mut line).expect("event");
+            if line != "arrive\n" {
+                return line;
+            }
+        }
+    }
 }
 
 impl Remote {
@@ -69,10 +105,10 @@ impl Remote {
                 if drv_valid { 0 } else { 1 }
             ),
         );
-        // `nix develop <drv> --profile <profile> -c true` realises after
-        // the gate opens; `nix develop <profile> -c <command>` checks that
-        // the profile path resolves from the work folder and runs the
-        // command.
+        // `nix develop <drv> --profile <profile> -c true` builds after the
+        // answer of the gate, and writes one line of build log on standard
+        // error; `nix develop <profile> -c <command>` checks that the
+        // profile path resolves from the work folder and runs the command.
         fake(
             &bin,
             "nix",
@@ -81,7 +117,10 @@ impl Remote {
 [ "$1" = develop ] || exit 64
 if [ "$3" = --profile ]; then
   printf 'develop\n' >'{events_str}'
-  read -r _ <'{gate_str}'
+  read -r answer <'{gate_str}'
+  printf 'built\n' >'{events_str}'
+  echo 'fake nix: build done' >&2
+  [ "$answer" = go ] || exit 3
   mkdir -- "$4"
   exit 0
 fi
@@ -129,9 +168,19 @@ exec "$@"
     }
 
     /// The script of one call from the worktree at `local_path`: the Nix
-    /// steps around `sh -c 'echo ran'`. All remote paths are home paths, as
-    /// in production.
+    /// steps around a command that reports the event `command` and prints
+    /// `ran`. All remote paths are home paths, as in production.
     fn script(&self, local_path: &str) -> RemoteScript {
+        self.builder(local_path, |builder| builder).build()
+    }
+
+    /// The builder of [`script`](Self::script); `before_realise` adds the
+    /// steps that run before the realisation step.
+    fn builder(
+        &self,
+        local_path: &str,
+        before_realise: impl FnOnce(ScriptBuilder) -> ScriptBuilder,
+    ) -> ScriptBuilder {
         let worktree =
             WorktreeKey::new(ClientId::from_bytes([7; 16]), Path::new(local_path)).expect("key");
         let workspace = format!("{}/ws/{}", Self::ROOT, worktree.as_str());
@@ -140,30 +189,77 @@ exec "$@"
         let nix = NixSteps::new(Self::ROOT, &worktree, &drv).expect("relative root");
         let command = ScriptCommand::new(word("sh"))
             .arg(word("-c"))
-            .arg(word("echo ran"));
+            .arg(word(&format!(
+                "printf 'command\\n' >'{}'; echo ran",
+                path_str(&self.path("events"))
+            )));
         let home_path = |path: &str| ShellWord::home_path(path).expect("relative path");
-        RemoteScript::builder(
+        let builder = RemoteScript::builder(
             home_path(&workspace),
             home_path(&format!("{workspace}/src")),
             command,
         )
-        .guard(nix.guard())
-        .after_pack(nix.realise())
-        .command_prefix(nix.command_prefix())
-        .build()
+        .guard(nix.guard());
+        before_realise(builder)
+            .after_pack(nix.realise())
+            .command_prefix(nix.command_prefix())
+    }
+
+    /// The builder of a call with a real pack: the pack of a small
+    /// repository, which `git index-pack` reads into the bare repository
+    /// `remote.git`. A step after the pack read reports the event `packed`.
+    fn pack_builder(&self) -> (ScriptBuilder, Vec<u8>) {
+        let user = self.path("user");
+        fs::create_dir(&user).expect("user repository");
+        for index in 0..3 {
+            fs::write(
+                user.join(format!("file{index}.txt")),
+                format!("line of file {index}\n").repeat(200),
+            )
+            .expect("write file");
+        }
+        git(&user, &["init", "-q"]);
+        git(&user, &["add", "-A"]);
+        git(&user, &["commit", "-q", "-m", "initial"]);
+        let pack = git(&user, &["pack-objects", "--stdout", "--all", "-q"]);
+        let remote_git = self.path("remote.git");
+        git(
+            self.dir.path(),
+            &["init", "-q", "--bare", path_str(&remote_git)],
+        );
+
+        let reader = ScriptCommand::new(word("git"))
+            .arg(word(&format!("--git-dir={}", path_str(&remote_git))))
+            .arg(word("index-pack"))
+            .arg(word("--stdin"));
+        let packed = ScriptCommand::new(word("sh"))
+            .arg(word("-c"))
+            .arg(word(&format!(
+                "printf 'packed\\n' >'{}'",
+                path_str(&self.path("events"))
+            )));
+        let builder = self.builder("/w/main", |builder| {
+            builder
+                .pack_reader(reader)
+                .after_pack(ScriptStep::command(packed))
+        });
+        (builder, pack)
     }
 
     /// `sh` with the bootstrap, `$HOME` in the temporary folder, and the
-    /// fakes first on `PATH`. It starts in `bin/`, so no path can depend on
-    /// the start folder.
+    /// fakes first on `PATH`. An outer `sh` appends the standard error of
+    /// the call to the file `stderr`, as the login shell starts the
+    /// bootstrap in production. It starts in `bin/`, so no path can depend
+    /// on the start folder.
     fn transport(&self) -> Command {
         let mut path = self.path("bin").into_os_string();
         path.push(":");
         path.push(env::var_os("PATH").expect("PATH names the shell tools"));
+        let stderr = word(path_str(&self.path("stderr")));
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg(BOOTSTRAP_COMMAND)
+            .arg(format!("exec 2>>{stderr}; {BOOTSTRAP_COMMAND}"))
             .env("PATH", path)
             .env("HOME", self.dir.path())
             .current_dir(self.path("bin"))
@@ -172,20 +268,33 @@ exec "$@"
     }
 
     fn run(&self, script: &RemoteScript) -> (RunOutcome, Vec<u8>) {
+        let (outcome, output) = self.try_run(script, None);
+        (outcome.expect("run"), output)
+    }
+
+    fn try_run(
+        &self,
+        script: &RemoteScript,
+        pack: Option<&[u8]>,
+    ) -> (Result<RunOutcome, RunError>, Vec<u8>) {
         let mut output = Vec::new();
         let outcome = run(
             self.transport(),
             script,
-            None,
+            pack,
             &mut output,
             &CallStop::default(),
-        )
-        .expect("run");
+        );
         (outcome, output)
     }
 
     fn log(&self) -> String {
         fs::read_to_string(self.path("log")).unwrap_or_default()
+    }
+
+    /// The standard error of all calls so far.
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.path("stderr")).unwrap_or_default()
     }
 
     fn profile(&self) -> PathBuf {
@@ -204,6 +313,22 @@ fn finished_code(outcome: RunOutcome) -> Option<i32> {
         RunOutcome::Finished(status) => status.code(),
         other => panic!("unexpected outcome {other:?}"),
     }
+}
+
+/// Checks the standard error of one call that built the dev shell: the
+/// start line, the build log of the fake `nix`, then the end line
+/// `<end><seconds>s`, which follows the end of the build.
+fn assert_build_lines(stderr: &str, end: &str) {
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 3, "{stderr}");
+    assert_eq!(lines[..2], [BUILD_LINE, "fake nix: build done"]);
+    let seconds = lines[2]
+        .strip_prefix(end)
+        .and_then(|rest| rest.strip_suffix('s'));
+    assert!(
+        seconds.is_some_and(|seconds| seconds.parse::<u64>().is_ok()),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -233,10 +358,12 @@ fn existing_profile_is_entered_and_linked_from_the_workspace() {
     assert_eq!(
         remote.log(),
         format!(
-            "nix develop {} -c sh -c echo ran\n",
-            remote.profile().display()
+            "nix develop {} -c sh -c printf 'command\\n' >'{}'; echo ran\n",
+            remote.profile().display(),
+            remote.path("events").display()
         )
     );
+    assert_eq!(remote.stderr(), "", "no phase line without a build");
     let env_dir = remote.root().join("envs").join(HASH);
     assert!(env_dir.join("last-use").is_file());
     let ws = remote.root().join("ws");
@@ -287,4 +414,99 @@ fn two_calls_together_realise_the_dev_shell_once() {
         .count();
     assert_eq!(realisations, 1, "{log}");
     assert!(remote.profile().is_dir());
+}
+
+#[test]
+fn the_pack_uploads_while_the_dev_shell_builds_and_the_command_waits_for_both() {
+    let (remote, mut fifos) = Remote::new(true);
+    let (builder, pack) = remote.pack_builder();
+    let script = builder.build();
+
+    // The test opens the gate before any assertion, so a failed assertion
+    // never leaves the call blocked in the build.
+    let (remote, pack) = (&remote, &pack);
+    let (mut before_gate, after_gate, (result, output)) = thread::scope(|scope| {
+        let call = scope.spawn(|| remote.try_run(&script, Some(pack)));
+        println!("step: wait until the pack is read and the build blocks");
+        let before_gate = [fifos.next_event(), fifos.next_event()];
+        println!("step: let the build finish, then wait for the command");
+        fifos.gate.write_all(b"go\n").expect("gate");
+        let after_gate = [fifos.next_event(), fifos.next_event()];
+        (before_gate, after_gate, call.join().expect("call thread"))
+    });
+
+    before_gate.sort();
+    assert_eq!(before_gate, ["develop\n", "packed\n"]);
+    assert_eq!(after_gate, ["built\n", "command\n"]);
+    assert_eq!(finished_code(result.expect("run")), Some(0));
+    assert_eq!(output, b"ran\n");
+    assert_build_lines(&remote.stderr(), "cargo-offload: dev shell ready after ");
+    assert!(remote.profile().is_dir());
+}
+
+#[test]
+fn a_failed_build_ends_the_call_with_its_exit_code_before_ready() {
+    let (remote, mut fifos) = Remote::new(true);
+    // A second answer keeps a wrong second build from blocking the test.
+    fifos.gate.write_all(b"fail\nfail\n").expect("gate");
+    let (result, output) = remote.try_run(&remote.script("/w/main"), None);
+
+    match result {
+        Err(RunError::Status { exit, .. }) => assert_eq!(exit.code(), Some(3)),
+        other => panic!("unexpected result {other:?}"),
+    }
+    assert!(output.is_empty());
+    assert!(!remote.profile().exists());
+    let log = remote.log();
+    assert_eq!(
+        log.lines().filter(|line| line.starts_with("nix ")).count(),
+        1,
+        "one build and no command: {log}"
+    );
+    assert_build_lines(
+        &remote.stderr(),
+        "cargo-offload: the dev shell build failed after ",
+    );
+}
+
+#[test]
+fn an_end_of_input_during_the_pack_read_stops_the_build() {
+    let (remote, mut fifos) = Remote::new(true);
+    let (builder, pack) = remote.pack_builder();
+    let script = builder.build();
+    let mut call = remote
+        .transport()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start the call");
+    let mut stdin = call.stdin.take().expect("piped");
+    stdin.write_all(&script.stdin_prefix()).expect("script");
+    stdin
+        .write_all(&pack[..pack.len() / 2])
+        .expect("half the pack");
+
+    println!("step: wait until the build blocks");
+    assert_eq!(fifos.next_event(), "develop\n");
+    drop(stdin);
+    println!("step: wait for the end of the call");
+    let status = call.wait().expect("wait");
+    assert!(!status.success(), "{status}");
+
+    // The path of the fake `nix` is unique to this test, and the script
+    // waits for the build job before it exits.
+    let fake_nix = remote.path("bin/nix");
+    let pgrep = Command::new("pgrep")
+        .arg("-f")
+        .arg(&fake_nix)
+        .output()
+        .expect("run pgrep");
+    assert_eq!(
+        pgrep.status.code(),
+        Some(1),
+        "a fake nix outlived the call: {}",
+        String::from_utf8_lossy(&pgrep.stdout)
+    );
+    assert!(!remote.log().contains(" -c sh "), "{}", remote.log());
+    assert!(!remote.profile().exists());
 }

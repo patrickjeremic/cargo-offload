@@ -37,9 +37,9 @@ Each remote call runs one generated POSIX `sh` script (D-005).
 The script runs these steps in this order:
 
 1. Lock: open the lock file on descriptor 9 and lock it.
-2. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them.
+2. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host).
 3. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
-4. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client.
+4. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
 5. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
 6. `ready`: reset the heartbeat count and print the status line `cargo-offload ready`.
 7. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list.
@@ -48,7 +48,9 @@ The script runs these steps in this order:
 
 - The guards and the after-pack steps run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
 - The script makes the workspace path absolute right after it creates the folder, with `ws=$(CDPATH= cd -- "$ws" && pwd -P)`. The lock file and the heartbeat file then stay the same files after the change to the work folder. The client can therefore pass the workspace relative to the home folder. On `hetzner` on 2026-11-27, a relative workspace without this rule stopped each call before `ready` with `heartbeats: No such file or directory`.
-- Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9.
+- Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9. The dev shell build job also closes descriptor 9, so the workspace lock never waits for a build of another call.
+- The guards and the after-pack steps can write phase lines that start with `cargo-offload: ` to standard error. Standard output carries only the status line before `ready`.
+- When the script ends before the dev shell build job ends, for example at the end of standard input during the pack read, an `EXIT` trap stops the job and its running child and waits for them. No process of the call outlives the script. The wait in the after-pack step removes the trap.
 - A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
 - The watcher and the watchdog stop the prefix and the command together.
 
@@ -132,7 +134,7 @@ The first line of standard output is a status line from the script:
 | `cargo-offload ready` | All assumptions held | Pass the rest of the output through |
 | `cargo-offload stale tree` | The confirmed snapshot is missing | Send a full pack, repeat once |
 | `cargo-offload missing rustup` | Plain mode and no `rustup` on the remote host | Ask `[y/N]` (D-012). On yes, repeat once with the install step |
-| `cargo-offload stale env` | The dev shell derivation is missing | `nix copy --derivation`, repeat once |
+| `cargo-offload stale env` | The dev shell derivation is missing | Print one line that names the host, `nix copy --derivation`, repeat once |
 
 After `ready`, the exit code of the SSH call is the exit code of Cargo. Cargo test failures therefore return 101, as with local Cargo.
 

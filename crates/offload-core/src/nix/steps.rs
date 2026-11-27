@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     QuoteError, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
-    remote_script::lock_step,
+    remote_script::{lock_exec_step, lock_step},
     status::{Repair, Status},
 };
 
@@ -195,16 +195,37 @@ impl NixSteps {
     /// Guard: nothing when the profile of the derivation exists. Otherwise,
     /// when the derivation is not valid in the remote store, the repair
     /// status `stale env`; the client then copies the derivation and
-    /// repeats the call.
+    /// repeats the call. Otherwise it prints a phase line on standard error
+    /// and starts the dev shell build as a background job, so the build
+    /// runs while the pack uploads (D-034). [`realise`](Self::realise)
+    /// waits for the job.
     ///
-    /// `nix-store` reads `/dev/null`, because the pack follows the script on
-    /// standard input.
+    /// The job holds the dev shell lock `envs/<hash>/lock` on descriptor 8,
+    /// with the lock tools of the workspace lock, and checks for the profile
+    /// again under the lock, so a dev shell builds once, also when calls of
+    /// several workspaces start together (D-019). It reads `/dev/null`,
+    /// because the pack follows the script on standard input, and it closes
+    /// descriptor 9. Its standard output goes to `/dev/null`, so the status
+    /// line stays the first line; Nix writes its build log to standard
+    /// error. Only the job itself and the lock tools keep descriptor 8.
+    /// `nix develop --profile` creates the profile link only after success,
+    /// so a failed build leaves no profile behind.
+    ///
+    /// When the script ends before the wait, for example because the pack
+    /// read failed at the end of standard input, an `EXIT` trap sends
+    /// `SIGUSR1` to the job and waits for it. The job then stops its running
+    /// child, the lock tool or Nix, and waits for it, so no process outlives
+    /// the call. The job runs each child in the background and waits for
+    /// it, because a shell runs a trap only after its foreground child
+    /// ends. `SIGUSR1` and not `SIGTERM` for the reason of the watchdog
+    /// trap of the script builder.
     #[must_use]
     pub fn guard(&self) -> ScriptStep {
         let stale = ShellWord::quote(Status::Repair(Repair::StaleEnv).line())
             .expect("status lines hold no NUL byte");
         ScriptStep::trusted(format!(
             "nix_env={env}
+nix_job=
 if [ ! -e \"$nix_env/profile\" ]; then
   if ! command -v nix-store >/dev/null 2>&1; then
     echo 'cargo-offload: Nix mode needs nix-store on the PATH of the remote host' >&2
@@ -214,28 +235,54 @@ if [ ! -e \"$nix_env/profile\" ]; then
     printf '%s\\n' {stale}
     exit 0
   fi
+  mkdir -p -- \"$nix_env\"
+  echo 'cargo-offload: building the dev shell on the remote host while the sources upload (first use of this dev shell there)' >&2
+  nix_start=$(date +%s)
+  (
+    trap 'kill -s TERM \"${{!:-}}\" 2>/dev/null || :; wait \"${{!:-}}\" 2>/dev/null || :; exit 1' USR1
+    (
+{lock}    ) &
+    wait \"$!\"
+    if [ -e \"$nix_env/profile\" ]; then exit 0; fi
+    nix develop {drv} --profile \"$nix_env/profile\" -c true </dev/null 8>&- &
+    wait \"$!\"
+  ) </dev/null >/dev/null 8>>\"$nix_env/lock\" 9>&- &
+  nix_job=$!
+  trap 'kill -s USR1 \"$nix_job\" 2>/dev/null || :; wait \"$nix_job\" 2>/dev/null || :' EXIT
 fi
 ",
             env = self.env_dir,
             drv = self.drv,
+            lock = lock_exec_step(8, "dev shell"),
         ))
     }
 
-    /// After-pack step: realises the profile when it is missing, records the
-    /// use, and points the environment link of the workspace to the profile.
+    /// After-pack step: waits for the dev shell build that the
+    /// [guard](Self::guard) started, if any, and prints a phase line with
+    /// its time on standard error. A failed build ends the script with the
+    /// exit code of Nix, before `ready`. Then it realises the profile when
+    /// it is still missing, records the use, and points the environment
+    /// link of the workspace to the profile.
     ///
-    /// The realisation holds the dev shell lock `envs/<hash>/lock` on
-    /// descriptor 8, with the lock tools of the workspace lock, which the
-    /// script holds on descriptor 9 at the same time. It checks for the
-    /// profile again under the lock, so a dev shell realises once, also when
-    /// calls of several workspaces start together (D-019). Only the lock
-    /// tools keep descriptor 8. `nix develop --profile` creates the profile
-    /// link only after success, so a failed realisation leaves no profile
-    /// behind.
+    /// The realisation here holds the dev shell lock on descriptor 8 as the
+    /// build job of the guard does, while the script holds the workspace
+    /// lock on descriptor 9. It runs only when the profile went away after
+    /// the guard, or when a script has no guard.
     #[must_use]
     pub fn realise(&self) -> ScriptStep {
         ScriptStep::trusted(format!(
             "nix_env={env}
+if [ -n \"${{nix_job:-}}\" ]; then
+  nix_rc=0
+  wait \"$nix_job\" || nix_rc=$?
+  trap - EXIT
+  nix_time=$(( $(date +%s) - nix_start ))
+  if [ \"$nix_rc\" -ne 0 ]; then
+    echo \"cargo-offload: the dev shell build failed after ${{nix_time}}s\" >&2
+    exit \"$nix_rc\"
+  fi
+  echo \"cargo-offload: dev shell ready after ${{nix_time}}s\" >&2
+fi
 if [ ! -e \"$nix_env/profile\" ]; then
   mkdir -p -- \"$nix_env\"
   {{

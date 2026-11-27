@@ -46,7 +46,7 @@ pub enum Command {
 }
 
 /// SSH destination of the remote host.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host(String);
 
 impl Host {
