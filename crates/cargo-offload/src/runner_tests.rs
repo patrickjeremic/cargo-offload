@@ -63,7 +63,7 @@ impl Fixture {
 fn finished_code(outcome: RunOutcome) -> Option<i32> {
     match outcome {
         RunOutcome::Finished(status) => status.code(),
-        RunOutcome::Repair(repair) => panic!("unexpected repair {repair:?}"),
+        other => panic!("unexpected outcome {other:?}"),
     }
 }
 
@@ -114,7 +114,14 @@ fn streams_output_in_order_while_the_command_runs() {
         release: Some(release.clone()),
     };
 
-    let outcome = run(local_bootstrap(), &script, None, &mut output).expect("run");
+    let outcome = run(
+        local_bootstrap(),
+        &script,
+        None,
+        &mut output,
+        &CallStop::default(),
+    )
+    .expect("run");
     assert_eq!(finished_code(outcome), Some(0));
     assert_eq!(output.seen, b"first\nsecond\nthird\n");
 }
@@ -125,7 +132,14 @@ fn exit_code_of_the_command_passes_through() {
     let script = fixture.script(sh("echo failing; exit 101", &[])).build();
     let mut output = Vec::new();
 
-    let outcome = run(local_bootstrap(), &script, None, &mut output).expect("run");
+    let outcome = run(
+        local_bootstrap(),
+        &script,
+        None,
+        &mut output,
+        &CallStop::default(),
+    )
+    .expect("run");
     assert_eq!(finished_code(outcome), Some(101));
     assert_eq!(output, b"failing\n");
 }
@@ -149,7 +163,14 @@ fn pack_reaches_the_script_byte_exact() {
         .build();
     let mut output = Vec::new();
 
-    let outcome = run(local_bootstrap(), &script, Some(&pack), &mut output).expect("run");
+    let outcome = run(
+        local_bootstrap(),
+        &script,
+        Some(&pack),
+        &mut output,
+        &CallStop::default(),
+    )
+    .expect("run");
     assert_eq!(finished_code(outcome), Some(0));
     assert_eq!(output, b"ran\n");
     assert!(
@@ -180,6 +201,7 @@ fn repair_status_returns_to_the_caller() {
         &script,
         None,
         &mut output,
+        &CallStop::default(),
     )
     .expect("run");
     assert!(matches!(outcome, RunOutcome::Repair(Repair::StaleTree)));
@@ -192,7 +214,14 @@ fn unknown_first_line_is_an_error() {
     let script = fixture.script(sh("true", &[])).build();
     let mut output = Vec::new();
 
-    let error = run(answering("Welcome!"), &script, None, &mut output).expect_err("no status");
+    let error = run(
+        answering("Welcome!"),
+        &script,
+        None,
+        &mut output,
+        &CallStop::default(),
+    )
+    .expect_err("no status");
     assert!(matches!(
         error,
         RunError::Status {
@@ -201,4 +230,66 @@ fn unknown_first_line_is_an_error() {
         }
     ));
     assert!(output.is_empty());
+}
+
+/// A command that prints `started`, then blocks in the open of a FIFO
+/// that no process writes. Only a signal ends it.
+fn blocking_command(fixture: &Fixture) -> ScriptCommand {
+    let never = fixture.path("never");
+    let status = Command::new("mkfifo").arg(&never).status().expect("mkfifo");
+    assert!(status.success());
+    sh(
+        r#"echo started; read -r _ <"$1""#,
+        &[never.to_str().expect("UTF-8")],
+    )
+}
+
+/// Output sink that stops the call once the command printed `started`.
+struct StopWhenStarted<'a> {
+    seen: Vec<u8>,
+    stop: &'a CallStop,
+}
+
+impl Write for StopWhenStarted<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.seen.extend_from_slice(bytes);
+        if self.seen == b"started\n" {
+            println!("step: stop the call while the command blocks");
+            self.stop.stop();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stop_ends_the_running_command() {
+    let fixture = Fixture::new();
+    let script = fixture.script(blocking_command(&fixture)).build();
+    let stop = CallStop::default();
+    let mut output = StopWhenStarted {
+        seen: Vec::new(),
+        stop: &stop,
+    };
+
+    // The runner returns only at the end of standard output, which the
+    // blocked command holds until the watcher stops it.
+    let outcome = run(local_bootstrap(), &script, None, &mut output, &stop).expect("run");
+    assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
+    assert_eq!(output.seen, b"started\n");
+}
+
+#[test]
+fn stop_before_the_call_stops_the_call_at_once() {
+    let fixture = Fixture::new();
+    let script = fixture.script(blocking_command(&fixture)).build();
+    let stop = CallStop::default();
+    stop.stop();
+    let mut output = Vec::new();
+
+    let outcome = run(local_bootstrap(), &script, None, &mut output, &stop).expect("run");
+    assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
 }

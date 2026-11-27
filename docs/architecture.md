@@ -55,6 +55,15 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 
 The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both accept the forms of `ssh`, so `~/.ssh/config` host aliases work.
 
+- Cargo runs in the remote work tree, in the same folder relative to the worktree as the current local folder. A local folder that holds no tracked file is created in the remote work tree.
+- When `ssh` exits with 255, the connection failed or broke, or the remote watchdog stopped the call. The tool then reports a connection error and exits with 255.
+
+What works now, during the rewrite:
+
+- `cargo offload <cargo subcommand> [args]` in Nix mode: the source sync, the dev shell with the parallel check of D-021, the repairs, the output, and the exit code of Cargo. The target sync does not exist yet, so local Cargo does not see the remote build.
+- A project without `flake.nix` stops with an error, because plain mode does not exist yet.
+- `run` (and its alias `r`), `gc`, and `doctor` stop with an error. `run` needs the target sync, because it builds remotely and runs locally (D-007).
+
 ## Remote requirements
 
 The remote host needs almost no setup (D-004).

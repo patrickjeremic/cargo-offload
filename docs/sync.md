@@ -96,6 +96,20 @@ The client records, for each host and repository, the last snapshot that the rem
 - The record is the file `<common git dir>/cargo-offload/confirmed/<host>.snapshots`, with one line `<worktree key> <snapshot>` for each worktree. The client changes it under the lock file `<host>.lock`, writes a temporary file, and renames it over the record. Two worktrees that confirm at the same time therefore both keep their line.
 - In the file name, the host keeps ASCII letters, digits, `-`, `_`, `@`, and `.`. Every other byte, and a leading `.`, become `%` and two hex digits.
 
+### Objects removed by `git gc` of the user
+
+The tool index can name a blob that only the object folder of the user holds, for example a change that the user staged and then unstaged. No ref of the user reaches that blob, so `git gc` of the user can remove it. The next snapshot or pack then fails.
+
+- After exit code 128 from `write-tree`, from the helper `commit-tree`, or from `pack-objects`, the client looks for missing objects. It reads no message of git: `git write-tree --missing-ok` writes the tree of the index without a check, and `git rev-list --objects --missing=print <tree> <assumed snapshots>` prints each missing object with a leading `?`.
+- When an object is missing, the client deletes the tool index and forgets all confirmed snapshots of the host. It then takes one full snapshot, which hashes every file again, and sends a full pack. A second failure is an error.
+
+Checked on 2026-11-27 with git 2.54.0, after `git add`, `git reset`, and `git gc --prune=now` in the user repository:
+
+- Without an edit, `write-tree` reused the cached tree of the index and succeeded.
+- After an edit in the folder of the lost blob, `write-tree` printed `invalid object` and exited with 128.
+- A full pack printed `unable to read <blob>` and exited with 128.
+- `rev-list --objects --missing=print` exited with 0 and printed `?<blob>`. It also printed a missing commit as `?<commit>`.
+
 ## Inputs outside the snapshot
 
 - Submodules: `git add` stores only a commit pointer. The tool snapshots each submodule and joins the trees.

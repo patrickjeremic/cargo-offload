@@ -122,6 +122,13 @@ impl Default for NixCli {
 }
 
 impl NixCli {
+    /// A stand-in program in place of `nix`, for the tests of other
+    /// modules.
+    #[cfg(test)]
+    pub fn with_program(program: OsString) -> Self {
+        Self { program }
+    }
+
     fn command(&self) -> Command {
         Command::new(&self.program)
     }

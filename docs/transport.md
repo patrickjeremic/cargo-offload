@@ -136,6 +136,11 @@ The first line of standard output is a status line from the script:
 
 After `ready`, the exit code of the SSH call is the exit code of Cargo. Cargo test failures therefore return 101, as with local Cargo.
 
+- Each repair runs at most once for each command. When the remote host answers the same repair status again, the client stops with an error that names the status line.
+- The client records the confirmed snapshot after `ready`, whatever the exit code of Cargo, and never before.
+- `ssh` exits with 255 when the connection fails or breaks, and when the remote command ends by a signal, as after a stop by the watchdog. The client reports exit code 255 as a connection error and exits with 255. A Cargo exit code of 255 looks the same to the client. The client accepts this ambiguity: Cargo reports build and test failures with 101 and practically never exits with 255.
+- To stop a running call, for example when the dev shell changed (D-021), the client closes the standard input of the call and kills the local `ssh`. The remote standard input then reaches end of file, and the watcher stops Cargo (see [Terminal](#terminal)).
+
 ## Terminal
 
 The Cargo call uses no TTY, because the call carries a binary pack on its standard input.

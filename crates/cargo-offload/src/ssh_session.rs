@@ -85,6 +85,19 @@ impl SshSession {
         command.arg(BOOTSTRAP_COMMAND);
         command
     }
+
+    /// The host of the connection.
+    #[inline]
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// The options of every call over the connection, for `nix copy` and
+    /// other transfer calls.
+    #[inline]
+    pub fn options(&self) -> &SshOptions {
+        &self.options
+    }
 }
 
 /// The shared connection cannot start.

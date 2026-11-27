@@ -22,7 +22,7 @@ use offload_core::{
 };
 use tempfile::TempDir;
 
-use crate::runner::{RunOutcome, run};
+use crate::runner::{CallStop, RunOutcome, run};
 
 const DRV: &str = "/nix/store/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc-nix-shell.drv";
 const HASH: &str = "0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc";
@@ -173,7 +173,14 @@ exec "$@"
 
     fn run(&self, script: &RemoteScript) -> (RunOutcome, Vec<u8>) {
         let mut output = Vec::new();
-        let outcome = run(self.transport(), script, None, &mut output).expect("run");
+        let outcome = run(
+            self.transport(),
+            script,
+            None,
+            &mut output,
+            &CallStop::default(),
+        )
+        .expect("run");
         (outcome, output)
     }
 
@@ -195,7 +202,7 @@ fn fake(bin: &Path, name: &str, body: &str) {
 fn finished_code(outcome: RunOutcome) -> Option<i32> {
     match outcome {
         RunOutcome::Finished(status) => status.code(),
-        RunOutcome::Repair(repair) => panic!("unexpected repair {repair:?}"),
+        other => panic!("unexpected outcome {other:?}"),
     }
 }
 

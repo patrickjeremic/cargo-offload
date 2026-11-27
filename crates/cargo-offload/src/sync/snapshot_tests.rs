@@ -16,7 +16,7 @@ use offload_core::{
 use tempfile::TempDir;
 
 use super::*;
-use crate::runner::{self, RunOutcome};
+use crate::runner::{self, CallStop, RunOutcome};
 
 const CLIENT: ClientId = ClientId::from_bytes([7; ClientId::LEN]);
 
@@ -220,7 +220,9 @@ impl Remote {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .process_group(0);
         let mut output = Vec::new();
-        let outcome = runner::run(transport, &script, pack.as_deref(), &mut output).expect("run");
+        let stop = CallStop::default();
+        let outcome =
+            runner::run(transport, &script, pack.as_deref(), &mut output, &stop).expect("run");
         assert!(output.is_empty(), "`true` prints nothing");
         (outcome, pack)
     }
@@ -249,7 +251,7 @@ impl Remote {
 fn assert_finished(outcome: RunOutcome) {
     match outcome {
         RunOutcome::Finished(status) => assert!(status.success(), "{status}"),
-        RunOutcome::Repair(repair) => panic!("unexpected repair {repair:?}"),
+        other => panic!("unexpected outcome {other:?}"),
     }
 }
 

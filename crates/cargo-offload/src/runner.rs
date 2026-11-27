@@ -6,6 +6,8 @@
 //! Standard error is inherited, so it reaches the user unchanged and at
 //! once. Without the feeder thread, a pack larger than the pipe buffer would
 //! block while the script waits for the workspace lock.
+//!
+//! A [`CallStop`] stops a running call from another thread.
 
 use std::{
     error::Error,
@@ -14,13 +16,17 @@ use std::{
     num::NonZeroU16,
     panic,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
 };
 
 use offload_core::{
     RemoteScript, Repair, Status, StatusError, TerminalStyle, limits::HEARTBEAT_INTERVAL,
 };
+use rustix::process::{Pid, Signal, kill_process};
 
 /// The end of a call.
 #[derive(Debug)]
@@ -30,6 +36,113 @@ pub enum RunOutcome {
     Finished(ExitStatus),
     /// The script needs a repair before the command can run.
     Repair(Repair),
+    /// A [`CallStop`] stopped the call. The output up to the stop has been
+    /// passed through.
+    Stopped,
+}
+
+/// Stops calls from another thread.
+///
+/// A stop closes standard input of the running call and kills the local
+/// transport. For `ssh`, the remote standard input then reaches end of
+/// file, and the watcher of the remote script stops the remote command
+/// (`docs/transport.md`, section "Terminal"). A stop also applies to every
+/// later call that [`run`] starts with the same `CallStop`.
+#[derive(Debug, Default)]
+pub struct CallStop {
+    state: Mutex<StopState>,
+}
+
+#[derive(Debug, Default)]
+enum StopState {
+    /// No call runs, and no stop came.
+    #[default]
+    Idle,
+    /// A call runs. The runner reaps the transport only after it leaves
+    /// this state, so `pid` cannot name a reused process ID.
+    Running { pid: Pid, feed: Sender<Feed> },
+    /// A stop came.
+    Stopped,
+}
+
+impl CallStop {
+    /// Stops the running call, if any, and every later call.
+    pub fn stop(&self) {
+        let mut state = self.lock();
+        if let StopState::Running { pid, feed } = &*state {
+            end_call(*pid, feed);
+        }
+        *state = StopState::Stopped;
+    }
+
+    /// Registers the call of the transport `pid`. The guard must end
+    /// before the runner reaps the transport.
+    fn attach(&self, pid: Pid, feed: Sender<Feed>) -> AttachedCall<'_> {
+        let mut state = self.lock();
+        if matches!(*state, StopState::Stopped) {
+            end_call(pid, &feed);
+        } else {
+            debug_assert!(
+                matches!(*state, StopState::Idle),
+                "run attaches one call at a time and detaches it before it returns"
+            );
+            *state = StopState::Running { pid, feed };
+        }
+        AttachedCall { stop: self }
+    }
+
+    /// Leaves the running state, and tells whether a stop came. Calling it
+    /// again changes nothing.
+    fn release(&self) -> bool {
+        let mut state = self.lock();
+        if matches!(*state, StopState::Running { .. }) {
+            *state = StopState::Idle;
+        }
+        matches!(*state, StopState::Stopped)
+    }
+
+    /// Every write leaves a valid state, so a panic of another holder does
+    /// not make the state invalid.
+    fn lock(&self) -> MutexGuard<'_, StopState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Tells the feeder to close standard input, and kills the transport. The
+/// feeder can be gone already, and the transport can have exited; it is
+/// not reaped yet, so the kill reaches no other process.
+fn end_call(pid: Pid, feed: &Sender<Feed>) {
+    let _ = feed.send(Feed::Stop);
+    let _ = kill_process(pid, Signal::KILL);
+}
+
+/// The registration of one running call with its [`CallStop`].
+struct AttachedCall<'a> {
+    stop: &'a CallStop,
+}
+
+impl AttachedCall<'_> {
+    /// Ends the registration, which drops the feed sender of the stop, and
+    /// tells whether a stop came.
+    fn detach(self) -> bool {
+        self.stop.release()
+    }
+}
+
+impl Drop for AttachedCall<'_> {
+    /// Also on a panic: the feeder waits until every feed sender is gone.
+    fn drop(&mut self) {
+        self.stop.release();
+    }
+}
+
+/// A message to the feeder.
+#[derive(Debug)]
+enum Feed {
+    /// The status line `ready` arrived: start the heartbeat.
+    Ready,
+    /// Close standard input.
+    Stop,
 }
 
 /// The terminal style of the local standard error, for
@@ -60,12 +173,14 @@ pub fn local_terminal_style() -> TerminalStyle {
 ///
 /// No signal handler is installed. On Ctrl-C, the local `ssh` and this
 /// process stop; standard input of the remote script then closes, and its
-/// watcher stops the remote command.
+/// watcher stops the remote command. `stop` stops the call the same way
+/// from another thread; the call then ends with [`RunOutcome::Stopped`].
 pub fn run(
     mut transport: Command,
     script: &RemoteScript,
     pack: Option<&[u8]>,
     output: &mut impl Write,
+    stop: &CallStop,
 ) -> Result<RunOutcome, RunError> {
     debug_assert_eq!(
         pack.is_some(),
@@ -81,53 +196,68 @@ pub fn run(
     let stdin = child.stdin.take().expect("stdin is piped above");
     let stdout = child.stdout.take().expect("stdout is piped above");
     let prefix = script.stdin_prefix();
+    let (feed_tx, feed_rx) = mpsc::channel();
+    let attached = stop.attach(Pid::from_child(&child), feed_tx.clone());
 
     thread::scope(|scope| {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let feeder = scope.spawn(|| feed(stdin, &prefix, pack, ready_rx));
-        // `drive` owns the sender. It drops it when it returns, which stops
-        // the heartbeat, also on an error.
-        let outcome = drive(&mut child, stdout, output, ready_tx);
+        let feeder = scope.spawn(|| feed(stdin, &prefix, pack, feed_rx));
+        // `drive` owns `feed_tx` and drops it when it returns; `detach`
+        // drops the clone of the stop. The feeder then sees the end of the
+        // channel, which stops the heartbeat, also on an error.
+        let driven = drive(&mut child, stdout, output, feed_tx);
+        let stopped = attached.detach();
         let fed = feeder
             .join()
             .unwrap_or_else(|payload| panic::resume_unwind(payload));
-        match (outcome, fed) {
-            (Err(error), _) => Err(error),
+        if stopped {
+            // The stop killed the transport, so the wait returns at once.
+            child.wait().map_err(RunError::Wait)?;
+            return Ok(RunOutcome::Stopped);
+        }
+        let driven = driven?;
+        let exit = child.wait().map_err(RunError::Wait)?;
+        let outcome = match driven {
+            Driven::Ran => RunOutcome::Finished(exit),
+            Driven::Repair(repair) => RunOutcome::Repair(repair),
+            Driven::NoStatus(source) => return Err(RunError::Status { source, exit }),
+        };
+        match fed {
             // The transport exits without reading all input when the script
             // fails or answers with a repair.
-            (Ok(outcome), Err(error)) if error.kind() == ErrorKind::BrokenPipe => Ok(outcome),
-            (Ok(_), Err(error)) => Err(RunError::WriteInput(error)),
-            (Ok(outcome), Ok(())) => Ok(outcome),
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(outcome),
+            Err(error) => Err(RunError::WriteInput(error)),
+            Ok(()) => Ok(outcome),
         }
     })
 }
 
 /// Writes the script and the pack, waits for `ready`, then writes one
-/// heartbeat line each interval until the runner drops the sender. Standard
-/// input stays open until then, because its end of file stops the remote
-/// command.
+/// heartbeat line each interval until a stop or until every sender is gone.
+/// Standard input stays open until then, because its end of file stops the
+/// remote command.
 fn feed(
     mut stdin: ChildStdin,
     prefix: &[u8],
     pack: Option<&[u8]>,
-    ready: Receiver<()>,
+    events: Receiver<Feed>,
 ) -> io::Result<()> {
     stdin.write_all(prefix)?;
     if let Some(pack) = pack {
         stdin.write_all(pack)?;
     }
     stdin.flush()?;
-    if ready.recv().is_err() {
-        return Ok(());
+    match events.recv() {
+        Ok(Feed::Ready) => {}
+        Ok(Feed::Stop) | Err(_) => return Ok(()),
     }
     loop {
-        match ready.recv_timeout(HEARTBEAT_INTERVAL) {
+        match events.recv_timeout(HEARTBEAT_INTERVAL) {
             Err(RecvTimeoutError::Timeout) => {
                 stdin.write_all(b"\n")?;
                 stdin.flush()?;
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Ok(()) => {
+            Ok(Feed::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Feed::Ready) => {
                 debug_assert!(false, "drive sends ready once");
                 unreachable!("drive sends ready once");
             }
@@ -135,14 +265,24 @@ fn feed(
     }
 }
 
-/// Reads the status line, then copies standard output until its end, and
-/// waits for the transport.
+/// How far the script came, as standard output shows it.
+enum Driven {
+    /// `ready`, then the command ran until its standard output ended.
+    Ran,
+    /// A repair status line.
+    Repair(Repair),
+    /// No status line.
+    NoStatus(StatusError),
+}
+
+/// Reads the status line, then copies standard output until its end. The
+/// caller waits for the transport after it detached the call from its stop.
 fn drive(
     child: &mut Child,
     stdout: ChildStdout,
     output: &mut impl Write,
-    ready: Sender<()>,
-) -> Result<RunOutcome, RunError> {
+    feed: Sender<Feed>,
+) -> Result<Driven, RunError> {
     let mut stdout = BufReader::new(stdout);
     let mut first_line = Vec::with_capacity(Status::MAX_LINE_LEN);
     let limit = u64::try_from(Status::MAX_LINE_LEN).expect("a status line is short");
@@ -152,27 +292,18 @@ fn drive(
         .map_err(RunError::ReadOutput)?;
     match Status::parse(&first_line) {
         Ok(Status::Ready) => {}
-        Ok(Status::Repair(repair)) => {
-            drop((stdout, ready));
-            child.wait().map_err(RunError::Wait)?;
-            return Ok(RunOutcome::Repair(repair));
-        }
+        Ok(Status::Repair(repair)) => return Ok(Driven::Repair(repair)),
         Err(error) => {
             if matches!(error, StatusError::Unknown(_)) {
                 // A script that broke the protocol must not run on.
                 // Killing the local transport closes the session.
                 let _ = child.kill();
             }
-            drop((stdout, ready));
-            let exit = child.wait().map_err(RunError::Wait)?;
-            return Err(RunError::Status {
-                source: error,
-                exit,
-            });
+            return Ok(Driven::NoStatus(error));
         }
     }
     // The feeder is gone only after a write error, which `run` reports.
-    let _ = ready.send(());
+    let _ = feed.send(Feed::Ready);
 
     loop {
         let chunk = stdout.fill_buf().map_err(RunError::ReadOutput)?;
@@ -187,8 +318,7 @@ fn drive(
         let len = chunk.len();
         stdout.consume(len);
     }
-    let status = child.wait().map_err(RunError::Wait)?;
-    Ok(RunOutcome::Finished(status))
+    Ok(Driven::Ran)
 }
 
 /// A call that failed outside the remote command.

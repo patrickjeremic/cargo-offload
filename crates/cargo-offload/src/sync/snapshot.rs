@@ -11,7 +11,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
     fs,
-    io::{self, Write},
+    io::{self, ErrorKind, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -69,7 +69,7 @@ impl Repository {
         Self::discover_with(dir, || Command::new("git"))
     }
 
-    fn discover_with(dir: &Path, git: fn() -> Command) -> Result<Self, SnapshotError> {
+    pub(crate) fn discover_with(dir: &Path, git: fn() -> Command) -> Result<Self, SnapshotError> {
         let mut command = git();
         command.current_dir(dir).args([
             "rev-parse",
@@ -206,8 +206,72 @@ impl Repository {
         run(Step::Pack, pack, Some(revisions.as_bytes())).map(Some)
     }
 
+    /// Whether `error` comes from an object that the tool state names but
+    /// neither object folder holds. `git gc` of the user removes objects
+    /// that no ref of the user reaches, also when the tool index or a
+    /// confirmed snapshot still names them. git then dies with exit code
+    /// 128 in `write-tree`, in the helper `commit-tree`, or in
+    /// `pack-objects`. `assumed` holds the assumed snapshots of the failed
+    /// call.
+    ///
+    /// The check reads no message of git. `write-tree --missing-ok` writes
+    /// the tree of the index without a check of its objects, and
+    /// `rev-list --objects --missing=print` prints each missing object of
+    /// that tree and of the assumed snapshots with a leading `?`.
+    pub fn lost_object(
+        &self,
+        error: &SnapshotError,
+        assumed: &[CommitId],
+    ) -> Result<bool, SnapshotError> {
+        /// The exit code of git after a fatal error (`die()`).
+        const GIT_FATAL: i32 = 128;
+        let SnapshotError::Git { step, status } = error else {
+            return Ok(false);
+        };
+        let reads_objects = match step {
+            Step::WriteTree | Step::Helper | Step::Pack => true,
+            Step::Discover | Step::Add | Step::CommitTree | Step::FindMissing => false,
+        };
+        if !reads_objects || status.code() != Some(GIT_FATAL) {
+            return Ok(false);
+        }
+        let mut write_tree = self.tool_git();
+        write_tree.args(["write-tree", "--missing-ok"]);
+        let tree = object_id(
+            Step::FindMissing,
+            &run(Step::FindMissing, write_tree, None)?,
+        )?;
+        let mut rev_list = self.tool_git();
+        rev_list
+            .args(["rev-list", "--objects", "--missing=print", tree.as_str()])
+            .args(assumed.iter().map(CommitId::as_str));
+        let listing = run(Step::FindMissing, rev_list, None)?;
+        Ok(listing
+            .split(|&byte| byte == b'\n')
+            .any(|line| line.starts_with(b"?")))
+    }
+
+    /// Deletes the tool index. The next snapshot hashes every file again
+    /// and stores each object that neither object folder holds.
+    pub fn reset_index(&self) -> Result<(), SnapshotError> {
+        let index = self.tool_index();
+        match fs::remove_file(&index) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(SnapshotError::Io {
+                action: "remove the snapshot index",
+                path: index,
+                source,
+            }),
+        }
+    }
+
     fn tool_objects(&self) -> PathBuf {
         self.common_git_dir.join(TOOL_DIR).join("objects")
+    }
+
+    fn tool_index(&self) -> PathBuf {
+        self.git_dir.join(TOOL_DIR).join("index")
     }
 
     /// A git child in the worktree that reads and writes the tool index and
@@ -216,7 +280,7 @@ impl Repository {
         let mut command = (self.git)();
         command
             .current_dir(&self.worktree)
-            .env("GIT_INDEX_FILE", self.git_dir.join(TOOL_DIR).join("index"))
+            .env("GIT_INDEX_FILE", self.tool_index())
             .env("GIT_OBJECT_DIRECTORY", self.tool_objects())
             .env(
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -300,6 +364,7 @@ pub enum Step {
     CommitTree,
     Helper,
     Pack,
+    FindMissing,
 }
 
 impl Step {
@@ -311,6 +376,7 @@ impl Step {
             Self::CommitTree => "write the snapshot commit (git commit-tree)",
             Self::Helper => "write the delta base commit (git commit-tree)",
             Self::Pack => "build the pack (git pack-objects)",
+            Self::FindMissing => "look for missing objects (git rev-list --missing=print)",
         }
     }
 }

@@ -106,7 +106,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 10
   Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
-- [ ] Slice 8: End-to-end Cargo command (join gate)
+- [x] Slice 8: End-to-end Cargo command (join gate)
   Goal: `cargo offload <cargo args>` runs Cargo in the remote work tree in Nix mode and returns its output and exit code.
   Acceptance: The binary drops its placeholder for Cargo commands. The client resolves the git dirs and the worktree, derives the repository and worktree keys from the `ClientId`, takes the snapshot, finds the dev shell derivation with the parallel check of D-021, and runs the script through the runner with the pack and the environment step, in the remote layout of `docs/architecture.md`. It repairs `stale tree` with a full pack and `stale env` with `nix copy --derivation`, one repeat each, and records the confirmed snapshot and derivation only after `ready`. When `write-tree` or `pack-objects` fails because `git gc` of the user removed an object that the tool index names, the client resets the tool index and the confirmed record of the host and sends one full pack. A project without `flake.nix` stops with a clear error until plain mode exists. `gc` and `doctor` keep a clear error until their slice.
   Verification: Shell tests end to end with the local `sh` transport. A manual run against `hetzner` in this repository: `cargo offload test` runs the tests remotely and passes the exit code through; a second run after a one-line edit sends a small pack; an edit of `flake.nix` that changes the dev shell restarts the call with the new derivation.
@@ -161,6 +161,7 @@ Target workflow: agent-orchestration
 - Ubuntu 24.04 and later restrict unprivileged user namespaces by default. On such hosts, the path method falls back, and local Cargo can rebuild (D-026). Tested by simulation on `hetzner`: blocked `unshare` and blocked `mount` both select the fallback with a clear reason.
 - The fish start-up on `hetzner` replaces the forwarded agent, so remote Cargo uses the keys of the host (D-022).
 - An extra SSH connection beyond 10 sessions can ask for a smartcard PIN or a touch (D-023).
+- One of six `cargo offload clippy` runs without changes on `hetzner` took 5.6 s instead of about 0.5 s; the local evaluation took 0.14 s. Watch for it during the target sync slice, with timing points around the call if it recurs.
 - The `tmpfs` root with `pivot_root` was tested for one path outside `/home` without a mirrored `CARGO_HOME`. Slice 9 tests the full layout.
 
 ## Handoff Notes

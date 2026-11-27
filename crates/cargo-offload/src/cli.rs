@@ -62,7 +62,6 @@ impl Host {
     }
 
     /// The destination as `ssh` takes it.
-    #[allow(dead_code, reason = "the SSH runner passes the host to ssh")]
     pub fn as_str(&self) -> &str {
         &self.0
     }
