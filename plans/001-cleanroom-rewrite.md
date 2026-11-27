@@ -89,7 +89,7 @@ Target workflow: agent-orchestration
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
-  Depends on: Slice 9
+  Depends on: Slice 10
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
 - [ ] Slice 6 (Track B): Nix mode
@@ -103,49 +103,56 @@ Target workflow: agent-orchestration
   Goal: Run Cargo through rustup when the project has no flake.
   Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`. Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup download timeouts are agreed with the user before they go into code.
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
-  Depends on: Slice 9
+  Depends on: Slice 10
   Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
-- [ ] Slice 8: Same paths (join gate)
-  Goal: The remote Cargo sees the local `CARGO_HOME` path and the local worktree path, as described in `docs/target-sync.md` (D-026).
-  Acceptance: The client sends both absolute paths. On Linux with unprivileged user namespaces, the script runs Cargo in a mount namespace with a `tmpfs` root and `pivot_root`, with `~/.cache/cargo-offload/cargo-home` at the local `CARGO_HOME` path and the remote work tree at the local worktree path. It never writes to the real filesystem at those paths. Otherwise it sets `CARGO_HOME` to the local path when the remote user can use it, without mirroring the work tree. Otherwise it runs Cargo with its normal `CARGO_HOME`, and the client prints one warning for each host that names the reason. Any failed namespace step selects the next method; an exit trap removes temporary folders. The core crate selects the method from facts that the script reports.
-  Verification: Core tests for the method selection. Manual calls against `hetzner` for a worktree under `/home`, one under `/tmp`, and a path with a missing top-level folder: inside the namespace, `pwd` and `CARGO_HOME` show the local paths, and the real filesystem of the host is unchanged.
+- [ ] Slice 8: End-to-end Cargo command (join gate)
+  Goal: `cargo offload <cargo args>` runs Cargo in the remote work tree in Nix mode and returns its output and exit code.
+  Acceptance: The binary drops its placeholder for Cargo commands. The client resolves the git dirs and the worktree, derives the repository and worktree keys from the `ClientId`, takes the snapshot, finds the dev shell derivation with the parallel check of D-021, and runs the script through the runner with the pack and the environment step, in the remote layout of `docs/architecture.md`. It repairs `stale tree` with a full pack and `stale env` with `nix copy --derivation`, one repeat each, and records the confirmed snapshot and derivation only after `ready`. A project without `flake.nix` stops with a clear error until plain mode exists. `gc` and `doctor` keep a clear error until their slice.
+  Verification: Shell tests end to end with the local `sh` transport. A manual run against `hetzner` in this repository: `cargo offload test` runs the tests remotely and passes the exit code through; a second run after a one-line edit sends a small pack; an edit of `flake.nix` that changes the dev shell restarts the call with the new derivation.
   Depends on: Slice 4, Slice 6
   Parallel: no - join gate of Track A and Track B.
 
-- [ ] Slice 9: Target sync and local run
+- [ ] Slice 9: Same paths
+  Goal: The remote Cargo sees the local `CARGO_HOME` path and the local worktree path, as described in `docs/target-sync.md` (D-026).
+  Acceptance: The client sends both absolute paths. On Linux with unprivileged user namespaces, the script runs Cargo in a mount namespace with a `tmpfs` root and `pivot_root`, with `~/.cache/cargo-offload/cargo-home` at the local `CARGO_HOME` path and the remote work tree at the local worktree path. It never writes to the real filesystem at those paths. Otherwise it sets `CARGO_HOME` to the local path when the remote user can use it, without mirroring the work tree. Otherwise it runs Cargo with its normal `CARGO_HOME`, and the client prints one warning for each host that names the reason. Any failed namespace step selects the next method; an exit trap removes temporary folders. The core crate selects the method from facts that the script reports.
+  Verification: Core tests for the method selection. Manual calls against `hetzner` for a worktree under `/home`, one under `/tmp`, and a path with a missing top-level folder: inside the namespace, `pwd` and `CARGO_HOME` show the local paths, and the real filesystem of the host is unchanged.
+  Depends on: Slice 8
+  Parallel: no - extends the end-to-end command.
+
+- [ ] Slice 10: Target sync and local run
   Goal: Local Cargo treats the remote build as its own, as described in `docs/target-sync.md` (D-015).
   Acceptance: After every remote Cargo command, also a failed one, the client syncs the remote target state into the local `target/` with rsync delta, compression, and `-H`, under the local Cargo build lock, with the path set and the timestamp rule of `docs/target-sync.md`. `cargo offload run` runs `cargo build` remotely, syncs, and runs `cargo run` locally with the same arguments. The exit codes of Cargo and of the program pass through.
   Verification: A manual run against `hetzner`: after `cargo offload build`, a local `cargo build -v` reports only `Fresh` units; after a local edit, only the edited crate and its dependents rebuild; `cargo offload run` starts the program without a local compile.
-  Depends on: Slice 8
+  Depends on: Slice 9
   Parallel: no - depends on the same paths.
 
-- [ ] Slice 10: Shared target content across worktrees
+- [ ] Slice 11: Shared target content across worktrees
   Goal: A second worktree of the same repository downloads only the target content that no local worktree has (D-019).
   Acceptance: The remote script lists the target files to sync with their size and content hash, from a hash cache keyed by inode, size, and file time. The client keeps a local index of the files that earlier syncs wrote into each worktree, with their hashes. Files with a known hash are copied locally from a sibling worktree after a size and time check, with a reflink where the filesystem supports it and never with a hard link. rsync transfers only the remaining files, with delta and compression. Parallel syncs of different worktrees do not corrupt the index.
   Verification: A manual run against `hetzner` with two local worktrees: the first sync of the second worktree transfers only the differing files, and local Cargo is `Fresh` in both worktrees. Core tests for the manifest parsing and the copy decision.
   Depends on: Slice 5, Slice 7
   Parallel: no - join gate of Track C and Track D; extends the target sync.
 
-- [ ] Slice 11: `gc` and `doctor`
+- [ ] Slice 12: `gc` and `doctor`
   Goal: Remote housekeeping and diagnosis.
   Acceptance: `cargo offload gc` lists and deletes remote workspaces with `last-use` older than 30 days (D-014). It deletes environment profiles that no workspace used for 30 days, and prunes the objects of each shared repository that no remaining worktree ref reaches. Pruning holds the repository lock, so it never runs during a sync. `cargo offload doctor` checks the connection, the remote system, git, rsync, and Nix or rustup, and names each missing tool. It reports the path method of the host. It warns when the agent that remote Cargo sees differs from the forwarded agent (D-022), and when the path method is not the namespace while the dev shell uses mbx and the local `target/` is not mbx-managed (D-026).
   Verification: Shell tests with a local `sh` remote and workspaces with set file times. A manual `doctor` against the test host.
-  Depends on: Slice 10
+  Depends on: Slice 11
   Parallel: no - small slice at the end of the chain.
 
-- [ ] Slice 12: Cutover
+- [ ] Slice 13: Cutover
   Goal: Replace the old tool.
   Acceptance: The old root package and `src/` are removed. The root `Cargo.toml` is a virtual workspace. The flake package builds `cargo-offload` and wraps it with `git`, `rsync`, and `openssh`. The README describes the new tool, its remote requirements, and its commands.
   Verification: `nix build`; `nix develop -c cargo nextest run --workspace`.
-  Depends on: Slice 11
+  Depends on: Slice 12
   Parallel: no - removes the old code.
 
-- [ ] Slice 13: Closeout and cleanup
+- [ ] Slice 14: Closeout and cleanup
   Goal: Release-grade verification and record reconciliation.
   Acceptance: The main agent reviews the full cumulative diff against this plan. The `test-cleanup` skill runs. The files that the plan changed are scanned for implicit state machines, as `rust-style` defines. `docs/` and `docs/decisions.md` match the final implementation. `AGENTS.md` matches the final layout, commands, and dlint rule. An end-to-end run against the test host covers check, test, build, run, a Nix project, and a plain project. A cross-system run is covered when a macOS client is available.
   Verification: `nix build`; `nix develop -c cargo clippy --all-targets --all-features --workspace -- -D warnings -D clippy::all`; `nix develop -c cargo nextest run --workspace`; `nix develop -c cargo test --doc --workspace`; the end-to-end run.
-  Depends on: Slice 12
+  Depends on: Slice 13
   Parallel: no - final slice.
 
 ## Risks And Questions
@@ -154,14 +161,14 @@ Target workflow: agent-orchestration
 - Ubuntu 24.04 and later restrict unprivileged user namespaces by default. On such hosts, the path method falls back, and local Cargo can rebuild (D-026). Tested by simulation on `hetzner`: blocked `unshare` and blocked `mount` both select the fallback with a clear reason.
 - The fish start-up on `hetzner` replaces the forwarded agent, so remote Cargo uses the keys of the host (D-022).
 - An extra SSH connection beyond 10 sessions can ask for a smartcard PIN or a touch (D-023).
-- The `tmpfs` root with `pivot_root` was tested for one path outside `/home` without a mirrored `CARGO_HOME`. Slice 8 tests the full layout.
+- The `tmpfs` root with `pivot_root` was tested for one path outside `/home` without a mirrored `CARGO_HOME`. Slice 9 tests the full layout.
 
 ## Handoff Notes
 
-- Order (user decision, 2026-11-27): the Nix path first, so that the full flow is testable early. `cargo offload test` works after Slices 4 and 6; local continuation works after Slice 9.
+- Order (user decision, 2026-11-27): the Nix path first, so that the full flow is testable early. `cargo offload test` works after Slice 8; local continuation works after Slice 10.
 - Track A (sync): Slice 4. Track B (environment): Slice 6. Both start after Slice 3 is merged and verified.
-- Join gate: Slice 8 starts after Tracks A and B are merged into the integration branch and pass verification. Slice 9 follows.
-- Track C (sync): Slice 5. Track D (environment): Slice 7. Both start after Slice 9. Slice 10 is their join gate.
+- Join gate: Slice 8 starts after Tracks A and B are merged into the integration branch and pass verification. Slices 9 and 10 follow.
+- Track C (sync): Slice 5. Track D (environment): Slice 7. Both start after Slice 10. Slice 11 is their join gate.
 - All other slices run one at a time, in order.
 - Every limit value in code cites its ledger ID. Ask the user before any limit that has no ledger entry.
 - The main agent runs `dlint --staged` after staging each slice and before the commit (D-018). Only findings in `crates/` block a commit; the old root package is exempt and the cutover slice removes it.
