@@ -16,6 +16,11 @@ mod runner;
     reason = "the Cargo commands use the transport once a remote workspace exists"
 )]
 mod ssh_session;
+#[allow(
+    dead_code,
+    reason = "the Cargo commands sync the sources once the end-to-end command exists"
+)]
+mod sync;
 
 use std::process::ExitCode;
 

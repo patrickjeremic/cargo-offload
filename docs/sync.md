@@ -37,6 +37,8 @@ Then it runs `git add -A`, `git write-tree`, and `git commit-tree`.
 - The client sets the git variables for each child process only, never in its own environment.
 - The snapshot reads the files on disk. Staged and unstaged changes, staged renames, unstaged deletions, and untracked files that git does not ignore are all part of it. The staging area of the user stays unchanged.
 - The snapshot turns the Git LFS filter off, so the remote host receives the file content and not the LFS pointers.
+- `GIT_ALTERNATE_OBJECT_DIRECTORIES` separates its entries with `:`. A path with `:` goes in C-style double quotes, which git removes.
+- `git commit-tree` runs with `--no-gpg-sign`, the fixed author and committer `cargo-offload`, and the fixed time `@0 +0000`. The snapshot ID then depends only on the tree. An unchanged tree gives the same snapshot, and the identity of the user never reaches the remote host.
 
 Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. The user object store kept 26 files before and after, and `git status` stayed clean.
 
@@ -47,6 +49,7 @@ Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. T
 - The parent edges let git send changed files as deltas against the remote objects. No ref points to the helper commit, so a prune removes it.
 - The first sync of a new worktree therefore sends only the changes against the other worktrees, also when they are on other branches.
 - Without any confirmed snapshot of the repository, the tool sends a full pack.
+- When the new snapshot is itself a confirmed snapshot, the call sends no pack. The remote script only checks that `repo.git` has it, then applies it.
 - The pack goes on the standard input of the Cargo call. See [Round trips](transport.md#round-trips).
 
 Measured on 2026-11-27, first sync of a second worktree, pack bytes:
@@ -71,6 +74,7 @@ The remote script indexes the pack into the shared `repo.git` and updates `refs/
 - It deletes the files that the snapshot removed and restores tracked files that changed on the remote host. Untracked files, for example `target/`, stay.
 - It touches no shared ref. `git reset --hard` is rejected: it updates `HEAD` and `ORIG_HEAD` of the shared repository, so parallel worktrees fail.
 - Applying needs no repository lock. `index-pack` and `update-ref` on separate refs are safe in parallel.
+- The script creates `repo.git` when it is absent. Two parallel `git init` calls on one folder fail: 195 of 200 parallel pairs failed locally on 2026-11-27, with `cannot mkdir`, `cannot copy`, or `could not lock config file`. Each call therefore initialises its own folder and renames it into place, and the first rename wins. 300 rounds of 3 parallel calls gave 0 failures and no leftover folder.
 - Each sync adds one pack file. The remote script runs `git gc --auto` in `repo.git` after the apply, with the built-in thresholds of git: a repack above 50 pack files, and removal of unreachable objects after 2 weeks (D-024). The 2 weeks keep a pack safe until its ref update in a parallel sync.
 - git hashes the content, so an edit that keeps the size and the file time still syncs.
 
@@ -87,8 +91,10 @@ Measured on `hetzner` on 2026-11-27, two worktrees applying at the same time, 20
 The client records, for each host and repository, the last snapshot that the remote host confirmed for each worktree. The number of exclusion lines of a pack is therefore at most the number of worktrees.
 
 - Each call names the snapshots that it assumes. The remote script checks that `repo.git` has each of them.
-- When it does not, the script answers `stale tree`. The client then sends a full pack and repeats the call once.
+- When it does not, the script answers `stale tree`. The client then forgets all confirmed snapshots of that host, sends a full pack, and repeats the call once. Without the forget step, every later call would assume the missing snapshot again.
 - A full pack has no prerequisite. A second `stale tree` is therefore an error and not a retry. This bound follows from the protocol, not from a tunable limit.
+- The record is the file `<common git dir>/cargo-offload/confirmed/<host>.snapshots`, with one line `<worktree key> <snapshot>` for each worktree. The client changes it under the lock file `<host>.lock`, writes a temporary file, and renames it over the record. Two worktrees that confirm at the same time therefore both keep their line.
+- In the file name, the host keeps ASCII letters, digits, `-`, `_`, `@`, and `.`. Every other byte, and a leading `.`, become `%` and two hex digits.
 
 ## Inputs outside the snapshot
 
