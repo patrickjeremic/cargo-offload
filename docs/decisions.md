@@ -214,6 +214,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: The default stays D-034. The push applies only on the same system.
 - Owning architecture section: [Realisation on the remote host](environment.md#realisation-on-the-remote-host)
 
+**D-036 - `cargo offload skill` prints a usage guide for coding agents**
+- Status: Accepted
+- Decision: `cargo offload skill` prints a guide in skill format (front matter and Markdown) to standard output: when to use the tool, the commands, the exit codes and phase lines, what syncs, the limits, and fixes for common problems. The text is one Markdown file in the crate, embedded in the binary.
+- Alternatives considered: Documentation only in the README.
+- Rationale: User: "maybe a small addition would be (despite doctor command a skill command) so the agent can fetch it to see how to use this product". It works the same way as `dlint skill`.
+- Consequences/constraints: `skill` is a reserved name like `gc` and `doctor`. The text describes the finished behavior, so it comes with the `gc` and `doctor` slice, and the closeout checks it against the final behavior.
+- Owning architecture section: [Command surface](architecture.md#command-surface)
+
 ## Workflow
 
 **D-018 - Check every commit with dlint**

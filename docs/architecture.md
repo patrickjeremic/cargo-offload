@@ -50,8 +50,9 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 | `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, and runs `cargo run` locally. |
 | `cargo offload gc` | Deletes remote workspaces that are unused for 30 days (D-014). |
 | `cargo offload doctor` | Checks the SSH connection and the tools on the remote host. |
+| `cargo offload skill` | Prints a usage guide for coding agents in skill format (D-036). |
 
-`gc` and `doctor` are reserved names. All other subcommands go to Cargo unchanged.
+`gc`, `doctor`, and `skill` are reserved names. All other subcommands go to Cargo unchanged.
 
 The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both accept the forms of `ssh`, so `~/.ssh/config` host aliases work.
 

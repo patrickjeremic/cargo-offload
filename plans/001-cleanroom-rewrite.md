@@ -141,10 +141,10 @@ Target workflow: agent-orchestration
   Depends on: Slice 5, Slice 7
   Parallel: no - join gate of Track C and Track D; extends the target sync.
 
-- [ ] Slice 12: `gc` and `doctor`
-  Goal: Remote housekeeping and diagnosis.
-  Acceptance: `cargo offload gc` lists and deletes remote workspaces with `last-use` older than 30 days (D-014). It deletes environment profiles that no workspace used for 30 days, and prunes the objects of each shared repository that no remaining worktree ref reaches. Syncs take the repository lock shared and pruning takes it exclusive, so pruning never runs during a sync; the shared mode needs a portable primitive (macOS `lockf -s` means silent, not shared). `cargo offload doctor` checks the connection, the remote system, git, rsync, and Nix or rustup, and names each missing tool. It reports the path method of the host. It warns when the agent that remote Cargo sees differs from the forwarded agent (D-022), and when the path method is not the namespace while the dev shell uses mbx and the local `target/` is not mbx-managed (D-026).
-  Verification: Shell tests with a local `sh` remote and workspaces with set file times. A manual `doctor` against the test host.
+- [ ] Slice 12: `gc`, `doctor`, and `skill`
+  Goal: Remote housekeeping, diagnosis, and a usage guide for coding agents.
+  Acceptance: `cargo offload gc` lists and deletes remote workspaces with `last-use` older than 30 days (D-014). It deletes environment profiles that no workspace used for 30 days, and prunes the objects of each shared repository that no remaining worktree ref reaches. Syncs take the repository lock shared and pruning takes it exclusive, so pruning never runs during a sync; the shared mode needs a portable primitive (macOS `lockf -s` means silent, not shared). `cargo offload doctor` checks the connection, the remote system, git, rsync, and Nix or rustup, and names each missing tool. It reports the path method of the host. It warns when the agent that remote Cargo sees differs from the forwarded agent (D-022), and when the path method is not the namespace while the dev shell uses mbx and the local `target/` is not mbx-managed (D-026). `cargo offload skill` prints the agent guide of D-036 from one embedded Markdown file: front matter with name and description, when to use the tool, the commands, exit codes, phase lines, what syncs and what does not, the limits, and fixes for common problems.
+  Verification: Shell tests with a local `sh` remote and workspaces with set file times. A manual `doctor` against the test host. A test that `cargo offload skill` prints the embedded text with its front matter.
   Depends on: Slice 11
   Parallel: no - small slice at the end of the chain.
 
@@ -157,7 +157,7 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 14: Closeout and cleanup
   Goal: Release-grade verification and record reconciliation.
-  Acceptance: The main agent reviews the full cumulative diff against this plan. The `test-cleanup` skill runs. The files that the plan changed are scanned for implicit state machines, as `rust-style` defines. `docs/` and `docs/decisions.md` match the final implementation. `AGENTS.md` matches the final layout, commands, and dlint rule. An end-to-end run against the test host covers check, test, build, run, a Nix project, and a plain project. A cross-system run is covered when a macOS client is available.
+  Acceptance: The main agent reviews the full cumulative diff against this plan. The `test-cleanup` skill runs. The files that the plan changed are scanned for implicit state machines, as `rust-style` defines. `docs/` and `docs/decisions.md` match the final implementation. `AGENTS.md` matches the final layout, commands, and dlint rule. The text of `cargo offload skill` matches the final behavior. An end-to-end run against the test host covers check, test, build, run, a Nix project, and a plain project. A cross-system run is covered when a macOS client is available.
   Verification: `nix build`; `nix develop -c cargo clippy --all-targets --all-features --workspace -- -D warnings -D clippy::all`; `nix develop -c cargo nextest run --workspace`; `nix develop -c cargo test --doc --workspace`; the end-to-end run.
   Depends on: Slice 13
   Parallel: no - final slice.
