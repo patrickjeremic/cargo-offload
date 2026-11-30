@@ -1,9 +1,12 @@
 //! The view state of the dashboard: the calls of the last read, the
-//! selected call, and the scroll position of its output. It does no I/O,
-//! so a recorded sequence of [`ViewEvent`]s replays it.
+//! selected call, the scroll position of its output, and the speed
+//! history. It does no I/O, so a recorded sequence of [`ViewEvent`]s
+//! replays it.
 
 use offload_core::dashboard::{CallProcess, CallState, Direction, UnixMillis};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::speed_history::SpeedHistory;
 
 /// What changes the view.
 #[derive(Debug)]
@@ -63,15 +66,41 @@ pub(super) enum Flow {
     Quit,
 }
 
+/// Where the output view of the selected call stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputView {
+    /// The view shows the latest lines, and new lines move it, as
+    /// `tail -f` does.
+    Follow,
+    /// The view holds its first line, by its number since the start of the
+    /// call ([`CallState::first_line`]), so new lines do not move it.
+    Paused { top: u64 },
+}
+
+impl OutputView {
+    /// The index in the output of `call` of the first line that a view of
+    /// `height` lines shows. A held line that left the output gives the
+    /// oldest line, and the view never ends above the latest page.
+    pub(super) fn start(self, call: &CallState, height: usize) -> usize {
+        let latest_page = call.output.len().saturating_sub(height);
+        match self {
+            Self::Follow => latest_page,
+            Self::Paused { top } => usize::try_from(top.saturating_sub(call.first_line))
+                .unwrap_or(usize::MAX)
+                .min(latest_page),
+        }
+    }
+}
+
 /// The view state.
 #[derive(Debug)]
 pub(super) struct App {
     calls: Vec<CallState>,
     /// The selected call, by its process, so a new read keeps it.
     selected: Option<CallProcess>,
-    /// Lines of output above the latest one; 0 follows the output.
-    scroll: usize,
+    view: OutputView,
     now: UnixMillis,
+    history: SpeedHistory,
 }
 
 impl App {
@@ -79,8 +108,9 @@ impl App {
         Self {
             calls: Vec::new(),
             selected: None,
-            scroll: 0,
+            view: OutputView::Follow,
             now,
+            history: SpeedHistory::default(),
         }
     }
 
@@ -90,31 +120,61 @@ impl App {
             ViewEvent::Action(Action::Quit) => return Flow::Quit,
             ViewEvent::Action(Action::Next) => self.select_offset(1),
             ViewEvent::Action(Action::Previous) => self.select_offset(-1),
-            ViewEvent::Action(Action::Older { page }) => {
-                let max = self
-                    .selected_call()
-                    .map_or(0, |call| call.output.len().saturating_sub(page.max(1)));
-                self.scroll = self.scroll.saturating_add(page).min(max);
-            }
-            ViewEvent::Action(Action::Newer { page }) => {
-                self.scroll = self.scroll.saturating_sub(page);
-            }
-            ViewEvent::Action(Action::Latest) => self.scroll = 0,
+            ViewEvent::Action(Action::Older { page }) => self.older(page.max(1)),
+            ViewEvent::Action(Action::Newer { page }) => self.newer(page.max(1)),
+            ViewEvent::Action(Action::Latest) => self.view = OutputView::Follow,
         }
         Flow::Continue
     }
 
-    /// Takes a new read. The selection stays on its call while the call is
-    /// listed; else the first call is selected.
-    fn refresh(&mut self, calls: Vec<CallState>, now: UnixMillis) {
+    /// Holds the view `page` lines above its first line. A view that shows
+    /// all lines keeps following.
+    fn older(&mut self, page: usize) {
+        let Some(call) = self.selected_call() else {
+            return;
+        };
+        let start = self.view.start(call, page);
+        if start == 0 && self.view == OutputView::Follow {
+            return;
+        }
+        let top = call.first_line + start.saturating_sub(page) as u64;
+        self.view = OutputView::Paused { top };
+    }
+
+    /// Moves a held view `page` lines down; at the latest page, the view
+    /// follows again.
+    fn newer(&mut self, page: usize) {
+        let Some(call) = self.selected_call() else {
+            return;
+        };
+        let OutputView::Paused { .. } = self.view else {
+            return;
+        };
+        let start = self.view.start(call, page) + page;
+        self.view = if start >= call.output.len().saturating_sub(page) {
+            OutputView::Follow
+        } else {
+            OutputView::Paused {
+                top: call.first_line + start as u64,
+            }
+        };
+    }
+
+    /// Takes a new read: the running calls first, then the finished ones,
+    /// each in the order of the read. The selection stays on its call
+    /// while the call is listed; else the first call is selected. Each
+    /// read adds one sample of the total speeds to the history.
+    fn refresh(&mut self, mut calls: Vec<CallState>, now: UnixMillis) {
+        calls.sort_by_key(|call| call.finished.is_some());
         self.calls = calls;
         self.now = now;
+        self.history.record(now, self.speeds());
         let kept = self
             .selected
             .is_some_and(|selected| self.calls.iter().any(|call| call.process == selected));
         if !kept {
             self.selected = self.calls.first().map(|call| call.process);
-            self.scroll = 0;
+            self.view = OutputView::Follow;
         }
     }
 
@@ -126,7 +186,7 @@ impl App {
         let next = index.saturating_add_signed(offset).min(last);
         if next != index {
             self.selected = Some(self.calls[next].process);
-            self.scroll = 0;
+            self.view = OutputView::Follow;
         }
     }
 
@@ -138,8 +198,8 @@ impl App {
         self.now
     }
 
-    pub(super) fn scroll(&self) -> usize {
-        self.scroll
+    pub(super) fn view(&self) -> OutputView {
+        self.view
     }
 
     pub(super) fn selected_index(&self) -> Option<usize> {
@@ -149,6 +209,10 @@ impl App {
 
     pub(super) fn selected_call(&self) -> Option<&CallState> {
         self.selected_index().map(|index| &self.calls[index])
+    }
+
+    pub(super) fn history(&self) -> &SpeedHistory {
+        &self.history
     }
 
     /// The upload and the download speed of all running calls, in bytes

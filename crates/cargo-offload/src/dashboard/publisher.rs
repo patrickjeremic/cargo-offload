@@ -105,6 +105,9 @@ impl Publisher {
             started: now_millis(),
             phase: Phase::Snapshot,
             output: Vec::new(),
+            first_line: 0,
+            compiled: 0,
+            checked: 0,
             finished: None,
         };
         let shared = Arc::new(Shared {
@@ -248,6 +251,9 @@ fn write_loop(shared: &Shared, path: &Path) {
             }
             PublishAt::Now => {
                 live.pending = None;
+                live.call.compiled = live.tail.compiled();
+                live.call.checked = live.tail.checked();
+                live.call.first_line = live.tail.first_line();
                 live.call.output = live.tail.lines();
                 let text = live.call.to_json();
                 live.call.output = Vec::new();

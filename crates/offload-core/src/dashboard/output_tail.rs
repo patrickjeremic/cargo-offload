@@ -1,6 +1,6 @@
 //! The last lines of Cargo output of one call, for its state file.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, iter};
 
 use crate::limits::{OUTPUT_LINE_BYTES_MAX, OUTPUT_LINES_MAX};
 
@@ -27,11 +27,20 @@ pub enum OutputStream {
 /// character boundary; the bytes after the cut are dropped until the next
 /// newline or carriage return, and the kept part ends with [`CUT_MARK`].
 /// Only this copy is cut; the output of the call stays whole.
+///
+/// The tail also counts all `Compiling` and `Checking` lines of Cargo,
+/// also those that left the tail, for the crate counts of the dashboard
+/// (D-052), and the lines that left it, so the dashboard holds its place
+/// in the output.
 #[derive(Debug, Default)]
 pub struct OutputTail {
     lines: VecDeque<String>,
     stdout: Partial,
     stderr: Partial,
+    compiled: u64,
+    checked: u64,
+    /// Finished lines that left `lines`.
+    dropped: u64,
 }
 
 /// The unfinished line of one stream.
@@ -114,8 +123,18 @@ impl OutputTail {
             match byte {
                 b'\n' => {
                     let line = partial.take_line();
+                    match crate_status(&line) {
+                        Some(CrateStatus::Compiling) => {
+                            self.compiled = self.compiled.saturating_add(1);
+                        }
+                        Some(CrateStatus::Checking) => {
+                            self.checked = self.checked.saturating_add(1);
+                        }
+                        None => {}
+                    }
                     if self.lines.len() == OUTPUT_LINES_MAX {
                         self.lines.pop_front();
+                        self.dropped = self.dropped.saturating_add(1);
                     }
                     self.lines.push_back(line);
                 }
@@ -132,14 +151,86 @@ impl OutputTail {
     /// The last [`OUTPUT_LINES_MAX`] lines, oldest first, with the
     /// unfinished lines of standard output and standard error last.
     pub fn lines(&self) -> Vec<String> {
-        let partials = [&self.stdout, &self.stderr]
+        let mut lines: Vec<String> = self
+            .lines
+            .iter()
+            .cloned()
+            .chain(self.partials().map(Partial::display))
+            .collect();
+        lines.drain(..self.excess());
+        lines
+    }
+
+    /// The number of output lines before the first line of
+    /// [`Self::lines`], since the start of the call.
+    pub fn first_line(&self) -> u64 {
+        // The excess is at most 2, one unfinished line for each stream.
+        self.dropped.saturating_add(self.excess() as u64)
+    }
+
+    /// The unfinished lines that count as lines.
+    fn partials(&self) -> impl Iterator<Item = &Partial> {
+        [&self.stdout, &self.stderr]
             .into_iter()
             .filter(|partial| !partial.text.is_empty())
-            .map(Partial::display);
-        let mut lines: Vec<String> = self.lines.iter().cloned().chain(partials).collect();
-        let excess = lines.len().saturating_sub(OUTPUT_LINES_MAX);
-        lines.drain(..excess);
-        lines
+    }
+
+    /// The oldest lines that the unfinished lines push out of the
+    /// [`OUTPUT_LINES_MAX`] lines of [`Self::lines`].
+    fn excess(&self) -> usize {
+        (self.lines.len() + self.partials().count()).saturating_sub(OUTPUT_LINES_MAX)
+    }
+
+    /// The number of `Compiling` lines so far.
+    #[inline]
+    pub fn compiled(&self) -> u64 {
+        self.compiled
+    }
+
+    /// The number of `Checking` lines so far.
+    #[inline]
+    pub fn checked(&self) -> u64 {
+        self.checked
+    }
+}
+
+/// What Cargo reports of one crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrateStatus {
+    Compiling,
+    Checking,
+}
+
+/// The status of a `Compiling` or `Checking` line of Cargo, with or
+/// without colors: `   Compiling app v0.1.0`. The escape sequences of the
+/// colors do not count as text.
+fn crate_status(line: &str) -> Option<CrateStatus> {
+    let mut chars = line.chars();
+    let text = iter::from_fn(move || {
+        loop {
+            let c = chars.next()?;
+            if c != '\u{1b}' {
+                return Some(c);
+            }
+            // `ESC [` starts a control sequence, which ends with a
+            // character from `@` to `~`; any other escape has one more
+            // character.
+            if chars.next()? == '[' {
+                chars.find(|c| ('\u{40}'..='\u{7e}').contains(c))?;
+            }
+        }
+    })
+    .skip_while(|c| c.is_whitespace());
+    let starts_with = |prefix: &str| {
+        let mut text = text.clone();
+        prefix.chars().all(|expected| text.next() == Some(expected))
+    };
+    if starts_with("Compiling ") {
+        Some(CrateStatus::Compiling)
+    } else if starts_with("Checking ") {
+        Some(CrateStatus::Checking)
+    } else {
+        None
     }
 }
 

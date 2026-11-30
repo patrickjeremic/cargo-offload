@@ -40,19 +40,23 @@ fn each_stream_keeps_its_own_unfinished_line() {
 }
 
 #[test]
-fn the_tail_keeps_the_last_lines_only() {
+fn the_tail_keeps_the_last_lines_only_and_numbers_its_first_line() {
     let mut tail = OutputTail::default();
+    assert_eq!(tail.first_line(), 0);
     for index in 0..OUTPUT_LINES_MAX + 5 {
         tail.push(OutputStream::Stdout, format!("line {index}\n").as_bytes());
     }
     let lines = tail.lines();
     assert_eq!(lines.len(), OUTPUT_LINES_MAX);
-    assert_eq!(lines[0], "line 5");
+    assert_eq!((lines[0].as_str(), tail.first_line()), ("line 5", 5));
     tail.push(OutputStream::Stdout, b"open");
     let lines = tail.lines();
     assert_eq!(lines.len(), OUTPUT_LINES_MAX);
-    assert_eq!(lines[0], "line 6");
+    assert_eq!((lines[0].as_str(), tail.first_line()), ("line 6", 6));
     assert_eq!(lines[OUTPUT_LINES_MAX - 1], "open");
+    // The unfinished line ends: the first line keeps its number.
+    tail.push(OutputStream::Stdout, b"\n");
+    assert_eq!((tail.lines()[0].as_str(), tail.first_line()), ("line 6", 6));
 }
 
 #[test]
@@ -78,4 +82,35 @@ fn the_cut_never_splits_a_character() {
     let tail = tail_of(&[(OutputStream::Stderr, line.as_bytes())]);
     let kept = format!("{}{CUT_MARK}", "a".repeat(OUTPUT_LINE_BYTES_MAX - 1));
     assert_eq!(tail.lines(), [kept]);
+}
+
+#[test]
+fn the_counts_take_every_finished_crate_line_also_beyond_the_tail() {
+    let mut tail = tail_of(&[(
+        OutputStream::Stderr,
+        // Cargo with colors, after its progress bar; then plain Cargo.
+        b"    Building [=> ] 0/3\r\x1b[K\x1b[1m\x1b[32m   Compiling\x1b[0m a v0.1.0\n   Compiling b v0.1.0\n",
+    )]);
+    assert_eq!((tail.compiled(), tail.checked()), (2, 0));
+    // Lines that only mention the word, and an unfinished line, do not count.
+    tail.push(
+        OutputStream::Stderr,
+        b"warning: Compiling twice\n  Compiling\n  Checking\n   Compiling d",
+    );
+    assert_eq!((tail.compiled(), tail.checked()), (2, 0));
+    tail.push(OutputStream::Stderr, b" v0.1.0\n");
+    for _ in 0..OUTPUT_LINES_MAX {
+        tail.push(OutputStream::Stderr, b"   Compiling e v0.1.0\n");
+    }
+    let expected = u64::try_from(OUTPUT_LINES_MAX).expect("line count") + 3;
+    assert_eq!(tail.compiled(), expected);
+}
+
+#[test]
+fn a_check_call_counts_its_checking_lines() {
+    let tail = tail_of(&[(
+        OutputStream::Stderr,
+        b"   Compiling proc-macro2 v1.0.0\n\x1b[1m\x1b[32m    Checking\x1b[0m serde v1.0.0\n    Checking app v0.1.0\n    Finished `dev` profile\n",
+    )]);
+    assert_eq!((tail.compiled(), tail.checked()), (1, 2));
 }

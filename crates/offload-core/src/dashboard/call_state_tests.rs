@@ -17,6 +17,9 @@ fn state(phase: Phase, finished: Option<Finished>) -> CallState {
             "   Compiling app v0.1.0".to_owned(),
             "\u{1b}[1;32mdone\u{1b}[0m \"quoted\"".to_owned(),
         ],
+        first_line: 7,
+        compiled: 58,
+        checked: 3,
         finished,
     }
 }
@@ -58,13 +61,16 @@ fn an_unknown_phase_keeps_its_name_and_another_version_is_refused() {
     assert_eq!(read.phase.name(), "rustup");
     assert_eq!(read.phase.direction(), None);
 
-    let newer = written.replace("\"version\":1", "\"version\":2");
+    let current = format!("\"version\":{STATE_VERSION}");
+    for other in [STATE_VERSION - 1, STATE_VERSION + 1] {
+        let text = written.replace(&current, &format!("\"version\":{other}"));
+        assert!(matches!(
+            CallState::parse(&text),
+            Err(StateFileError::Version(version)) if version == other
+        ));
+    }
     assert!(matches!(
-        CallState::parse(&newer),
-        Err(StateFileError::Version(2))
-    ));
-    assert!(matches!(
-        CallState::parse("{\"version\":1}"),
+        CallState::parse(&format!("{{{current}}}")),
         Err(StateFileError::Field(_))
     ));
     assert!(matches!(

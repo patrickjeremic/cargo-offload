@@ -6,7 +6,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 1,
+//!   "version": 2,
 //!   "pid": 4242,
 //!   "process_start": 987654,
 //!   "project": "/home/user/project",
@@ -16,12 +16,18 @@
 //!   "phase": "upload",
 //!   "transfer": { "done": 65536, "total": 200000, "speed": 1048576 },
 //!   "output": ["   Compiling app v0.1.0"],
+//!   "first_line": 0,
+//!   "compiled": 58,
+//!   "checked": 0,
 //!   "finished": { "exit_code": 0, "ended": 1764500042000 }
 //! }
 //! ```
 //!
 //! `transfer` and `finished` are `null` when absent. Times are milliseconds
-//! since the Unix epoch, `speed` is bytes per second.
+//! since the Unix epoch, `speed` is bytes per second. `first_line` is the
+//! number of output lines before the first line of `output`, since the
+//! start of the call. `compiled` and `checked` count all `Compiling` and
+//! `Checking` lines of Cargo so far, also those that left `output`.
 
 use std::{
     error::Error,
@@ -34,8 +40,8 @@ use serde_json::{Map, Value, json};
 use crate::limits::FINISHED_VISIBLE;
 
 /// Version of the state file format. A reader skips a file of another
-/// version.
-pub const STATE_VERSION: u64 = 1;
+/// version. Version 2 added `first_line`, `compiled`, and `checked`.
+pub const STATE_VERSION: u64 = 2;
 
 const FILE_PREFIX: &str = "call-";
 const FILE_SUFFIX: &str = ".json";
@@ -281,6 +287,13 @@ pub struct CallState {
     pub phase: Phase,
     /// The last lines of Cargo output, oldest first.
     pub output: Vec<String>,
+    /// The number of output lines before `output[0]` since the start of
+    /// the call, so a reader holds its place while lines leave the tail.
+    pub first_line: u64,
+    /// The number of `Compiling` lines of Cargo so far (D-052).
+    pub compiled: u64,
+    /// The number of `Checking` lines of Cargo so far (D-052).
+    pub checked: u64,
     pub finished: Option<Finished>,
 }
 
@@ -325,6 +338,9 @@ impl CallState {
             "phase": self.phase.name(),
             "transfer": transfer,
             "output": self.output,
+            "first_line": self.first_line,
+            "compiled": self.compiled,
+            "checked": self.checked,
             "finished": finished,
         })
         .to_string()
@@ -370,6 +386,9 @@ impl CallState {
             started: UnixMillis(number(object, "started")?),
             phase: Phase::from_parts(text_field(object, "phase")?, transfer),
             output: strings(object, "output")?,
+            first_line: number(object, "first_line")?,
+            compiled: number(object, "compiled")?,
+            checked: number(object, "checked")?,
             finished,
         })
     }

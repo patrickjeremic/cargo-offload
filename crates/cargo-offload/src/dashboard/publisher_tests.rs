@@ -25,7 +25,7 @@ fn the_end_publishes_the_last_phase_its_bytes_and_the_output() {
     publisher.phase(Phase::Upload(Transfer::new(Some(10))));
     publisher.transferred(4);
     publisher.transferred(6);
-    publisher.output(OutputStream::Stderr, b"   Compiling a\n");
+    publisher.output(OutputStream::Stderr, b"   Compiling a\n    Checking b\n");
     publisher.output(OutputStream::Stdout, b"partial");
     publisher.finish(101);
 
@@ -41,7 +41,8 @@ fn the_end_publishes_the_last_phase_its_bytes_and_the_output() {
         panic!("upload phase: {:?}", call.phase);
     };
     assert_eq!((transfer.done, transfer.total), (10, Some(10)));
-    assert_eq!(call.output, ["   Compiling a", "partial"]);
+    assert_eq!(call.output, ["   Compiling a", "    Checking b", "partial"]);
+    assert_eq!((call.compiled, call.checked), (1, 1));
     assert_eq!(call.finished.map(|finished| finished.exit_code), Some(101));
 }
 

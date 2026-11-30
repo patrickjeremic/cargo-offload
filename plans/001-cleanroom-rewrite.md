@@ -176,7 +176,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 10e
   Parallel: no - touches the output path of every command.
 
-- [ ] Slice 12c: Dashboard design
+- [x] Slice 12c: Dashboard design
   Goal: The dashboard gets its own look, as the user chose from a mockup (D-052).
   Acceptance: Keys stay as in `mbx tui`. The look follows kvim (D-052 amendment): no boxed or rounded containers, thin straight separator lines, a tinted header bar and a tinted status bar with the key hints, the selected call as a highlighted line, kvim's palette. Each running call is a block: project, command, host, elapsed time; a phase stepper (done phases marked, the current phase highlighted, later phases dim); the current Cargo line and the count of `Compiling` lines; during the upload and the target sync a progress bar with bytes, speed, and the time left when the total is known. The header shows the total upload and download speed with curves over the last 5 minutes. Finished calls are one line each with ✓ or ✗, the command, the time, and the exit code. The selected call's output stays below and follows the newest line; scrolling up pauses that, End resumes it, and a newly selected call starts at the newest line. The layout adapts to narrow terminals.
   Verification: Rendering tests with ratatui's TestBackend for running, finished, narrow, and empty states; tests of the speed history and the crate count. A capture of two parallel calls in a real terminal, with colors, shown to the user before the commit.

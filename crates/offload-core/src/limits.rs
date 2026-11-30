@@ -60,3 +60,7 @@ pub const OUTPUT_LINE_BYTES_MAX: usize = 4096;
 /// The dashboard shows a finished call this long after its end, then
 /// removes its state file (D-050).
 pub const FINISHED_VISIBLE: Duration = Duration::from_secs(10 * 60);
+
+/// `cargo offload tui` draws the total upload and download speed over this
+/// last time, one sample at each redraw. Agreed with the user (D-052).
+pub const SPEED_HISTORY: Duration = Duration::from_secs(5 * 60);
