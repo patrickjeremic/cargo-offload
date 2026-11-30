@@ -302,12 +302,20 @@ This file records the decisions of the user, with the reason and the history of 
 - Owning architecture section: [Timestamps](target-sync.md#timestamps)
 
 **D-047 - A budget for the remote targets, set on the remote host**
-- Status: Accepted
+- Status: Superseded by D-048
 - Decision: After each Cargo call, the remote host checks in the background. It deletes whole target folders of other workspaces, least recently used first, while the targets of the tool exceed the budget or the disk has less free space than the floor. It never deletes the target of the current call or of a workspace in use. Defaults: budget 50 % of the disk, floor 10 % of the disk. `~/.config/cargo-offload/server.toml` on the remote host can set both, as a percentage or a size.
 - Alternatives considered: A fixed size such as 100 GiB. A budget of 80 % of the disk. A budget without a free-space floor. A setting in the local configuration for each host. The full collection model of mbx (unit age, intervals).
 - Rationale: User: "maybe we should make this configurable and maybe we should default to something like half the capacity or 80% of server capacity". The floor is necessary: on 2026-11-30, the disk of `hetzner` was 97 % full (52 GB free of 1.5 TB) while the tool used 1.2 GB, so a share of the capacity alone would never act. The budget is a property of the server that all clients share, so it is set there.
 - Consequences/constraints: When other data fills the disk, the check cannot reach the floor; the next call prints one warning line. A dedicated build host sets a higher budget, for example 80 %.
 - Amendment (2026-11-30, user): The remote host reads `/etc/cargo-offload/server.toml` for all users and then `~/.config/cargo-offload/server.toml`; a value in the user file overrides the same value in the system file, as git does with its configuration files. The budget applies to the targets of each user; the tool measures and deletes only the folders of its own user, and with several users the free-space floor protects the disk. User: "on the server it should not be in a user directory, we should also additionally scout a system directory so this can be configured for all users on a build host?"
+- Owning architecture section: [Remote layout](architecture.md#remote-layout)
+
+**D-048 - The remote host keeps 10 % of its disk free**
+- Status: Accepted
+- Decision: After each Cargo call, the remote host checks in the background. While the disk has less than 10 % of its capacity free, it deletes whole target folders of other workspaces of the same user, least recently used first. It never deletes the target of the current call or of a workspace in use. When it cannot reach 10 %, the next call prints one warning line. There is no size budget and no configuration file. Budgets and configuration for build hosts with several users are a follow-up after version 1.
+- Alternatives considered: D-047 (a budget of 50 % of the disk plus the floor, set in a system file and a user file).
+- Rationale: User: "Maybe we are overengineering here and the config is totally useless. I think we should keep the 10% gate but remove everything else." The floor alone protects the disk.
+- Consequences/constraints: On a disk that other data fills, such as `hetzner` at 97 % on 2026-11-30, each call deletes the other targets of the user and prints the warning.
 - Owning architecture section: [Remote layout](architecture.md#remote-layout)
 
 ## Workflow
