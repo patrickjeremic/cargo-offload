@@ -5,6 +5,7 @@ mod cli;
 mod dashboard;
 mod local_state;
 mod nix;
+mod plain;
 mod runner;
 mod ssh_session;
 mod sync;

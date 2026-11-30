@@ -13,7 +13,7 @@
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     os::unix::{
         ffi::OsStringExt,
         fs::{PermissionsExt, symlink},
@@ -26,7 +26,7 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair,
+    BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair, StoreDerivation, Terminal,
     dashboard::{CallProcess, CallState, ProcessStart},
 };
 use tempfile::TempDir;
@@ -35,6 +35,7 @@ use super::*;
 use crate::{
     cargo_command::target::{TargetSyncError, TargetTransfer},
     nix::NixError,
+    plain::PlainError,
 };
 
 const CLIENT: ClientId = ClientId::from_bytes([7; ClientId::LEN]);
@@ -374,24 +375,40 @@ fi
     }
 
     /// One call of `command` that publishes its state to `publisher`.
+    /// Nobody answers the rustup prompt.
     fn run_published(
         &self,
         command: &CargoCommand,
         publisher: &Publisher,
     ) -> (Result<u8, CargoError>, String) {
+        let mut prompt = RustupPrompt::new(Terminal::Absent, io::empty(), io::sink());
+        self.run_asked(command, publisher, &mut prompt)
+    }
+
+    /// One call of `command` that publishes its state to `publisher`, and
+    /// asks the rustup prompt with `prompt`.
+    fn run_asked(
+        &self,
+        command: &CargoCommand,
+        publisher: &Publisher,
+        prompt: &mut RustupPrompt<impl BufRead, impl Write>,
+    ) -> (Result<u8, CargoError>, String) {
         let nix = NixCli::with_program(self.path("lnix").into_os_string());
         let mut output = Vec::new();
         let result = command.run(
             self,
-            &nix,
-            &self.state(),
-            &PathMethods::new(&self.path("state")),
-            &system(),
+            &CallContext {
+                nix: &nix,
+                state: &self.state(),
+                methods: &PathMethods::new(&self.path("state")),
+                system: &system(),
+            },
             &mut CallOutput {
                 output: &mut output,
                 publisher,
                 streams: LocalStreams::TERMINALS,
             },
+            prompt,
         );
         (result, String::from_utf8(output).expect("UTF-8 output"))
     }
@@ -494,7 +511,8 @@ fi
 
 impl RemoteHost for Fixture {
     /// `sh` with the bootstrap in the remote home, the fakes first on
-    /// `PATH`, and git without the configuration of the host.
+    /// `PATH`, then the `PATH` of the test or, when it exists, `hostbin/`,
+    /// and git without the configuration of the host.
     ///
     /// With the control file `signal-exit`, which this call removes, the
     /// transport first opens the FIFO `exited` for writing and keeps it
@@ -502,7 +520,11 @@ impl RemoteHost for Fixture {
     fn script_command(&self) -> Command {
         let mut path = self.path("rbin").into_os_string();
         path.push(":");
-        path.push(env::var_os("PATH").expect("PATH names the shell tools"));
+        if self.path("hostbin").is_dir() {
+            path.push(self.path("hostbin"));
+        } else {
+            path.push(env::var_os("PATH").expect("PATH names the shell tools"));
+        }
         let mut command = Command::new("sh");
         if fs::remove_file(self.path("ctl/signal-exit")).is_ok() {
             command
@@ -844,9 +866,145 @@ fn invalid_commands_are_refused_before_any_call() {
 
     let plain = fixture.path("plain");
     user_repo(&plain, false);
-    let error = fixture.command(&plain, &["build"]).expect_err("plain");
-    assert!(matches!(error, CargoError::PlainMode), "{error:?}");
+    let error = fixture
+        .command(&plain, &["+nightly", "build"])
+        .expect_err("toolchain in plain mode");
+    assert!(matches!(error, CargoError::Toolchain(_)), "{error:?}");
     assert!(fixture.log().is_empty(), "no process ran");
+}
+
+/// A plain project, and a remote host without rustup on `PATH`:
+/// `hostbin/` holds links to the programs on the `PATH` of the test
+/// without rustup, and `rbin/` gets fakes of `uname` and `curl`. The
+/// download delivers a stand-in `rustup-init`, which installs a stand-in
+/// `rustup` whose toolchain is the fake `cargo` of `rbin/`.
+fn plain_host(fixture: &Fixture) -> PathBuf {
+    let plain = fixture.path("plain");
+    user_repo(&plain, false);
+    let hostbin = fixture.path("hostbin");
+    fs::create_dir(&hostbin).expect("hostbin");
+    let path = env::var_os("PATH").expect("PATH names the shell tools");
+    for dir in env::split_paths(&path) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.map(|entry| entry.expect("entry")) {
+            let link = hostbin.join(entry.file_name());
+            if entry.file_name() != "rustup" && link.symlink_metadata().is_err() {
+                symlink(entry.path(), link).expect("link host program");
+            }
+        }
+    }
+    let [log, ctl, rbin, stand_ins] =
+        ["log", "ctl", "rbin", "stand-ins"].map(|name| fixture.path(name));
+    let [log, ctl, rbin, stand_ins] =
+        [&log, &ctl, &rbin, &stand_ins].map(|path| path_str(path).to_owned());
+    executable(
+        &fixture.path("rbin/uname"),
+        "case $1 in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 64 ;; esac\n",
+    );
+    executable(
+        &fixture.path("rbin/curl"),
+        &format!(
+            "printf 'curl %s\\n' \"$*\" >>'{log}'\n\
+             while [ \"$#\" -gt 0 ]; do\n  \
+             if [ \"$1\" = --output ]; then out=$2; fi\n  shift\ndone\n\
+             cp '{stand_ins}/rustup-init' \"$out\"\n"
+        ),
+    );
+    executable(
+        &fixture.path("stand-ins/rustup-init"),
+        &format!(
+            "printf 'rustup-init %s\\n' \"$*\" >>'{log}'\n\
+             mkdir -p \"$CARGO_HOME/bin\"\n\
+             cp '{stand_ins}/rustup' \"$CARGO_HOME/bin/rustup\"\n"
+        ),
+    );
+    executable(
+        &fixture.path("stand-ins/rustup"),
+        &format!(
+            "printf 'rustup %s\\n' \"$*\" >>'{log}'\n\
+             case $1 in\n  \
+             which)\n    \
+             [ -e '{ctl}'/toolchain ] || [ \"${{RUSTUP_AUTO_INSTALL-}}\" != 0 ] || exit 1\n    \
+             echo '{rbin}/cargo' ;;\n  \
+             toolchain) : >'{ctl}'/toolchain ;;\n  \
+             *) exit 64 ;;\n\
+             esac\n"
+        ),
+    );
+    plain
+}
+
+#[test]
+fn plain_mode_asks_once_then_installs_rustup_and_the_toolchain() {
+    let (fixture, _fifos) = Fixture::new();
+    let plain = plain_host(&fixture);
+    let command = fixture.command(&plain, &["build"]).expect("command");
+
+    println!("step: the host has no rustup; the user answers y");
+    let mut question = Vec::new();
+    let mut prompt = RustupPrompt::new(Terminal::Interactive, &b"y\n"[..], &mut question);
+    let (result, output) = fixture.run_asked(&command, &Publisher::disabled(), &mut prompt);
+    assert_eq!(result.expect("call"), 0);
+    assert_eq!(output, "ran build\n");
+    let question = String::from_utf8(question).expect("UTF-8 question");
+    assert!(question.contains("test-host has no rustup"), "{question}");
+    assert!(question.ends_with("[y/N] "), "{question}");
+    assert_eq!(fixture.log_count("call"), 2, "{:?}", fixture.log());
+    assert_eq!(fixture.log_count("curl "), 1);
+    assert_eq!(
+        fixture.log_count("rustup-init -y --no-modify-path --default-toolchain none"),
+        1
+    );
+    assert_eq!(
+        fixture.log_count("rustup toolchain install --no-self-update stable"),
+        1
+    );
+    assert!(
+        fixture
+            .path("home/.cache/cargo-offload/rustup/cargo/bin/rustup")
+            .is_file()
+    );
+
+    println!("step: the next call finds rustup and the toolchain, and asks nothing");
+    let (result, output) = fixture.run(&plain, &["build"]);
+    assert_eq!(result.expect("second call"), 0);
+    assert_eq!(output, "ran build\n");
+    assert_eq!(fixture.log_count("call"), 3);
+    assert_eq!(fixture.log_count("curl "), 1);
+    assert_eq!(fixture.log_count("rustup toolchain install"), 1);
+}
+
+#[test]
+fn plain_mode_without_a_yes_installs_nothing() {
+    let (fixture, _fifos) = Fixture::new();
+    let plain = plain_host(&fixture);
+
+    println!("step: no terminal");
+    let (result, output) = fixture.run(&plain, &["build"]);
+    let error = result.expect_err("no terminal");
+    assert!(
+        matches!(&error, CargoError::Plain(PlainError::NoTerminal(host)) if host == "test-host"),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(output, "");
+
+    println!("step: the user answers with the default");
+    let command = fixture.command(&plain, &["build"]).expect("command");
+    let mut prompt = RustupPrompt::new(Terminal::Interactive, &b"\n"[..], io::sink());
+    let (result, _) = fixture.run_asked(&command, &Publisher::disabled(), &mut prompt);
+    let error = result.expect_err("declined");
+    assert!(
+        matches!(error, CargoError::Plain(PlainError::Declined(_))),
+        "{error:?}"
+    );
+
+    assert_eq!(fixture.log_count("call"), 2, "{:?}", fixture.log());
+    assert_eq!(fixture.log_count("curl "), 0);
+    assert_eq!(fixture.log_count("cargo "), 0);
+    assert!(!fixture.path("home/.cache/cargo-offload/rustup").exists());
 }
 
 const TEST_UNIT: &str = "debug/build/app/aaaaaaaaaaaaaaaa";

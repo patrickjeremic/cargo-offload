@@ -11,8 +11,10 @@
 //! stream that is a terminal gets the bytes unchanged; a local stream that
 //! is no terminal gets the plain output of [`PlainOutput`].
 //!
-//! The runner publishes the phases upload and build, the pack bytes
-//! written, and both output streams, unchanged, to the dashboard (D-042).
+//! The runner publishes the phases upload and build, the phases that the
+//! phase lines of the plain mode steps announce on standard error, the
+//! pack bytes written, and both output streams, unchanged, to the
+//! dashboard (D-042).
 //!
 //! A [`CallStop`] stops a running call from another thread.
 
@@ -32,7 +34,7 @@ use std::{
 };
 
 use offload_core::{
-    PathMethod, PlainOutput, ProgressWidth, RemoteScript, Repair, ReportMarker, Status,
+    PathMethod, PhaseLines, PlainOutput, ProgressWidth, RemoteScript, Repair, ReportMarker, Status,
     StatusError,
     dashboard::{OutputStream, Phase, Transfer},
     limits::HEARTBEAT_INTERVAL,
@@ -378,11 +380,13 @@ pub fn run(
 }
 
 /// Copies standard error of the transport to `local`, one flushed chunk at
-/// a time, and to the dashboard. After a failed local write, it goes on
-/// reading without writing, so the transport never blocks on a full pipe.
+/// a time, and to the dashboard, with the phases of its phase lines. After
+/// a failed local write, it goes on reading without writing, so the
+/// transport never blocks on a full pipe.
 fn pass_stderr(stderr: ChildStderr, local: impl Write, mut copy: LocalCopy, publisher: &Publisher) {
     let mut remote = BufReader::new(stderr);
     let mut local = Some(local);
+    let mut phases = PhaseLines::default();
     loop {
         let chunk = match remote.fill_buf() {
             Ok([]) => break,
@@ -399,6 +403,7 @@ fn pass_stderr(stderr: ChildStderr, local: impl Write, mut copy: LocalCopy, publ
             local = None;
         }
         publisher.output(OutputStream::Stderr, chunk);
+        phases.push(chunk, |phase| publisher.script_phase(phase));
         let len = chunk.len();
         remote.consume(len);
     }

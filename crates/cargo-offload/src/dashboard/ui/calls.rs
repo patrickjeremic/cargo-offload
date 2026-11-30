@@ -209,19 +209,30 @@ fn block(frame: &mut Frame, area: Rect, call: &CallState, app: &App, is_selected
 }
 
 /// The phases of a call: the done ones marked, the current one
-/// highlighted, the later ones dim. A phase that this version does not
-/// know shows alone, by its name.
+/// highlighted, the later ones dim. The installations of plain mode
+/// (rustup, toolchain) happen only on the first use of a host or a
+/// toolchain, so they show only while they run, between the upload and
+/// the build. A phase that this version does not know shows alone, by its
+/// name.
 fn stepper(phase: &Phase, width: usize) -> Line<'static> {
-    let Some(current) = STEPS
+    let mut steps: Vec<&Phase> = STEPS.iter().collect();
+    if let Phase::Rustup | Phase::Toolchain = phase {
+        let upload = STEPS
+            .iter()
+            .position(|step| matches!(step, Phase::Upload(_)))
+            .expect("STEPS holds the upload");
+        steps.insert(upload + 1, phase);
+    }
+    let Some(current) = steps
         .iter()
-        .position(|step| mem::discriminant(step) == mem::discriminant(phase))
+        .position(|step| mem::discriminant(*step) == mem::discriminant(phase))
     else {
         return Line::styled(format!("◉ {}", phase.name()), Step::Current.style());
     };
     let rule = Style::new().fg(theme::RULE);
     let mut full = Vec::new();
     let mut compact = Vec::new();
-    for (index, step_phase) in STEPS.iter().enumerate() {
+    for (index, step_phase) in steps.iter().enumerate() {
         let step = Step::of(index, current);
         if index > 0 {
             full.push(Span::styled(" ── ", rule));

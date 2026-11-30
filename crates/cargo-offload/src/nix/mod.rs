@@ -63,16 +63,17 @@ impl EnvMode {
         }
     }
 
-    /// Refuses a `+toolchain` argument in Nix mode: the flake owns the
-    /// toolchain (`docs/environment.md`, section "Consequences"). Cargo
-    /// takes `+toolchain` only as its first argument, which is the first
-    /// element of `cargo_args`.
-    pub fn check_cargo_args(&self, cargo_args: &[OsString]) -> Result<(), ToolchainRefused> {
-        match (self, cargo_args.first()) {
-            (Self::Nix(_), Some(first)) if first.as_encoded_bytes().starts_with(b"+") => {
+    /// Refuses a `+toolchain` argument in both modes: the project owns the
+    /// toolchain, the dev shell of the flake or the toolchain file of
+    /// plain mode, so local Cargo continues with the same toolchain
+    /// (`docs/environment.md`). Cargo takes `+toolchain` only as its first
+    /// argument, which is the first element of `cargo_args`.
+    pub fn check_cargo_args(cargo_args: &[OsString]) -> Result<(), ToolchainRefused> {
+        match cargo_args.first() {
+            Some(first) if first.as_encoded_bytes().starts_with(b"+") => {
                 Err(ToolchainRefused(first.to_string_lossy().into_owned()))
             }
-            (Self::Nix(_) | Self::Plain, _) => Ok(()),
+            Some(_) | None => Ok(()),
         }
     }
 }
@@ -179,16 +180,38 @@ impl NixCli {
     }
 }
 
-/// The `ssh` command that asks the remote host for its Nix system. It is a
-/// transfer call, so it does not forward the agent (D-010). The remote
-/// command holds no quote, so the login shell reads it the same way in
-/// POSIX shells and in fish.
-pub fn system_query(ssh: &SshOptions, host: &Host) -> Command {
-    let mut command = Command::new("ssh");
-    command
-        .args(ssh.args(SshCall::Transfer, host.as_str()))
-        .args(["nix", "config", "show", "system"]);
-    command
+/// How the client asks a remote host for its system. Both give the name
+/// that Nix uses, so the cache of the remote systems serves both modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemQuery {
+    /// `nix config show system`, for Nix mode.
+    Nix,
+    /// `uname -s -m`, for plain mode, where the host can lack Nix.
+    Uname,
+}
+
+impl SystemQuery {
+    /// The `ssh` command of the query. It is a transfer call, so it does
+    /// not forward the agent (D-010). The remote command holds no quote,
+    /// so the login shell reads it the same way in POSIX shells and in
+    /// fish.
+    pub fn command(self, ssh: &SshOptions, host: &Host) -> Command {
+        let mut command = Command::new("ssh");
+        command.args(ssh.args(SshCall::Transfer, host.as_str()));
+        match self {
+            Self::Nix => command.args(["nix", "config", "show", "system"]),
+            Self::Uname => command.args(["uname", "-s", "-m"]),
+        };
+        command
+    }
+
+    /// The system in the answer line of the query.
+    fn parse(self, line: &str) -> Option<NixSystem> {
+        match self {
+            Self::Nix => NixSystem::parse(line),
+            Self::Uname => NixSystem::from_uname(line),
+        }
+    }
 }
 
 /// A Nix system name, for example `x86_64-linux`. It holds only ASCII
@@ -205,6 +228,25 @@ impl NixSystem {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
         valid.then(|| Self(text.to_owned()))
+    }
+
+    /// The system from the output of `uname -s -m`, for example
+    /// `Linux x86_64`, as Nix names it: `x86_64-linux`. POSIX fixes the
+    /// order of the two fields. macOS calls its 64-bit ARM `arm64`, and
+    /// the BSDs call x86-64 `amd64`; Nix and Rust say `aarch64` and
+    /// `x86_64`.
+    pub fn from_uname(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let (os, arch) = (fields.next()?, fields.next()?);
+        if fields.next().is_some() {
+            return None;
+        }
+        let arch = match arch {
+            "arm64" => "aarch64",
+            "amd64" => "x86_64",
+            other => other,
+        };
+        Self::parse(&format!("{arch}-{}", os.to_ascii_lowercase()))
     }
 
     /// The system of this binary, as Nix names it: `<arch>-<os>`, with
@@ -241,15 +283,16 @@ impl NixState {
         Self { dir: state_dir }
     }
 
-    /// The Nix system of `host`: from the cache, or from `query` on the
-    /// first use of the host. `query` prints the system on standard output;
-    /// see [`system_query`].
+    /// The system of `host`: from the cache, or from `query` on the first
+    /// use of the host. `query` runs the [`SystemQuery`] `kind`, which
+    /// prints the system on standard output; see [`SystemQuery::command`].
     pub fn remote_system(
         &self,
         host: &Host,
+        kind: SystemQuery,
         query: impl FnOnce() -> Command,
     ) -> Result<NixSystem, NixError> {
-        const ACTION: &str = "ask the remote host for its Nix system";
+        const ACTION: &str = "ask the remote host for its system";
         let path = self
             .dir
             .join(SYSTEM_DIR)
@@ -265,7 +308,7 @@ impl NixState {
                 source,
             })?;
         let stdout = succeeded(ACTION, output)?;
-        let system = parse_line(ACTION, &stdout, NixSystem::parse)?;
+        let system = parse_line(ACTION, &stdout, |line| kind.parse(line))?;
         write_state(&path, system.as_str())?;
         Ok(system)
     }
@@ -357,7 +400,7 @@ fn parse_line<T>(
     parse(line).ok_or_else(unexpected)
 }
 
-/// A `+toolchain` argument in Nix mode. It holds the argument.
+/// A `+toolchain` argument. It holds the argument.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ToolchainRefused(String);
 
@@ -365,9 +408,10 @@ impl Display for ToolchainRefused {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "`{}` selects a rustup toolchain, but this project has a flake.nix: \
-             the dev shell of the flake owns the toolchain. Remove the argument, \
-             or change the toolchain in the flake",
+            "`{}` selects a rustup toolchain for this call only, but the project owns \
+             the toolchain: the dev shell of its flake.nix, else its rust-toolchain.toml \
+             or rust-toolchain, else stable, so local Cargo continues with the same \
+             toolchain. Remove the argument, or change the toolchain of the project",
             self.0
         )
     }

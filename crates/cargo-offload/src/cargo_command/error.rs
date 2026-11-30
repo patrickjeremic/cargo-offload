@@ -11,10 +11,11 @@ use std::{
 
 use offload_core::{KeyError, LocalPathError, QuoteError, Repair};
 
-use super::{check_lane::CheckLaneError, target::TargetSyncError};
+use super::{check_lane::CheckLaneError, local_run::MissingInterpreter, target::TargetSyncError};
 use crate::{
     local_state::LocalStateError,
     nix::{NixError, NixSystem, ToolchainRefused},
+    plain::PlainError,
     runner::RunError,
     ssh_session::SessionError,
     sync::{confirmed::ConfirmedError, snapshot::SnapshotError},
@@ -38,13 +39,14 @@ pub enum CargoError {
     SnapshotAfterReset(SnapshotError),
     /// The record of confirmed snapshots is not usable.
     Confirmed(ConfirmedError),
-    /// The project has no `flake.nix`, and plain mode does not exist yet.
-    PlainMode,
     /// `run` with a remote host of another system: the binary would not
     /// run here (D-006, D-025).
     RunCrossSystem { local: NixSystem, remote: NixSystem },
     /// The local `cargo run` did not start.
     LocalRun(io::Error),
+    /// The program of `run` needs an ELF interpreter that this machine
+    /// does not have (D-054).
+    MissingInterpreter(MissingInterpreter),
     /// The random value of the target report cannot be read.
     Random(io::Error),
     /// Cargo ran, but its target did not sync into the local target.
@@ -76,6 +78,8 @@ pub enum CargoError {
     /// A Nix step failed: the remote system, the evaluation, the state, or
     /// the copy of the derivation.
     Nix(NixError),
+    /// A plain mode step failed: the toolchain file, or the rustup prompt.
+    Plain(PlainError),
     /// The remote call failed outside Cargo.
     Run(RunError),
     /// The remote host answered a repair status again after its repair.
@@ -130,11 +134,6 @@ impl Display for CargoError {
                 write!(f, "{error}, also after a reset of the snapshot index")
             }
             Self::Confirmed(error) => error.fmt(f),
-            Self::PlainMode => f.write_str(
-                "this project has no flake.nix at the top of its git worktree; \
-                 cargo offload supports only Nix mode for now, plain mode with rustup \
-                 is not available yet",
-            ),
             Self::RunCrossSystem { local, remote } => write!(
                 f,
                 "`cargo offload run` runs the binary on this machine ({}), but the remote \
@@ -143,6 +142,7 @@ impl Display for CargoError {
                 remote.as_str()
             ),
             Self::LocalRun(_) => f.write_str("cannot run the local `cargo run`"),
+            Self::MissingInterpreter(error) => error.fmt(f),
             Self::Random(_) => f.write_str("cannot read random bytes from /dev/urandom"),
             Self::TargetSync(error) => error.fmt(f),
             Self::CheckLane(error) => error.fmt(f),
@@ -173,6 +173,7 @@ impl Display for CargoError {
             Self::LocalPath(error) => error.fmt(f),
             Self::Session(error) => error.fmt(f),
             Self::Nix(error) => error.fmt(f),
+            Self::Plain(error) => error.fmt(f),
             Self::Run(error) => error.fmt(f),
             Self::RepeatedRepair(repair) => write!(
                 f,
@@ -181,7 +182,7 @@ impl Display for CargoError {
             ),
             Self::UnexpectedRepair(repair) => write!(
                 f,
-                "the remote host answered `{}`, which Nix mode does not expect",
+                "the remote host answered `{}`, which the mode of this project does not expect",
                 repair.line()
             ),
             Self::NoPathMethod => {
@@ -208,13 +209,13 @@ impl Error for CargoError {
             Self::Key(error) => error.source(),
             Self::Session(error) => error.source(),
             Self::Nix(error) => error.source(),
+            Self::Plain(error) => error.source(),
             Self::Run(error) => error.source(),
             Self::LocalPath(error) => error.source(),
             Self::TargetSync(error) => error.source(),
             Self::CheckLane(error) => error.source(),
             Self::LocalRun(error) | Self::Random(error) => Some(error),
-            Self::PlainMode
-            | Self::RunCrossSystem { .. }
+            Self::RunCrossSystem { .. }
             | Self::OutsideWorktree { .. }
             | Self::FolderNotUtf8(_)
             | Self::NoCargoHome
@@ -222,6 +223,7 @@ impl Error for CargoError {
             | Self::UnexpectedRepair(_)
             | Self::NoPathMethod
             | Self::Connection
+            | Self::MissingInterpreter(_)
             | Self::Signal(_) => None,
         }
     }
@@ -275,9 +277,21 @@ impl From<NixError> for CargoError {
     }
 }
 
+impl From<PlainError> for CargoError {
+    fn from(error: PlainError) -> Self {
+        Self::Plain(error)
+    }
+}
+
 impl From<TargetSyncError> for CargoError {
     fn from(error: TargetSyncError) -> Self {
         Self::TargetSync(error)
+    }
+}
+
+impl From<MissingInterpreter> for CargoError {
+    fn from(error: MissingInterpreter) -> Self {
+        Self::MissingInterpreter(error)
     }
 }
 

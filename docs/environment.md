@@ -122,10 +122,62 @@ mbx links `target` in each work tree to a managed folder under its cache folder.
 
 ## Plain mode
 
-The remote host runs Cargo through rustup.
+The remote host runs Cargo with the toolchain of the project through rustup (D-003).
 
-- When `rustup` is on the remote `PATH`, the tool uses it.
-- When `rustup` is absent, the tool asks `[y/N]` on the local terminal (D-012). On yes, it installs rustup into `~/.cache/cargo-offload/rustup` without root. On no, or without an interactive terminal, it stops with an error.
-- rustup reads `rust-toolchain.toml` or `rust-toolchain` from the synced work tree and installs that toolchain.
+### rustup
+
+The guard of the script looks for rustup before the pack read:
+
+1. `rustup` on the remote `PATH`: the tool uses it, with its own `RUSTUP_HOME`.
+2. Else the rustup of the tool in `~/.cache/cargo-offload/rustup`: the script puts its `cargo/bin` first on `PATH` and sets `RUSTUP_HOME` to its `home`.
+3. Else the script answers `missing rustup`. The client asks `[y/N]` on the local terminal, with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup` without root. On no, or without an interactive terminal, the tool stops with an error and changes nothing. See [The `missing rustup` repair](transport.md#the-missing-rustup-repair).
+
+The folder of the tool:
+
+| Path | Content |
+|---|---|
+| `rustup/home/` | `RUSTUP_HOME`: the toolchains, the settings, and the downloads of rustup |
+| `rustup/cargo/bin/` | `rustup` and its proxies. `rustup/cargo` is the `CARGO_HOME` of the installer only. |
+| `rustup/lock` | Lock of the installation |
+
+- Cargo never uses `rustup/cargo` as its `CARGO_HOME`. The crate folder stays `cargo-home/` at the local `CARGO_HOME` path (D-026).
+- The installation changes nothing outside `~/.cache/cargo-offload`: `rustup-init` runs with `--no-modify-path`, so no shell profile changes.
+
+The installation runs after the pack read, before `ready`, under the lock `rustup/lock` on descriptor 8, and checks for rustup again under the lock, so parallel calls install once. It prints `cargo-offload: installing rustup on the remote host (first use of plain mode there)` on standard error (the phase `rustup` of the dashboard), then:
+
+1. It takes the system from `uname -s` (`Linux`, `Darwin`) and `uname -m` (`x86_64` or `amd64`, `aarch64` or `arm64`), and downloads `https://static.rust-lang.org/rustup/dist/<processor>-<system>/rustup-init`, for example `x86_64-unknown-linux-gnu`. Other systems stop with an error.
+2. The download uses `curl`, else `wget`, else it stops with an error. The limits are those of D-049 and no other: a connect timeout of 30 s, a stop after 60 s without progress, no total limit, and no retry.
+   - curl: `--connect-timeout 30 --speed-limit 1 --speed-time 60`. curl stops a transfer that stays below 1 byte per second for 60 s, which is 60 s without progress (<https://curl.se/docs/manpage.html#--speed-limit>, <https://curl.se/docs/manpage.html#--speed-time>, <https://curl.se/docs/manpage.html#--connect-timeout>). curl does not retry without `--retry` and has no total limit without `--max-time`. The other options: `--proto =https --tlsv1.2 --fail --silent --show-error --location`.
+   - wget: `--connect-timeout=30 --read-timeout=60 --tries=1`. The read timeout is the time without data; `--tries=1` turns off the 20 tries of wget (<https://www.gnu.org/software/wget/manual/wget.html#Download-Options>). Name resolution keeps the timeout of the system resolver, because the connect timeout of wget covers only the TCP connection.
+3. It runs `rustup-init -y --no-modify-path --default-toolchain none` with `RUSTUP_HOME=rustup/home` and `CARGO_HOME=rustup/cargo`, and removes the downloaded file. The toolchain step installs the toolchain.
+
+### Toolchain
+
+- The toolchain comes from `rust-toolchain.toml` or `rust-toolchain` in the folder of the command or a folder above it in the worktree, as rustup looks for it. The client checks the local worktree; the remote work tree has the same files. Without such a file, the script sets `RUSTUP_TOOLCHAIN=stable`. With one, it removes a `RUSTUP_TOOLCHAIN` of the remote host, so the file decides. A toolchain file above the worktree selects the local toolchain only.
+- An after-pack step in the work folder asks `RUSTUP_AUTO_INSTALL=0 rustup which cargo`. When the toolchain is missing, it prints `cargo-offload: installing the Rust toolchain of the project on the remote host` (the phase `toolchain` of the dashboard) and runs `rustup toolchain install --no-self-update`, with `stable` when no file decides. Without a name, rustup 1.28 and later install the toolchain of the file with its components and targets. Older rustup ignores `RUSTUP_AUTO_INSTALL` and installs the toolchain in the question, without the phase line. `--no-self-update` keeps the rustup of the host as it is.
+- The step installs only a missing toolchain. A component that a toolchain file adds later to an installed toolchain is not added; `rustup component add` on the host adds it.
+- The toolchain download keeps the retry and timeout behavior of rustup (D-049).
+- The step puts the `bin` folder of the toolchain first on `PATH`. Cargo then runs as the `cargo` of the toolchain, not as a rustup proxy: in the namespace of the path method, the local `CARGO_HOME` path covers a remote `~/.cargo/bin` of the same path, and its proxies are gone there (D-026).
+- A `+toolchain` argument is refused, as in Nix mode: local Cargo continues from the remote build only with the same toolchain, so the project owns it.
+- Local Cargo finds the units fresh only with the same toolchain release. `stable` can be another release on each machine, so a project that builds on both sides names an exact version in `rust-toolchain.toml`.
+
+### The rest of the call
+
+- The same paths (D-026), the local file times (D-043), the target sync, and the `MBX_*` settings work as in Nix mode. Cargo runs from the toolchain, so mbx does not run; the `MBX_*` words of the command have no effect.
+- The client asks the remote host for its system with `uname -s -m`, once for each host, because the host can lack Nix. The answer goes into the same cache as the system of Nix mode, in the names of Nix, for example `x86_64-linux`.
 - The tool uses the default target of the remote host. It never adds `--target` by itself.
-- mbx runs only when the remote `PATH` provides the mbx Cargo wrapper.
+
+### Plain mode on NixOS clients
+
+A host without Nix links programs against the dynamic loader of its distribution, for example `/lib64/ld-linux-x86-64.so.2`. A NixOS client has no working loader at that path, so it cannot start such a program. By default NixOS puts a stub there (`environment.stub-ld`): on this client, `/lib64/ld-linux-x86-64.so.2` links to `/nix/store/x3s75zb4sv65p0m8cs5mhgy4ai6ci474-stub-ld-x86_64-unknown-linux-musl`, which only prints `Could not start dynamically linked executable` and fails. Measured on 2026-11-30: a program built in plain mode on `hetzner` (Arch Linux) stopped on the NixOS client with that message and exit code 127, while local Cargo found all its units `Fresh`.
+
+`cargo offload run` therefore checks the program before the local `cargo run` (D-054):
+
+1. After the sync, the client runs `cargo build --message-format=json` with the Cargo arguments of `run`, without output. It finds every unit fresh, and its messages name the program that `cargo run` starts: the one executable of a `bin` or `example` target.
+2. The client reads the ELF header, the program headers, and the `PT_INTERP` segment of that program, not the whole file.
+3. The interpreter counts as missing when it does not exist, or when its canonical path is a Nix store path whose name after the hash starts with `stub-ld`. A loader of `programs.nix-ld` passes. For a missing interpreter, the client stops with exit code 1 and does not run `cargo run`. The message names the program and the loader, says that it is missing or only the stub of NixOS, and suggests `programs.nix-ld` on NixOS or a flake, so the remote host builds in Nix mode.
+
+- A statically linked program has no interpreter and passes.
+- The check passes when it cannot decide, and `cargo run` reports its own error: the build fails, the messages name no program or several (`cargo run` then picks by `default-run` or refuses), the program cannot be read, or it is no ELF file.
+- The check applies in both modes. In Nix mode, the interpreter is a store path of the dev shell, which exists locally once the dev shell was entered here.
+- The build of the check is silent. It compiles only when the sync left a unit stale; `cargo run` then shows nothing to compile.

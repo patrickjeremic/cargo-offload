@@ -141,6 +141,24 @@ impl Publisher {
         });
     }
 
+    /// Enters `phase` that a phase line of the remote script announced:
+    /// the rustup or the toolchain installation of plain mode. The script
+    /// prints these lines before the status line `ready`, while the call
+    /// is in the upload or in such a phase. Once the call has reached
+    /// `build`, a later line changes nothing: it is output of Cargo, or a
+    /// line that the copy of standard error read after `ready`.
+    pub fn script_phase(&self, phase: Phase) {
+        self.change(Urgency::Immediate, |live| {
+            if matches!(
+                live.call.phase,
+                Phase::Upload(_) | Phase::Rustup | Phase::Toolchain
+            ) {
+                live.call.phase = phase;
+                live.phase_started = Instant::now();
+            }
+        });
+    }
+
     /// Adds `bytes` to the transfer of the current phase.
     pub fn transferred(&self, bytes: u64) {
         self.change(Urgency::Routine, |live| {

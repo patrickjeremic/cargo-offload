@@ -51,6 +51,8 @@ fn a_state_file_reads_back_as_written() {
     without_progress.progress = None;
     for written in [
         state(upload, None),
+        state(Phase::Rustup, None),
+        state(Phase::Toolchain, None),
         state(Phase::Build, None),
         without_progress,
         state(sync, ended_at(2_000_000)),
@@ -63,9 +65,9 @@ fn a_state_file_reads_back_as_written() {
 #[test]
 fn an_unknown_phase_keeps_its_name_and_another_version_is_refused() {
     let mut written = state(Phase::Build, None).to_json();
-    written = written.replace("\"phase\":\"build\"", "\"phase\":\"rustup\"");
+    written = written.replace("\"phase\":\"build\"", "\"phase\":\"fetch\"");
     let read = CallState::parse(&written).expect("parse");
-    assert_eq!(read.phase.name(), "rustup");
+    assert_eq!(read.phase.name(), "fetch");
     assert_eq!(read.phase.direction(), None);
 
     let current = format!("\"version\":{STATE_VERSION}");

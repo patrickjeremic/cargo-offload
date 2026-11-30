@@ -47,7 +47,7 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 | Command | Effect |
 |---|---|
 | `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host. Streams the output, syncs the target state, and returns the exit code of Cargo. `test` and `nextest` run the tests on the remote host (D-016). |
-| `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, and runs `cargo run` locally. |
+| `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, checks that this machine has the ELF interpreter of the program (D-054, see [Plain mode on NixOS clients](environment.md#plain-mode-on-nixos-clients)), and runs `cargo run` locally. |
 | `cargo offload gc` | Deletes remote workspaces that are unused for 30 days (D-014). |
 | `cargo offload doctor` | Checks the SSH connection and the tools on the remote host. |
 | `cargo offload skill` | Prints a usage guide for coding agents in skill format (D-036). |
@@ -63,10 +63,9 @@ The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both acc
 
 What works now, during the rewrite:
 
-- `cargo offload <cargo subcommand> [args]` in Nix mode: the source sync, the dev shell with the parallel check of D-021, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, so local Cargo continues from the remote build.
+- `cargo offload <cargo subcommand> [args]` in Nix mode and in plain mode: the source sync, the dev shell with the parallel check of D-021 or rustup with the `[y/N]` prompt of D-012, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, so local Cargo continues from the remote build.
 - `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
 - `cargo offload tui`: the dashboard.
-- A project without `flake.nix` stops with an error, because plain mode does not exist yet.
 - `gc` and `doctor` stop with an error.
 
 ## Dashboard
@@ -84,7 +83,7 @@ $XDG_RUNTIME_DIR/cargo-offload/
 - The process ID and the start time of the process name each file, so a reused process ID is not mistaken for the call. On Linux, the start time is field 22 of `/proc/<pid>/stat`.
 - A call writes the file from the moment it knows its worktree: to a temporary file next to it, then a rename, so a reader sees a whole state. It writes at most every 250 ms, and at once at each phase change and at the end (D-050). A writer thread does the writes, so the call never waits for the file. When the folder or a write fails, the call prints one warning line and goes on without the dashboard.
 - The file is one JSON object with a format version (3): the process ID and start, the worktree path, the host, the Cargo command words, the start time, the phase, the bytes of its transfer, the last 1000 lines of Cargo output (D-050), the number of output lines before the first kept line, the numbers of `Compiling` and of `Checking` lines of Cargo so far, the `n/total` of Cargo's latest progress line, and at the end the exit code and the end time. A reader skips a file of another version. The call counts these lines over its whole output, so the counts stay right after lines leave the kept 1000; the escape sequences of Cargo's colors do not count as text.
-- The phases are `snapshot`, `dev shell` (the dev shell recipe goes to the host), `upload` (the script and the pack go to the host, which applies the pack; it ends at `ready`), `build`, and `target sync`. The list is open: the dashboard shows the name of a phase that it does not know. The repairs `stale tree` and `stale times` publish `snapshot` again.
+- The phases are `snapshot`, `dev shell` (the dev shell recipe goes to the host), `upload` (the script and the pack go to the host, which applies the pack; it ends at `ready`), `build`, and `target sync`. Plain mode adds `rustup` (the client asks before the install, and the host installs rustup) and `toolchain` (the host installs the toolchain of the project); the host announces both with a phase line on standard error before `ready` (see [Remote script](transport.md#remote-script)), and the stepper shows them only while they run, between `upload` and `build`. The list is open: the dashboard shows the name of a phase that it does not know. The repairs `stale tree` and `stale times` publish `snapshot` again.
 - The upload counts the pack bytes that the client writes to the standard input of `ssh`; its total is the pack size. The target sync counts the bytes that `rsync --info=progress2` reports (see [What syncs](target-sync.md#what-syncs)): the bytes of the files that rsync updated, before compression, not the bytes on the wire. Its total is unknown. The speed is the mean since the start of the transfer, so it needs no time window; the download speed of the header is therefore a speed of file bytes.
 - The output is what the call receives of Cargo and of the remote script: both streams, with Cargo's colors and its progress bar, which remote Cargo always draws (D-052, see [Terminal](transport.md#terminal)). A carriage return starts the line again, as on a terminal: Cargo ends each drawing of its progress line with a carriage return and erases it with `ESC [ K` before its next message, so the copy holds only the latest drawing, in place. The `n/total` of a drawing (`Building [=====>   ] 61/140: app`) becomes the unit count of the call. The state file keeps at most 4 KiB (4096 bytes) of each line (D-051): the line is cut at a UTF-8 character boundary, the bytes after the cut are dropped until the next newline or carriage return, and the kept part ends with `…`. Only the dashboard copy is cut; the output of the call stays whole.
 - The local output of a call gets the colors and the progress bar only on a terminal. Each stream decides for itself: a local standard output or standard error that is a terminal gets the bytes unchanged; one that is no terminal, as for an agent or a script, gets the plain output, which equals the output of the same Cargo call without colors and progress. A streaming filter (`PlainOutput`) removes the escape sequences (control sequences such as the colors and `ESC [ K`, operating system commands such as hyperlinks, and the other escapes) and the text that a carriage return overwrites; a carriage return right before a newline keeps its line. Chunks can split escape sequences and lines. The filter holds back the unfinished line until its end decides whether it stays, at most 4 KiB (4096 bytes, D-053): a longer line goes out at once, and a later carriage return no longer removes it. Cargo's progress line is at most the progress width, so it stays below the bound. The filter also applies to the output of a program or a test that writes escape sequences or carriage returns itself.
@@ -111,7 +110,7 @@ The remote host needs almost no setup (D-004).
 | Mode | Remote host needs |
 |---|---|
 | Nix mode | SSH server, git, rsync, Nix with flakes |
-| Plain mode | SSH server, git, rsync, a C compiler, and `rustup`. When `rustup` is absent, the tool can install it after a `[y/N]` prompt (D-012). |
+| Plain mode | SSH server, git, rsync, a C compiler, and `rustup`. When `rustup` is absent, the tool can install it after a `[y/N]` prompt (D-012); the installation needs `curl` or `wget`, `uname`, and a Linux or macOS host on x86-64 or 64-bit ARM. |
 
 The path method of D-026 uses `unshare` from util-linux and unprivileged user namespaces on Linux hosts. Without them, the remote build still runs, and the tool warns that local Cargo will rebuild.
 
@@ -144,7 +143,10 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     last-use                time of the last call that used it
   cargo-home/               crate folder at the local CARGO_HOME path (D-026)
   hashes/                   content hash cache of the target sync
-  rustup/                   plain-mode rustup, only after a yes (D-012)
+  rustup/                   plain-mode rustup of the tool, only after a yes (D-012)
+    home/                   RUSTUP_HOME: toolchains, settings, downloads
+    cargo/bin/              rustup and its proxies; CARGO_HOME of the installer only
+    lock                    held by the installation
 ```
 
 - The repository key is a hash of a client ID and the absolute local path of the common git dir. All worktrees of a repository share it.

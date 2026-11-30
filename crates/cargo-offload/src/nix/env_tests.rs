@@ -73,20 +73,32 @@ fn flake_at_the_workspace_root_selects_nix_mode() {
 }
 
 #[test]
-fn nix_mode_refuses_a_toolchain_argument() {
-    let nix = EnvMode::Nix(Flake {
-        root: PathBuf::from("/w"),
-    });
+fn both_modes_refuse_a_toolchain_argument() {
     let toolchain = [OsString::from("+nightly"), OsString::from("build")];
     assert_eq!(
-        nix.check_cargo_args(&toolchain),
+        EnvMode::check_cargo_args(&toolchain),
         Err(ToolchainRefused("+nightly".to_owned()))
     );
     assert_eq!(
-        nix.check_cargo_args(&[OsString::from("build"), OsString::from("+x")]),
+        EnvMode::check_cargo_args(&[OsString::from("build"), OsString::from("+x")]),
         Ok(())
     );
-    assert_eq!(EnvMode::Plain.check_cargo_args(&toolchain), Ok(()));
+    assert_eq!(EnvMode::check_cargo_args(&[]), Ok(()));
+}
+
+#[test]
+fn uname_answers_name_the_system_as_nix_does() {
+    for (line, name) in [
+        ("Linux x86_64", "x86_64-linux"),
+        ("Linux aarch64", "aarch64-linux"),
+        ("Darwin arm64", "aarch64-darwin"),
+        ("FreeBSD amd64", "x86_64-freebsd"),
+    ] {
+        assert_eq!(NixSystem::from_uname(line), Some(system(name)), "{line}");
+    }
+    for line in ["", "Linux", "Linux x86_64 extra", "Linux x86/64"] {
+        assert_eq!(NixSystem::from_uname(line), None, "{line:?}");
+    }
 }
 
 #[test]
@@ -139,17 +151,21 @@ fn remote_system_is_asked_once_for_each_host() {
     };
 
     let first = state
-        .remote_system(&host("user@build.example"), || query("x86_64-linux"))
+        .remote_system(&host("user@build.example"), SystemQuery::Nix, || {
+            query("x86_64-linux")
+        })
         .expect("query");
     assert_eq!(first, system("x86_64-linux"));
     let cached = state
-        .remote_system(&host("user@build.example"), || {
+        .remote_system(&host("user@build.example"), SystemQuery::Uname, || {
             panic!("the cached system needs no query")
         })
         .expect("cache");
     assert_eq!(cached, first);
     let other = state
-        .remote_system(&host("arm-box"), || query("aarch64-linux"))
+        .remote_system(&host("arm-box"), SystemQuery::Uname, || {
+            query("Linux aarch64")
+        })
         .expect("query");
     assert_eq!(other, system("aarch64-linux"));
 }
@@ -165,7 +181,7 @@ fn unexpected_system_answer_is_an_error_and_not_cached() {
     };
 
     let error = state
-        .remote_system(&host("box"), query)
+        .remote_system(&host("box"), SystemQuery::Nix, query)
         .expect_err("not a system");
     assert!(
         matches!(error, NixError::UnexpectedOutput { .. }),

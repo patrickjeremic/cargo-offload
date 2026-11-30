@@ -1,4 +1,5 @@
-//! Agreed limits of the transport and of the dashboard.
+//! Agreed limits of the transport, of the dashboard, and of the rustup
+//! download of plain mode.
 //!
 //! Each value cites its entry in `docs/decisions.md`. A new limit needs an
 //! agreed ledger entry before it goes in here.
@@ -39,6 +40,14 @@ const _: () = assert!(
         .is_multiple_of(WATCHDOG_TICK.as_secs()),
     "D-027: the watchdog timeout is a whole number of ticks"
 );
+
+/// In plain mode, the download of `rustup-init` on the remote host gives up
+/// a connection after this time (D-049).
+pub const RUSTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// In plain mode, the download of `rustup-init` on the remote host stops
+/// after this time without progress (D-049). It has no total time limit.
+pub const RUSTUP_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A call publishes its state for the dashboard at most this often; a
 /// phase change and the end publish at once (D-050).
