@@ -17,7 +17,10 @@ use std::{
 };
 
 /// The folders of a profile folder that sync. Everything else in it stays
-/// local: `incremental/`, Cargo's lock files, and other hidden files.
+/// local: `incremental/`, Cargo's lock files, and other hidden files. The
+/// remote mbx pins its binary in `.mbx-build-script-shims/` for the
+/// build-script launchers of any target, also a plain one (D-045), and a
+/// synced launcher runs that binary.
 const SYNCED_FOLDERS: [&str; 5] = [
     ".fingerprint",
     "build",
@@ -26,8 +29,9 @@ const SYNCED_FOLDERS: [&str; 5] = [
     ".mbx-build-script-shims",
 ];
 
-/// The hidden file of a profile folder that syncs: mbx finds the remote
-/// shims through it.
+/// The hidden file of a profile folder that syncs: it names the profile
+/// that the launchers name, so local mbx points the synced launchers at
+/// its own profile when that differs.
 const SYNCED_HIDDEN_FILE: &str = ".mbx-launcher-root";
 
 /// The folder at the top of a target that holds the output of `cargo doc`.

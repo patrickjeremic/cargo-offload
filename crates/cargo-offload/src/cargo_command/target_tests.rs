@@ -4,7 +4,7 @@
 
 use std::{
     io::{BufRead, BufReader},
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     process::Child,
     sync::mpsc,
     thread,
@@ -457,6 +457,57 @@ fn a_missing_target_folder_is_created() {
         assert!(dir.is_dir());
         local.ensure(&dir).expect("an existing target stays");
     }
+}
+
+/// With local mbx, the check lane below a missing `target` gets that
+/// `target` through `mbx adopt` first, so mbx keeps managing it, and the
+/// lane becomes a folder in the managed target. A fake `mbx` logs its
+/// arguments and, like `mbx adopt`, replaces the empty `target` with a link
+/// into a managed folder.
+#[test]
+fn the_check_lane_below_a_missing_target_gets_the_target_through_mbx_adopt() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let worktree = root.join("worktree");
+    fs::create_dir(&worktree).expect("worktree");
+    fs::write(worktree.join("Cargo.toml"), "[workspace]\n").expect("manifest");
+    let view = root.join("view");
+    let log = root.join("mbx.log");
+    let mbx = root.join("mbx");
+    fs::write(
+        &mbx,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{log}'\n[ \"$1\" = adopt ] || exit 2\n\
+             rmdir -- \"$2/target\" && mkdir -p -- '{view}' && ln -s -- '{view}' \"$2/target\"\n",
+            log = log.display(),
+            view = view.display(),
+        ),
+    )
+    .expect("fake mbx");
+    fs::set_permissions(&mbx, fs::Permissions::from_mode(0o755)).expect("executable");
+    let key = WorktreeKey::new(CLIENT, &worktree).expect("key");
+    let creation = TargetCreation::Mbx {
+        target_dir: worktree.join("target"),
+        mbx: mbx.into_os_string(),
+    };
+    let local = LocalTarget::new(&worktree, &key, &root.join("state"), creation);
+
+    let lane = worktree.join("target/check");
+    local.ensure(&lane).expect("create the lane");
+    local.ensure(&lane).expect("an existing lane stays");
+
+    let target = fs::symlink_metadata(worktree.join("target")).expect("target");
+    assert!(target.file_type().is_symlink(), "mbx adopted `target`");
+    assert!(
+        view.join("check").is_dir(),
+        "the lane is in the managed target"
+    );
+    assert!(is_tagged(&view.join("check")));
+    assert_eq!(
+        fs::read_to_string(&log).expect("log"),
+        format!("adopt {}\n", worktree.display()),
+        "one `mbx adopt` of the workspace"
+    );
 }
 
 /// A stand-in for local Cargo: `flock(1)` takes the locks of `profile` in

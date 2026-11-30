@@ -148,7 +148,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 10c
   Parallel: no - changes the sync and the target sync that the next slices extend.
 
-- [ ] Slice 10e: The remote host follows the local mbx check lane
+- [x] Slice 10e: The remote host follows the local mbx check lane
   Goal: A local `cargo check` or `cargo clippy` after a remote one stays `Fresh` when the local target is mbx-managed.
   Acceptance: mbx puts `check` and `clippy` into the lane `<workspace root>/target/check` when it places the target, lanes are on, no target folder or build folder is set, and the arguments name no `--target-dir` (mbx 1.31.0, `check_lane` in `cli/cargo.rs`). The client finds out whether local mbx would use the lane for this command, and then the remote call uses `--target-dir <target>/check` and the sync follows it. Without local mbx, nothing changes. Decide whether `.mbx-launcher-root` and `.mbx-build-script-shims/` still sync, now that the remote target is a plain folder (D-045).
   Verification: A manual run on `hetzner` with an mbx-managed local target: `cargo offload clippy`, then a local `cargo clippy -v` reports only `Fresh`.

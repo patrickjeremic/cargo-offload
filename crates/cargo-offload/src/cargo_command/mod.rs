@@ -7,6 +7,7 @@
 //! in `docs/transport.md`, section "Status line", and
 //! `docs/target-sync.md`.
 
+mod check_lane;
 mod dev_shell;
 mod error;
 mod local_run;
@@ -33,6 +34,7 @@ use offload_core::{
 };
 
 use self::{
+    check_lane::with_check_lane,
     dev_shell::{DevShell, Settled},
     error::cargo_exit,
     local_run::LocalRun,
@@ -71,7 +73,14 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
 
     let local_run = LocalRun::split(args);
     let remote_args = local_run.as_ref().map(LocalRun::remote_args);
+    let remote_args = remote_args.as_deref().unwrap_or(args);
     let repository = Repository::discover(&current_dir)?;
+    let laned = with_check_lane(
+        remote_args,
+        &local.target_creation,
+        repository.worktree(),
+        &current_dir,
+    )?;
     let client = load_or_create_client_id(&local.state_dir)?;
     let command = CargoCommand::new(
         repository,
@@ -79,7 +88,7 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
         &local,
         &host,
         client,
-        remote_args.as_deref().unwrap_or(args),
+        laned.as_deref().unwrap_or(remote_args),
         local_terminal_style(),
     )?;
 

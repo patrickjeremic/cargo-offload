@@ -40,10 +40,11 @@ pub use ssh_options::{
 };
 pub use status::{Repair, Status, StatusError};
 pub use sync::{
-    BuildScriptEnv, CallMarker, CallTime, CargoTarget, CommitId, CommitIdError, DocFolder,
-    EnvDifference, FileTimes, FingerprintJsonError, HASHED_OUTPUT_FOLDERS, MARKER_NONCE_LEN,
-    ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs,
-    TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit,
-    copy_rules, output_name_hashes, touch_stamp, unit_call_times,
+    BuildScriptEnv, CallMarker, CallTime, CargoRoots, CargoRootsError, CargoTarget, CheckLane,
+    CommitId, CommitIdError, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,
+    HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN, MbxTargetSettings, ProfileDir,
+    RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs, TargetReport,
+    TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit, copy_rules,
+    output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};

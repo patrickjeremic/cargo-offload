@@ -21,7 +21,9 @@ mod tracked_env;
 pub use call_times::{CallMarker, CallTime, RemoteTime, WrittenUnit, unit_call_times};
 pub use file_times::{FileTimes, TimeScope, touch_stamp};
 pub use steps::{CommitId, CommitIdError, SourceSync, SyncPlan};
-pub use target_args::TargetArgs;
+pub use target_args::{
+    CargoRoots, CargoRootsError, CheckLane, LaneCandidate, LaneEnv, MbxTargetSettings, TargetArgs,
+};
 pub use target_report::{
     CargoTarget, MARKER_NONCE_LEN, RemoteRsync, ReportMarker, TargetReport, TargetReportError,
     TargetReportStep,

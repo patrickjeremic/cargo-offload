@@ -84,6 +84,8 @@ pub enum TargetCreation {
     Mbx {
         /// The value of `MBX_TARGET_DIR`.
         target_dir: PathBuf,
+        /// The program of local mbx: `mbx` from `PATH`.
+        mbx: OsString,
     },
     /// A plain folder.
     Plain,
@@ -96,6 +98,7 @@ impl TargetCreation {
         match value {
             Some(target_dir) => Self::Mbx {
                 target_dir: PathBuf::from(target_dir),
+                mbx: OsString::from("mbx"),
             },
             None => Self::Plain,
         }
@@ -162,7 +165,7 @@ impl LocalTarget {
             &self.folder_record,
         ))?;
         let mbx = match &self.creation {
-            TargetCreation::Mbx { target_dir } => target_dir
+            TargetCreation::Mbx { target_dir, .. } => target_dir
                 .strip_prefix(&self.worktree)
                 .ok()
                 .map(Path::to_path_buf),
@@ -208,10 +211,12 @@ impl LocalTarget {
 
     /// Creates the target folder `dir` when it is missing: with mbx, as
     /// the folder `target` of a Cargo workspace, through `mbx adopt`; else
-    /// as a plain folder. Then it writes a `CACHEDIR.TAG` into it when it
-    /// has none, as Cargo does into a folder that it creates: mbx creates
-    /// its folders without one, and the snapshot finds a target folder by
-    /// its tag.
+    /// as a plain folder. With mbx, a folder right below a missing `target`
+    /// of a Cargo workspace, such as the check lane `target/check`, gets
+    /// that `target` through `mbx adopt` first, so local mbx keeps placing
+    /// it. Then it writes a `CACHEDIR.TAG` into it when it has none, as
+    /// Cargo does into a folder that it creates: mbx creates its folders
+    /// without one, and the snapshot finds a target folder by its tag.
     fn ensure(&self, dir: &Path) -> Result<(), TargetSyncError> {
         let io_error = |action| {
             let path = dir.to_path_buf();
@@ -233,14 +238,10 @@ impl LocalTarget {
             Err(error) => return Err(io_error("read the target folder")(error)),
         }
         let shown = dir.strip_prefix(&self.worktree).unwrap_or(dir).display();
-        // mbx adopts the folder `target` of a Cargo checkout.
-        let workspace = dir
-            .parent()
-            .filter(|parent| dir.ends_with("target") && parent.join("Cargo.toml").is_file());
-        match (&self.creation, workspace) {
-            (TargetCreation::Mbx { .. }, Some(workspace)) => {
+        match (&self.creation, workspace_of_target(dir)) {
+            (TargetCreation::Mbx { mbx, .. }, Some(workspace)) => {
                 fs::create_dir(dir).map_err(io_error("create the target folder"))?;
-                let status = Command::new("mbx")
+                let status = Command::new(mbx)
                     .arg("adopt")
                     .arg(workspace)
                     .current_dir(workspace)
@@ -253,13 +254,31 @@ impl LocalTarget {
                 }
                 eprintln!("cargo-offload: created {shown}/ under mbx management (`mbx adopt`)");
             }
-            (TargetCreation::Mbx { .. }, None) | (TargetCreation::Plain, _) => {
+            (TargetCreation::Mbx { .. }, None) => {
+                if let Some(target) = dir.parent().filter(|parent| {
+                    workspace_of_target(parent).is_some()
+                        && fs::symlink_metadata(parent)
+                            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                }) {
+                    self.ensure(target)?;
+                }
+                fs::create_dir_all(dir).map_err(io_error("create the target folder"))?;
+                eprintln!("cargo-offload: created {shown}/ as a plain folder");
+            }
+            (TargetCreation::Plain, _) => {
                 fs::create_dir_all(dir).map_err(io_error("create the target folder"))?;
                 eprintln!("cargo-offload: created {shown}/ as a plain folder");
             }
         }
         tag(dir)
     }
+}
+
+/// The Cargo workspace whose folder `target` is `dir`: mbx adopts the
+/// folder `target` of a Cargo checkout.
+fn workspace_of_target(dir: &Path) -> Option<&Path> {
+    dir.parent()
+        .filter(|parent| dir.ends_with("target") && parent.join("Cargo.toml").is_file())
 }
 
 /// Writes a `CACHEDIR.TAG` with the signature into the target folder `dir`

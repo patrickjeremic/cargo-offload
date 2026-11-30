@@ -11,7 +11,7 @@ use std::{
 
 use offload_core::{KeyError, LocalPathError, QuoteError, Repair};
 
-use super::target::TargetSyncError;
+use super::{check_lane::CheckLaneError, target::TargetSyncError};
 use crate::{
     local_state::LocalStateError,
     nix::{NixError, NixSystem, ToolchainRefused},
@@ -49,6 +49,8 @@ pub enum CargoError {
     Random(io::Error),
     /// Cargo ran, but its target did not sync into the local target.
     TargetSync(TargetSyncError),
+    /// The check lane of local mbx cannot be decided.
+    CheckLane(CheckLaneError),
     /// A `+toolchain` argument in Nix mode.
     Toolchain(ToolchainRefused),
     /// The current folder is not inside the worktree that git reports.
@@ -143,6 +145,7 @@ impl Display for CargoError {
             Self::LocalRun(_) => f.write_str("cannot run the local `cargo run`"),
             Self::Random(_) => f.write_str("cannot read random bytes from /dev/urandom"),
             Self::TargetSync(error) => error.fmt(f),
+            Self::CheckLane(error) => error.fmt(f),
             Self::Toolchain(error) => error.fmt(f),
             Self::OutsideWorktree {
                 current_dir,
@@ -208,6 +211,7 @@ impl Error for CargoError {
             Self::Run(error) => error.source(),
             Self::LocalPath(error) => error.source(),
             Self::TargetSync(error) => error.source(),
+            Self::CheckLane(error) => error.source(),
             Self::LocalRun(error) | Self::Random(error) => Some(error),
             Self::PlainMode
             | Self::RunCrossSystem { .. }
@@ -274,6 +278,12 @@ impl From<NixError> for CargoError {
 impl From<TargetSyncError> for CargoError {
     fn from(error: TargetSyncError) -> Self {
         Self::TargetSync(error)
+    }
+}
+
+impl From<CheckLaneError> for CargoError {
+    fn from(error: CheckLaneError) -> Self {
+        Self::CheckLane(error)
     }
 }
 
