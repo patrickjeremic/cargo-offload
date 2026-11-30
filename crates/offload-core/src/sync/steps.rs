@@ -20,6 +20,17 @@ use crate::{
 /// workspace from before has no version file.
 const WORKSPACE_VERSION: &str = "1";
 
+/// The start of a git command of the checkout that writes the bytes of the
+/// snapshot as they are, since the client hashed the raw local bytes
+/// (`docs/sync.md`, section "Snapshot"): `GIT_ATTR_SOURCE` names the empty
+/// tree, so git reads no `.gitattributes` file of the work tree, and the
+/// options turn off the line-ending conversion of `core.autocrlf` and the
+/// attributes file of the user. `attr_source` holds the empty tree of the
+/// object format of `repo.git`. A git before 2.41 does not know
+/// `GIT_ATTR_SOURCE` and applies the attributes of the work tree.
+const RAW_GIT: &str = "GIT_ATTR_SOURCE=\"$attr_source\" GIT_ATTR_NOSYSTEM=1 git \
+                       -c core.autocrlf=false -c core.attributesFile=/dev/null";
+
 /// The ID of a snapshot commit: the lowercase hex object name that git
 /// prints, 40 characters for SHA-1 and 64 for SHA-256 repositories.
 ///
@@ -143,6 +154,33 @@ impl SyncPlan {
     }
 }
 
+/// The tree of the outside paths of a snapshot (`docs/sync.md`, section
+/// "Path dependencies outside the repository"): a commit whose tree holds
+/// each outside path at its absolute local path without the leading `/`,
+/// and the local times of its files. The snapshot commit names it as its
+/// parent, so a pack of the snapshot carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideTree {
+    commit: CommitId,
+    times: FileTimes,
+}
+
+impl OutsideTree {
+    /// The outside tree of the commit `commit`, with the local `times` of
+    /// its files, relative to the top of the tree.
+    #[must_use]
+    pub const fn new(commit: CommitId, times: FileTimes) -> Self {
+        Self { commit, times }
+    }
+
+    /// The commit of the tree.
+    #[inline]
+    #[must_use]
+    pub const fn commit(&self) -> &CommitId {
+        &self.commit
+    }
+}
+
 /// The remote folders of one worktree and of its repository, and the
 /// steps that sync a snapshot into them.
 ///
@@ -170,7 +208,7 @@ impl SyncPlan {
 ///     ScriptCommand::new(ShellWord::quote("cargo")?),
 /// );
 /// let times = FileTimes::new(TimeScope::All);
-/// let script = sync.apply_to(builder, &SyncPlan::new(snapshot, []), &times).build();
+/// let script = sync.apply_to(builder, &SyncPlan::new(snapshot, []), &times, None).build();
 /// assert!(script.reads_pack());
 /// assert!(script.as_str().contains("read-tree"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -184,6 +222,11 @@ pub struct SourceSync {
     work_dir: ShellWord,
     /// The git folder of the work tree, which its `.git` file names.
     tree_git: ShellWord,
+    /// The index of the work tree, in `tree_git`.
+    tree_index: ShellWord,
+    /// The folder of the outside paths of the snapshot, and its index.
+    outside_dir: ShellWord,
+    outside_index: ShellWord,
     /// The object folder of `repo.git`, relative to the object folder of
     /// `tree_git`, as `objects/info/alternates` names it.
     alternate: ShellWord,
@@ -224,6 +267,9 @@ impl SourceSync {
             repo: ShellWord::quote(&repo)?,
             work_dir: ShellWord::quote(&format!("{workspace}/src"))?,
             tree_git: ShellWord::quote(&format!("{workspace}/git"))?,
+            tree_index: ShellWord::quote(&format!("{workspace}/git/index"))?,
+            outside_dir: ShellWord::quote(&format!("{workspace}/outside"))?,
+            outside_index: ShellWord::quote(&format!("{workspace}/git/outside-index"))?,
             // From `<root>/ws/<worktree key>/git/objects` up to `<root>`.
             alternate: ShellWord::quote(&format!(
                 "../../../../repos/{}/repo.git/objects",
@@ -255,12 +301,14 @@ impl SourceSync {
     /// snapshots, and answers `stale times` when the work tree needs the
     /// times of all files; the pack reader when the plan [needs a
     /// pack](SyncPlan::needs_pack); and the steps that write the snapshot
-    /// into the work tree.
+    /// into the work tree, and its `outside` tree, the parent of the
+    /// snapshot commit, into the folder of the outside paths.
     pub fn apply_to(
         &self,
         builder: ScriptBuilder,
         plan: &SyncPlan,
         times: &FileTimes,
+        outside: Option<&OutsideTree>,
     ) -> ScriptBuilder {
         let builder = builder.guard(self.guard(plan.assumed(), times.scope()));
         let builder = if plan.needs_pack() {
@@ -268,7 +316,7 @@ impl SourceSync {
         } else {
             builder
         };
-        builder.after_pack(self.apply(plan.snapshot(), times))
+        builder.after_pack(self.apply(plan.snapshot(), times, outside))
     }
 
     /// Creates `repo.git` when it is absent, then answers `stale tree` when
@@ -364,47 +412,74 @@ impl SourceSync {
     ///   times. It deletes the files that the snapshot removed. It touches
     ///   no shared ref; `git reset --hard` would update `HEAD` of the shared
     ///   repository, so parallel worktrees would fail.
+    /// - The checkout writes the bytes of the snapshot, which are the local
+    ///   bytes: no attribute and no line-ending setting of the host applies
+    ///   (see [`RAW_GIT`]).
     /// - Each file of `times` gets its local time. After the times of all
     ///   files, the version file records it, so later calls send only the
     ///   times of changed files.
+    /// - With an `outside` tree, `outside/` of the workspace gets it in the
+    ///   same way, with its own index; the namespace shows each outside
+    ///   path at its local path from there (D-026). Without one, the folder
+    ///   and its index go.
     /// - `gc --auto` uses the built-in thresholds of git and sets no
     ///   `gc.*` option (D-024).
     /// - `last-use` gives the age that `cargo offload gc` reads (D-014).
-    fn apply(&self, snapshot: &CommitId, times: &FileTimes) -> ScriptStep {
+    fn apply(
+        &self,
+        snapshot: &CommitId,
+        times: &FileTimes,
+        outside: Option<&OutsideTree>,
+    ) -> ScriptStep {
         let git_dir = &self.git_dir;
         let tree_git = &self.tree_git;
         let snapshot = snapshot.word();
         let mut text = format!(
             "git {git_dir} update-ref {offload_ref} {snapshot}\n\
+             attr_source=$(git {git_dir} hash-object -t tree /dev/null)\n\
              mkdir -p -- {work_dir} {tree_git}/objects/info {tree_git}/refs\n\
              if [ -f {old_index} ]; then mv -f -- {old_index} {tree_git}/index; fi\n\
              printf '%s\\n' {alternate} >{tree_git}/objects/info/alternates\n\
              printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n' \
              >{tree_git}/config\n\
              printf '%s\\n' {snapshot} >{tree_git}/HEAD\n\
-             if [ -L {work_dir}/target ]; then rm -f -- {work_dir}/target; fi\n\
-             GIT_INDEX_FILE={tree_git}/index GIT_WORK_TREE={work_dir} \
-             git {git_dir} read-tree --reset -u {snapshot}\n\
-             printf 'gitdir: %s/git\\n' \"$ws\" >{work_dir}/.git\n",
+             if [ -L {work_dir}/target ]; then rm -f -- {work_dir}/target; fi\n",
             offload_ref = self.offload_ref,
             work_dir = self.work_dir,
             old_index = self.old_index,
             alternate = self.alternate,
         );
-        if !times.is_empty() {
-            times.push_touches(&mut text, &self.work_dir);
-            // The new times make the index entries of these files stale,
-            // and `read-tree --reset -u` writes a file with a stale entry
-            // again, which would give it the time of the next checkout. The
-            // refresh reads only these files and records their times; `-q`
-            // keeps it from failing on a file that differs from the index.
-            writeln!(
+        self.checkout(
+            &mut text,
+            &self.tree_index,
+            &self.work_dir,
+            &snapshot,
+            times,
+        );
+        writeln!(
+            text,
+            "printf 'gitdir: %s/git\\n' \"$ws\" >{}/.git",
+            self.work_dir
+        )
+        .expect("writing to a String cannot fail");
+        match outside {
+            Some(outside) => {
+                writeln!(text, "mkdir -p -- {}", self.outside_dir)
+                    .expect("writing to a String cannot fail");
+                self.checkout(
+                    &mut text,
+                    &self.outside_index,
+                    &self.outside_dir,
+                    &outside.commit.word(),
+                    &outside.times,
+                );
+            }
+            None => writeln!(
                 text,
-                "GIT_INDEX_FILE={tree_git}/index GIT_WORK_TREE={work_dir} \
-                 git {git_dir} update-index -q --refresh",
-                work_dir = self.work_dir,
+                "rm -rf -- {} {}",
+                self.outside_dir, self.outside_index
             )
-            .expect("writing to a String cannot fail");
+            .expect("writing to a String cannot fail"),
         }
         match times.scope() {
             TimeScope::All => {
@@ -420,6 +495,40 @@ impl SourceSync {
         )
         .expect("writing to a String cannot fail");
         ScriptStep::trusted(text)
+    }
+
+    /// Writes `commit` into `work_dir` with the index `index`, and sets the
+    /// local file `times` of its files.
+    fn checkout(
+        &self,
+        text: &mut String,
+        index: &ShellWord,
+        work_dir: &ShellWord,
+        commit: &ShellWord,
+        times: &FileTimes,
+    ) {
+        let git_dir = &self.git_dir;
+        writeln!(
+            text,
+            "GIT_INDEX_FILE={index} GIT_WORK_TREE={work_dir} {RAW_GIT} {git_dir} \
+             read-tree --reset -u {commit}"
+        )
+        .expect("writing to a String cannot fail");
+        if times.is_empty() {
+            return;
+        }
+        times.push_touches(text, work_dir);
+        // The new times make the index entries of these files stale, and
+        // `read-tree --reset -u` writes a file with a stale entry again,
+        // which would give it the time of the next checkout. The refresh
+        // reads only these files and records their times; `-q` keeps it
+        // from failing on a file that differs from the index.
+        writeln!(
+            text,
+            "GIT_INDEX_FILE={index} GIT_WORK_TREE={work_dir} {RAW_GIT} {git_dir} \
+             update-index -q --refresh"
+        )
+        .expect("writing to a String cannot fail");
     }
 }
 

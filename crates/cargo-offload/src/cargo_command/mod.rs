@@ -28,8 +28,8 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, ProgressWidth, RemoteScript, Repair,
-    ReportMarker, RepositoryKey, SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync,
+    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, PathMethod, ProgressWidth, RemoteScript,
+    Repair, ReportMarker, RepositoryKey, ScriptCommand, ScriptStep, ShellWord, SourceSync,
     StoreDerivation, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
     dashboard::{Phase, Transfer},
 };
@@ -75,6 +75,8 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
         state_dir: state_dir(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))?,
         system: NixSystem::local(),
         target_creation: TargetCreation::from_mbx_target_dir(env::var_os("MBX_TARGET_DIR")),
+        // The Cargo that started this subcommand, as for the check lane.
+        cargo: env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")),
     };
 
     let local_run = LocalRun::split(args);
@@ -195,6 +197,9 @@ pub struct LocalContext {
     pub system: NixSystem,
     /// How a missing local `target/` is created.
     pub target_creation: TargetCreation,
+    /// The local Cargo, which finds the path dependencies outside the
+    /// worktree with `cargo metadata`.
+    pub cargo: OsString,
 }
 
 /// A Cargo command, resolved from the local worktree.
@@ -211,8 +216,13 @@ pub struct CargoCommand {
     /// as a home path, so Cargo starts in the same relative folder as it
     /// would locally.
     work_dir: ShellWord,
-    /// The local `CARGO_HOME` and worktree for the remote Cargo (D-026).
-    same_paths: SamePaths,
+    /// The local `CARGO_HOME`, for the same paths of the remote Cargo
+    /// (D-026), and the local Cargo.
+    cargo_home: PathBuf,
+    local_cargo: OsString,
+    /// The current folder, and its path relative to the worktree.
+    current_dir: PathBuf,
+    relative: String,
     cargo: ScriptCommand,
     /// The arguments of `cargo` that decide its target folder (D-040).
     target_args: TargetArgs,
@@ -277,13 +287,6 @@ impl CargoCommand {
         let worktree = WorktreeKey::new(client, repository.worktree())?;
         let sync = SourceSync::new(REMOTE_ROOT, &repository_key, &worktree)
             .expect("REMOTE_ROOT holds no NUL byte");
-        let same_paths = SamePaths::new(
-            &local.cargo_home,
-            repository.worktree(),
-            relative,
-            REMOTE_ROOT,
-            &worktree,
-        )?;
         let remote_tree = format!("{REMOTE_ROOT}/ws/{}/src", worktree.as_str());
         let mut work_dir = remote_tree.clone();
         if !relative.is_empty() {
@@ -322,7 +325,10 @@ impl CargoCommand {
             worktree,
             sync,
             work_dir,
-            same_paths,
+            cargo_home: local.cargo_home.clone(),
+            local_cargo: local.cargo.clone(),
+            current_dir: current_dir.to_path_buf(),
+            relative: relative.to_owned(),
             cargo: ScriptCommand::new(fixed_word("cargo")).args(words),
             target_args,
             progress,
@@ -405,6 +411,7 @@ impl CargoCommand {
                     if let Some(warning) = methods.record(&self.host, method)? {
                         eprintln!("{warning}");
                     }
+                    warn_hidden_outside(&self.host, method, &sync.outside_folders);
                     // A lost connection ends here, before the sync.
                     let code = cargo_exit(exit)?;
                     self.finish_target(
@@ -515,12 +522,12 @@ impl CargoCommand {
         );
         let builder = self
             .sync
-            .apply_to(builder, &sync.plan, &sync.times)
+            .apply_to(builder, &sync.plan, &sync.times, sync.outside.as_ref())
             .guard(nix.guard())
             .after_pack(nix.realise())
             .after_pack(ScriptStep::command(make_work_dir))
             .command_prefix(nix.command_prefix())
-            .same_paths(self.same_paths.clone())
+            .same_paths(sync.same_paths.clone())
             .progress_width(self.progress);
         match target {
             TargetPlan::Sync {
@@ -538,6 +545,31 @@ impl CargoCommand {
         }
         .build()
     }
+}
+
+/// Says that remote Cargo cannot see the outside path folders `outside`
+/// when the host selected no namespace: only the namespace shows them at
+/// their local paths (D-026), so remote Cargo does not find these path
+/// dependencies. The line comes on each call, as the call fails then.
+fn warn_hidden_outside(host: &Host, method: PathMethod, outside: &[PathBuf]) {
+    let reason = match method {
+        PathMethod::Namespace => return,
+        PathMethod::Direct(reason) | PathMethod::Unmirrored(reason) => reason,
+    };
+    if outside.is_empty() {
+        return;
+    }
+    let folders: Vec<String> = outside
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    eprintln!(
+        "cargo-offload: {} runs Cargo without the mount namespace ({}), so remote Cargo does \
+         not find the path dependencies outside the worktree: {}",
+        host.as_str(),
+        reason.word(),
+        folders.join(", ")
+    );
 }
 
 /// Prints one line for each variable that a synced build script tracks

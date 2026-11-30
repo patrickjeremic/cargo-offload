@@ -196,14 +196,16 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
     /// A script that runs `command` in `crates/app` of the worktree
     /// `local/project`, with the local `CARGO_HOME` `cargo_home`.
     fn script(&self, cargo_home: &Path, command: &str) -> RemoteScript {
-        self.builder(cargo_home, command).build()
+        self.builder(cargo_home, &[], command).build()
     }
 
-    fn builder(&self, cargo_home: &Path, command: &str) -> ScriptBuilder {
+    /// [`Host::script`] as a builder, with the outside folders `outside`.
+    fn builder(&self, cargo_home: &Path, outside: &[PathBuf], command: &str) -> ScriptBuilder {
         let home_word = |rel: &str| ShellWord::home_path(rel).expect("home path");
         let paths = SamePaths::new(
             cargo_home,
             &self.path("local/project"),
+            outside,
             "crates/app",
             ROOT,
             &self.key,
@@ -628,6 +630,46 @@ fn a_nested_setup_creates_its_upper_mount_point_before_the_binds() {
     assert!(!log.contains(&bind(".cargo-offload-upper")), "{log:#?}");
 }
 
+/// The namespace shows each outside folder at its local path from
+/// `outside/` of the workspace. Paths that share their deepest existing
+/// folder share one overlay, and a missing folder goes into the upper
+/// layer of its cover.
+#[test]
+fn the_namespace_shows_the_outside_folders_at_their_local_paths() {
+    let host = Host::new();
+    let cargo_home = host.path("host/missing/.cargo");
+    let outside = [host.path("host/missing/dep"), host.path("local/lib")];
+    let script = host.builder(&cargo_home, &outside, PRINT).build();
+    host.assert_printed_in_namespace(&cargo_home, host.run(&script));
+
+    let log = host.log();
+    let mounts = assert_creations_in_own_mounts(&log);
+    let new_root = host.new_root();
+    let overlays: BTreeSet<String> = mounts
+        .iter()
+        .filter_map(|mount| match mount {
+            Mount::Overlay(target) => Some((*target).to_owned()),
+            Mount::Tmpfs(_) | Mount::Bind(_) => None,
+        })
+        .collect();
+    let cover = |dir: &str| format!("{new_root}{}", host.path(dir).display());
+    assert_eq!(overlays, BTreeSet::from([cover("host"), cover("local")]));
+    let workspace = host.path("home").join(host.workspace());
+    for folder in &outside {
+        let bind = format!(
+            "mount --rbind {}/outside{} {new_root}{}",
+            workspace.display(),
+            folder.display(),
+            folder.display()
+        );
+        assert!(log.contains(&bind), "missing {bind:?} in {log:#?}");
+        let create = format!("create {new_root}{}", folder.display());
+        assert!(log.contains(&create), "missing {create:?} in {log:#?}");
+    }
+    assert!(!host.path("host/missing").exists(), "the host is unchanged");
+    assert!(!host.path("local/lib").exists(), "the host is unchanged");
+}
+
 /// In the namespace, `TMPDIR` is a folder of the call from `mktemp` in
 /// `/var/tmp`; the exit trap removes it after the call.
 #[test]
@@ -704,7 +746,7 @@ fn the_report_maps_the_target_folder_of_the_namespace_to_the_remote_work_tree() 
     let marker = ReportMarker::new([0x11; 16]);
     let tree = ShellWord::home_path(&format!("{}/src", host.workspace())).expect("home path");
     let script = host
-        .builder(&host.path("host/.cargo"), "echo built")
+        .builder(&host.path("host/.cargo"), &[], "echo built")
         .target_report(TargetReportStep::new(
             marker.clone(),
             tree,

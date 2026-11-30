@@ -9,7 +9,8 @@
 //!   repository and of a worktree.
 //! - [`RemoteScript`] generates the remote script from [`ScriptStep`]
 //!   values, and [`BOOTSTRAP_COMMAND`] starts it under any login shell.
-//! - [`SamePaths`] lets the remote Cargo see the local paths.
+//! - [`SamePaths`] lets the remote Cargo see the local paths, and
+//!   [`OutsidePaths`] finds the path dependencies outside the worktree.
 //! - [`Status`] parses the status line of the remote script.
 //! - [`SshOptions`] gives the `ssh` arguments of each call kind, and
 //!   [`RSYNC_SHELL`] runs rsync over them.
@@ -22,20 +23,22 @@
 pub mod dashboard;
 pub mod limits;
 mod nix;
+mod outside;
 mod paths;
 mod sync;
 mod transport;
 mod workspace_key;
 
 pub use nix::{DerivationPathError, NixSteps, StoreDerivation};
+pub use outside::{MetadataError, OutsideItems, OutsidePaths};
 pub use paths::{LocalPathError, LocalPathProblem, NamespaceRefusal, PathMethod, SamePaths};
 pub use sync::{
     BuildScriptEnv, CallMarker, CallTime, CargoRoots, CargoRootsError, CargoTarget, CheckLane,
     CommitId, CommitIdError, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,
-    HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN, MbxTargetSettings, ProfileDir,
-    RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs, TargetReport,
-    TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit, copy_rules,
-    output_name_hashes, touch_stamp, unit_call_times,
+    HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN, MbxTargetSettings,
+    OutsideTree, ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan,
+    TargetArgs, TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope,
+    WrittenUnit, copy_rules, output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use transport::{
     BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, PlainOutput, ProgressWidth,
@@ -43,4 +46,4 @@ pub use transport::{
     ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions,
     Status, StatusError,
 };
-pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};
+pub use workspace_key::{ClientId, KeyError, RepositoryKey, SourceKey, WorktreeKey};

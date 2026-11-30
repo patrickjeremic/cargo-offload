@@ -307,6 +307,11 @@ exit "$(cat '{ctl}'/exit)"
         // Refuses user namespaces, so the tests do not depend on the test
         // host; the direct method then gives Cargo the local CARGO_HOME.
         executable(&rbin.join("unshare"), "exit 1\n");
+        // The local `cargo metadata`: a workspace without path dependencies.
+        executable(
+            &self.path("lcargo"),
+            "printf '{\"workspace_root\":\"%s\",\"packages\":[]}\\n' \"$(pwd -P)\"\n",
+        );
         executable(
             &self.path("lnix"),
             &format!(
@@ -345,6 +350,7 @@ fi
             state_dir: self.path("state"),
             system: local_system,
             target_creation: TargetCreation::Plain,
+            cargo: self.path("lcargo").into_os_string(),
         };
         CargoCommand::new(
             repository,

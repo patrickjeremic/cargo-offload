@@ -7,26 +7,35 @@
 //! runs no command that writes a ref of the user repository.
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
-    },
+    iter,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     str,
 };
 
-use offload_core::{CommitId, CommitIdError, FileTimes, SyncPlan, TimeScope};
+use offload_core::{
+    CommitId, CommitIdError, FileTimes, MetadataError, OutsideItems, OutsideTree, SyncPlan,
+    TimeScope,
+};
 
+use super::{
+    outside::outside_sources,
+    source::{Source, SourceGit, Walk},
+};
 use crate::{cli::Host, sync::confirmed::ConfirmedSnapshots};
 
 /// Folder of the tool state inside a git dir.
 const TOOL_DIR: &str = "cargo-offload";
+
+/// The exit code of git after a fatal error (`die()`).
+pub(super) const GIT_FATAL: i32 = 128;
 
 /// Identity and time of every tool commit. Fixed values make the commit ID
 /// a function of the tree and the parents only: an unchanged tree gives the
@@ -41,18 +50,22 @@ const COMMIT_ENV: [(&str, &str); 6] = [
     ("GIT_COMMITTER_DATE", "@0 +0000"),
 ];
 
-/// Turns the Git LFS filter off, so the snapshot holds the file content and
-/// not the LFS pointer. An empty filter command means no filter.
-const LFS_OFF: [&str; 8] = [
+/// The settings that keep git from changing the content that it hashes, so
+/// the snapshot holds the bytes on disk: no line-ending conversion of
+/// `core.autocrlf`, and no attributes file of the user (`/dev/null` is
+/// empty). The attributes of the work tree go through `GIT_ATTR_SOURCE`.
+const RAW_CONTENT: [&str; 4] = [
     "-c",
-    "filter.lfs.clean=",
+    "core.autocrlf=false",
     "-c",
-    "filter.lfs.smudge=",
-    "-c",
-    "filter.lfs.process=",
-    "-c",
-    "filter.lfs.required=false",
+    "core.attributesFile=/dev/null",
 ];
+
+/// The empty tree of each object format, which `GIT_ATTR_SOURCE` names, so
+/// git reads the attributes of no `.gitattributes` file. Check with
+/// `git hash-object -t tree /dev/null` in a repository of the format.
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 /// The file that marks a cache folder after the Cache Directory Tagging
 /// Specification (<https://bford.info/cachedir/>). Cargo writes it into a
@@ -65,12 +78,6 @@ pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
 /// `head -c 43 target/CACHEDIR.TAG` of a folder that Cargo created.
 pub(crate) const CACHE_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-/// The lock file that Cargo creates in every profile folder of a target.
-const PROFILE_LOCK: &str = ".cargo-lock";
-
-/// The start of the stage of a symbolic link in `git ls-files -s`: its mode.
-const SYMLINK_STAGE: &[u8] = b"120000 ";
-
 /// The git folders of one worktree.
 #[derive(Debug)]
 pub struct Repository {
@@ -78,6 +85,8 @@ pub struct Repository {
     git_dir: PathBuf,
     common_git_dir: PathBuf,
     user_objects: PathBuf,
+    /// The empty tree of the object format of the repository.
+    empty_tree: &'static str,
     /// Starts each git child; tests isolate it from the git configuration
     /// of the host.
     git: fn() -> Command,
@@ -90,6 +99,30 @@ impl Repository {
     }
 
     pub(crate) fn discover_with(dir: &Path, git: fn() -> Command) -> Result<Self, SnapshotError> {
+        let output = run(Step::Discover, Self::rev_parse(dir, git), None)?;
+        Self::parse(&output, git)
+    }
+
+    /// The repository whose work tree holds `dir`, or `None` when git finds
+    /// none. Unlike [`Repository::discover_with`], git prints nothing: a
+    /// folder in no repository is an expected answer here.
+    pub(super) fn find(dir: &Path, git: fn() -> Command) -> Result<Option<Self>, SnapshotError> {
+        let output = Self::rev_parse(dir, git)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|source| SnapshotError::Spawn {
+                step: Step::Discover,
+                source,
+            })?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Self::parse(&output.stdout, git).map(Some)
+    }
+
+    /// `git rev-parse` in `dir` for the folders of its repository.
+    fn rev_parse(dir: &Path, git: fn() -> Command) -> Command {
         let mut command = git();
         command.current_dir(dir).args([
             "rev-parse",
@@ -98,18 +131,28 @@ impl Repository {
             "--git-common-dir",
             "--git-path",
             "objects",
+            "--show-object-format",
             "--show-toplevel",
         ]);
-        let output = run(Step::Discover, command, None)?;
-        // One absolute path for each line. A path with a newline gives a
-        // different line count and is rejected.
+        command
+    }
+
+    /// The repository from the `output` of [`Repository::rev_parse`].
+    fn parse(output: &[u8], git: fn() -> Command) -> Result<Self, SnapshotError> {
+        // One line for each value. A path with a newline gives a different
+        // line count and is rejected.
         let lines: Vec<&[u8]> = output
             .strip_suffix(b"\n")
-            .unwrap_or(&output)
+            .unwrap_or(output)
             .split(|&byte| byte == b'\n')
             .collect();
-        let [git_dir, common_git_dir, user_objects, worktree] = lines[..] else {
+        let [git_dir, common_git_dir, user_objects, format, worktree] = lines[..] else {
             return Err(SnapshotError::Output(Step::Discover));
+        };
+        let empty_tree = match format {
+            b"sha1" => EMPTY_TREE_SHA1,
+            b"sha256" => EMPTY_TREE_SHA256,
+            _ => return Err(SnapshotError::Output(Step::Discover)),
         };
         let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
         let repository = Self {
@@ -117,6 +160,7 @@ impl Repository {
             git_dir: path(git_dir),
             common_git_dir: path(common_git_dir),
             user_objects: path(user_objects),
+            empty_tree,
             git,
         };
         let absolute = [
@@ -154,311 +198,279 @@ impl Repository {
 
     /// Takes a snapshot of the files on disk: tracked files with their
     /// staged and unstaged changes, and untracked files that git does not
-    /// ignore. The refs, the index, and the object folder of the user stay
-    /// unchanged.
+    /// ignore, with the files of each nested repository joined in as
+    /// regular files (see `source`). The refs, the index, and the object
+    /// folder of the user stay unchanged.
     ///
-    /// The snapshot never holds a Cargo target folder, ignored or not, so
-    /// the remote work tree never gets one from it (the rules are at
-    /// `target_folders`). `git add` skips them, so they cost no
-    /// hashing, and a file of them in the tool index leaves it.
-    /// `known_targets` are the folders, relative to the worktree, that the
-    /// client knows as target folders (D-040).
+    /// git hashes the bytes on disk: no attribute applies, so no clean
+    /// filter (Git LFS, git-crypt), no line-ending conversion, and no
+    /// `ident` changes what the remote host builds.
+    ///
+    /// The snapshot never holds a Cargo target folder. `known_targets` are
+    /// the folders, relative to the worktree, that the client knows as
+    /// target folders (D-040).
+    ///
+    /// With `outside` paths, the snapshot commit has one parent: a commit
+    /// of the outside tree, which holds each outside path at its absolute
+    /// path without the leading `/`.
     ///
     /// The snapshot carries the local times of the files of `scope`
-    /// (D-043), read before `git add` reads their content (see
-    /// `file_times`).
+    /// (D-043), read before `git add` reads their content.
     pub fn snapshot(
         &self,
         known_targets: &[PathBuf],
         scope: TimeScope,
+        outside: &OutsideItems,
     ) -> Result<Snapshot, SnapshotError> {
-        for dir in [self.tool_objects(), self.git_dir.join(TOOL_DIR)] {
+        for dir in [self.tool_objects(), self.sources_dir()] {
             fs::create_dir_all(&dir).map_err(|source| SnapshotError::Io {
                 action: "create the snapshot folder",
                 path: dir.clone(),
                 source,
             })?;
         }
-        let mut list = self.tool_git();
-        list.args([
-            "ls-files",
-            "-z",
-            "-t",
-            "-s",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ]);
-        let listing = run(Step::ListFiles, list, None)?;
-        let listed = listed_files(&listing)?;
-        let folders = self.target_folders(&listed, known_targets);
-        let times = self.file_times(&listed, &folders, scope)?;
-        // A folder with an untracked file is no ignored folder, and only
-        // such a folder needs an exclusion: `git add` refuses a pathspec
-        // that names an ignored path, also an excluding one.
-        let holding = |indexed: bool| -> Vec<&PathBuf> {
-            folders
-                .iter()
-                .filter(|folder| {
-                    listed
-                        .iter()
-                        .any(|file| file.indexed() == indexed && file.path().starts_with(folder))
-                })
-                .collect()
+        let mut walk = Walk::new(self, scope);
+        let mut times = FileTimes::new(scope);
+        let worktree = Source::new(
+            self.worktree.clone(),
+            SourceGit::Found,
+            self.tool_index(),
+            Vec::new(),
+        );
+        let tree = walk.tree(&worktree, known_targets, Path::new(""), &mut times)?;
+
+        let outside = if outside.is_empty() {
+            None
+        } else {
+            let mut outside_times = FileTimes::new(scope);
+            let mut grafts = Vec::new();
+            for source in outside_sources(&mut walk, self, outside)? {
+                let prefix = source
+                    .root()
+                    .strip_prefix("/")
+                    .expect("an outside path is absolute")
+                    .to_path_buf();
+                let tree = walk.tree(&source, &[], &prefix, &mut outside_times)?;
+                grafts.push((prefix, tree));
+            }
+            let tree = walk.join(None, &grafts)?;
+            let commit = self.commit_tree(&tree, "cargo-offload outside paths", &[])?;
+            Some(OutsideTree::new(commit, outside_times))
         };
 
-        let mut add = self.tool_git();
-        add.args(LFS_OFF).args(["add", "-A", "--", "."]).args(
-            holding(false)
-                .into_iter()
-                .map(|folder| pathspec(":(top,exclude,literal)", folder)),
-        );
-        run(Step::Add, add, None)?;
-        let indexed = holding(true);
-        if !indexed.is_empty() {
-            let mut unstage = self.tool_git();
-            unstage
-                .args(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--"])
-                .args(
-                    indexed
-                        .into_iter()
-                        .map(|folder| pathspec(":(top,literal)", folder)),
-                );
-            run(Step::Unstage, unstage, None)?;
-        }
-
-        let mut write_tree = self.tool_git();
-        write_tree.arg("write-tree");
-        let tree = object_id(Step::WriteTree, &run(Step::WriteTree, write_tree, None)?)?;
-
-        let mut commit_tree = self.tool_git();
-        commit_tree
-            .envs(COMMIT_ENV)
-            .args([
-                "commit-tree",
-                "--no-gpg-sign",
-                "-m",
-                "cargo-offload snapshot",
-            ])
-            .arg(tree.as_str());
-        let commit = object_id(Step::CommitTree, &run(Step::CommitTree, commit_tree, None)?)?;
-        Ok(Snapshot { commit, times })
+        let parents: Vec<&CommitId> = outside.iter().map(OutsideTree::commit).collect();
+        let commit = self.commit_tree(&tree, "cargo-offload snapshot", &parents)?;
+        let (objects, used) = walk.into_objects();
+        self.remove_unused_sources(&used)?;
+        Ok(Snapshot {
+            commit,
+            times,
+            outside,
+            objects: ObjectFolders(objects),
+        })
     }
 
-    /// The local times of the files of `scope` in `listed`, outside the
-    /// target `folders`: the time of each regular file, in nanoseconds.
-    ///
-    /// The client reads each time before `git add` reads the content, so a
-    /// file that changes in between carries an older time than its content.
-    /// Local Cargo then sees the local file as newer than the remote one and
-    /// builds again; it never takes an old remote build of new content as
-    /// fresh.
-    ///
-    /// - [`TimeScope::All`]: every listed file.
-    /// - [`TimeScope::Changed`]: the files that are new since the last
-    ///   snapshot (untracked in the tool index), and the files whose file
-    ///   status differs from the tool index, as `git diff-files` reports
-    ///   them without reading their content. The remote work tree has the
-    ///   times of all other files from earlier snapshots.
-    ///
-    /// A file that is no regular file, a time before the Unix epoch, and a
-    /// path that the script cannot carry give no time; that file keeps the
-    /// time of its remote checkout, which only makes local Cargo build
-    /// again.
-    fn file_times(
+    /// A tool commit of `tree` with `parents`.
+    fn commit_tree(
         &self,
-        listed: &[ListedFile<'_>],
-        folders: &[PathBuf],
-        scope: TimeScope,
-    ) -> Result<FileTimes, SnapshotError> {
-        let changed = match scope {
-            TimeScope::All => Vec::new(),
-            TimeScope::Changed => {
-                let mut diff = self.tool_git();
-                diff.args(["diff-files", "-z", "--name-only"]);
-                run(Step::ChangedFiles, diff, None)?
-            }
+        tree: &CommitId,
+        message: &str,
+        parents: &[&CommitId],
+    ) -> Result<CommitId, SnapshotError> {
+        let mut commit_tree = self.tool_git(&[]);
+        commit_tree
+            .envs(COMMIT_ENV)
+            .args(["commit-tree", "--no-gpg-sign", "-m", message])
+            .arg(tree.as_str());
+        for parent in parents {
+            commit_tree.arg("-p").arg(parent.as_str());
+        }
+        object_id(Step::CommitTree, &run(Step::CommitTree, commit_tree, None)?)
+    }
+
+    /// Removes the indexes of the sources that the snapshot did not use, so
+    /// a source that comes back starts with a new index, and the remote
+    /// work tree gets the times of all its files.
+    fn remove_unused_sources(&self, used: &BTreeSet<String>) -> Result<(), SnapshotError> {
+        let dir = self.sources_dir();
+        let io = |source| SnapshotError::Io {
+            action: "remove an unused source index",
+            path: dir.clone(),
+            source,
         };
-        let listed = listed.iter().filter(|file| match scope {
-            TimeScope::All => true,
-            TimeScope::Changed => !file.indexed(),
-        });
-        let paths = listed.map(ListedFile::path).chain(
-            changed
-                .split(|&byte| byte == 0)
-                .filter(|name| !name.is_empty())
-                .map(|name| Path::new(OsStr::from_bytes(name))),
-        );
-        let mut times = FileTimes::new(scope);
-        for path in paths {
-            // The script carries UTF-8 paths only; any other path keeps
-            // the time of its remote checkout.
-            if path.to_str().is_none() || folders.iter().any(|folder| path.starts_with(folder)) {
-                continue;
-            }
-            let Ok(metadata) = fs::symlink_metadata(self.worktree.join(path)) else {
-                continue;
-            };
-            let nanos = u64::try_from(metadata.mtime())
-                .ok()
-                .and_then(|secs| secs.checked_mul(1_000_000_000))
-                .and_then(|nanos| nanos.checked_add(u64::try_from(metadata.mtime_nsec()).ok()?));
-            if let (true, Some(nanos)) = (metadata.file_type().is_file(), nanos) {
-                times
-                    .insert(path.as_os_str(), nanos)
-                    .expect("a UTF-8 path from git holds no NUL byte");
+        for entry in fs::read_dir(&dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let unused = entry
+                .file_name()
+                .to_str()
+                .is_none_or(|key| !used.contains(key));
+            if unused {
+                fs::remove_dir_all(entry.path()).map_err(io)?;
             }
         }
-        Ok(times)
+        Ok(())
     }
 
     /// The pack of `plan`, or `None` when the plan
-    /// [needs no pack](SyncPlan::needs_pack).
+    /// [needs no pack](SyncPlan::needs_pack). `objects` are the object
+    /// folders of the snapshot.
     ///
     /// Without assumed snapshots, the pack holds all objects of the
     /// snapshot. Otherwise a helper commit with the tree of the snapshot
     /// and one parent for each assumed snapshot gives git the parent edges
-    /// it needs for deltas against the remote objects. The pack then holds
-    /// the snapshot, the helper, and the changed trees and blobs, the blobs
-    /// as deltas where possible. No ref points to the helper, so a prune
-    /// removes it.
-    pub fn pack(&self, plan: &SyncPlan) -> Result<Option<Vec<u8>>, SnapshotError> {
+    /// it needs for deltas against the remote objects. The parents of the
+    /// assumed snapshots, the commits of their outside trees, are parents
+    /// of the helper as well, so a changed outside file goes as a delta
+    /// too. The pack then holds the snapshot, the helper, and the changed
+    /// trees and blobs, the blobs as deltas where possible. No ref points
+    /// to the helper, so a prune removes it.
+    ///
+    /// When git fails with exit code 128 because the user's `git gc`
+    /// removed an object that the snapshot or an assumed snapshot names,
+    /// the error says so.
+    pub fn pack(
+        &self,
+        plan: &SyncPlan,
+        objects: &ObjectFolders,
+    ) -> Result<Option<Vec<u8>>, SnapshotError> {
         if !plan.needs_pack() {
             return Ok(None);
         }
         let snapshot = plan.snapshot();
         let mut revisions = format!("{snapshot}\n");
-        if !plan.assumed().is_empty() {
-            let mut helper = self.tool_git();
-            helper
-                .envs(COMMIT_ENV)
-                .args([
-                    "commit-tree",
-                    "--no-gpg-sign",
-                    "-m",
-                    "cargo-offload delta base",
-                ])
-                .arg(format!("{snapshot}^{{tree}}"));
-            for parent in plan.assumed() {
-                helper.arg("-p").arg(parent.as_str());
+        let result = if plan.assumed().is_empty() {
+            Ok(())
+        } else {
+            self.helper(plan, objects).map(|helper| {
+                revisions.push_str(&format!("{helper}\n"));
+                for assumed in plan.assumed() {
+                    revisions.push_str(&format!("^{assumed}\n"));
+                }
+            })
+        };
+        let result = result.and_then(|()| {
+            let mut pack = self.tool_git(&objects.0);
+            pack.args(["pack-objects", "--revs", "--thin", "--stdout", "-q"]);
+            run(Step::Pack, pack, Some(revisions.as_bytes()))
+        });
+        match result {
+            Ok(pack) => Ok(Some(pack)),
+            Err(error @ SnapshotError::Git { status, .. }) if status.code() == Some(GIT_FATAL) => {
+                let revisions: Vec<&str> = iter::once(snapshot)
+                    .chain(plan.assumed())
+                    .map(CommitId::as_str)
+                    .collect();
+                if self.missing(&objects.0, &revisions)? {
+                    Err(SnapshotError::LostObject)
+                } else {
+                    Err(error)
+                }
             }
-            let helper = object_id(Step::Helper, &run(Step::Helper, helper, None)?)?;
-            revisions.push_str(&format!("{helper}\n"));
-            for assumed in plan.assumed() {
-                revisions.push_str(&format!("^{assumed}\n"));
-            }
+            Err(error) => Err(error),
         }
-        let mut pack = self.tool_git();
-        pack.args(["pack-objects", "--revs", "--thin", "--stdout", "-q"]);
-        run(Step::Pack, pack, Some(revisions.as_bytes())).map(Some)
     }
 
-    /// Whether `error` comes from an object that the tool state names but
-    /// neither object folder holds. `git gc` of the user removes objects
-    /// that no ref of the user reaches, also when the tool index or a
-    /// confirmed snapshot still names them. git then dies with exit code
-    /// 128 in `write-tree`, in the helper `commit-tree`, or in
-    /// `pack-objects`. `assumed` holds the assumed snapshots of the failed
-    /// call.
-    ///
-    /// The check reads no message of git. `write-tree --missing-ok` writes
-    /// the tree of the index without a check of its objects, and
-    /// `rev-list --objects --missing=print` prints each missing object of
-    /// that tree and of the assumed snapshots with a leading `?`.
-    pub fn lost_object(
+    /// Whether an object of `revisions` is in no object folder: `rev-list
+    /// --objects --missing=print` prints each missing object with a
+    /// leading `?`. The check reads no message of git.
+    pub(super) fn missing(
         &self,
-        error: &SnapshotError,
-        assumed: &[CommitId],
+        objects: &[PathBuf],
+        revisions: &[&str],
     ) -> Result<bool, SnapshotError> {
-        /// The exit code of git after a fatal error (`die()`).
-        const GIT_FATAL: i32 = 128;
-        let SnapshotError::Git { step, status } = error else {
-            return Ok(false);
-        };
-        let reads_objects = match step {
-            Step::WriteTree | Step::Helper | Step::Pack => true,
-            Step::Discover
-            | Step::ListFiles
-            | Step::ChangedFiles
-            | Step::Add
-            | Step::Unstage
-            | Step::CommitTree
-            | Step::FindMissing => false,
-        };
-        if !reads_objects || status.code() != Some(GIT_FATAL) {
-            return Ok(false);
-        }
-        let mut write_tree = self.tool_git();
-        write_tree.args(["write-tree", "--missing-ok"]);
-        let tree = object_id(
-            Step::FindMissing,
-            &run(Step::FindMissing, write_tree, None)?,
-        )?;
-        let mut rev_list = self.tool_git();
+        let mut rev_list = self.tool_git(objects);
         rev_list
-            .args(["rev-list", "--objects", "--missing=print", tree.as_str()])
-            .args(assumed.iter().map(CommitId::as_str));
+            .args(["rev-list", "--objects", "--missing=print"])
+            .args(revisions);
         let listing = run(Step::FindMissing, rev_list, None)?;
         Ok(listing
             .split(|&byte| byte == b'\n')
             .any(|line| line.starts_with(b"?")))
     }
 
-    /// Deletes the tool index. The next snapshot hashes every file again
-    /// and stores each object that neither object folder holds.
+    /// The helper commit of `plan`: the tree of the snapshot, with the
+    /// assumed snapshots and their parents as parents.
+    fn helper(&self, plan: &SyncPlan, objects: &ObjectFolders) -> Result<CommitId, SnapshotError> {
+        let mut parents = self.tool_git(&objects.0);
+        parents
+            .args(["rev-list", "--no-walk", "--parents"])
+            .args(plan.assumed().iter().map(CommitId::as_str));
+        let listing = run(Step::Helper, parents, None)?;
+        let text = str::from_utf8(&listing).map_err(|_| SnapshotError::Output(Step::Helper))?;
+        let mut helper = self.tool_git(&objects.0);
+        helper
+            .envs(COMMIT_ENV)
+            .args([
+                "commit-tree",
+                "--no-gpg-sign",
+                "-m",
+                "cargo-offload delta base",
+            ])
+            .arg(format!("{}^{{tree}}", plan.snapshot()));
+        let mut seen = BTreeSet::new();
+        for commit in text.split_ascii_whitespace() {
+            if seen.insert(commit) {
+                helper.arg("-p").arg(commit);
+            }
+        }
+        object_id(Step::Helper, &run(Step::Helper, helper, None)?)
+    }
+
+    /// Whether `error` comes from an object that the tool state names but
+    /// no object folder holds. `git gc` of the user removes objects that no
+    /// ref of the user reaches, also when a tool index or a confirmed
+    /// snapshot still names them. The snapshot and the pack check for it
+    /// when git dies with exit code 128 (see `Walk::write_tree` and
+    /// [`Repository::pack`]).
+    #[inline]
+    pub const fn lost_object(error: &SnapshotError) -> bool {
+        matches!(error, SnapshotError::LostObject)
+    }
+
+    /// Deletes the tool index and the indexes of the other sources. The
+    /// next snapshot hashes every file again and stores each object that
+    /// no object folder holds.
     pub fn reset_index(&self) -> Result<(), SnapshotError> {
         let index = self.tool_index();
         match fs::remove_file(&index) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(SnapshotError::Io {
+                    action: "remove the snapshot index",
+                    path: index,
+                    source,
+                });
+            }
+        }
+        let sources = self.sources_dir();
+        match fs::remove_dir_all(&sources) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(source) => Err(SnapshotError::Io {
-                action: "remove the snapshot index",
-                path: index,
+                action: "remove the source indexes",
+                path: sources,
                 source,
             }),
         }
     }
 
-    /// The Cargo target folders of the working tree that the snapshot
-    /// leaves out, relative to the worktree, from the files of `listed`:
-    ///
-    /// 1. Each folder of a `CACHEDIR.TAG` with the signature.
-    /// 2. Each symbolic link to a folder with such a tag or with a profile
-    ///    folder. mbx keeps `target` as a link to a folder of its own,
-    ///    which Cargo does not tag, because Cargo tags only a folder that
-    ///    it creates.
-    /// 3. and 4. `known_targets`: the folder that the last target report
-    ///    named (D-040), and the target folder that mbx names for the
-    ///    workspace of the call, which can still be an empty link.
-    ///
-    /// Only the files outside the found folders that can be links are
-    /// checked on disk: the untracked ones and the links of the index.
-    fn target_folders(&self, listed: &[ListedFile<'_>], known_targets: &[PathBuf]) -> Vec<PathBuf> {
-        let mut folders = known_targets.to_vec();
-        for file in listed {
-            let Some(folder) = file.path().parent() else {
-                continue;
-            };
-            let tag = file.path().file_name() == Some(OsStr::new(CACHE_TAG));
-            if tag && !folder.as_os_str().is_empty() && is_tagged(&self.worktree.join(folder)) {
-                folders.push(folder.to_path_buf());
-            }
-        }
-        for file in listed {
-            let path = file.path();
-            if !file.can_be_link() || folders.iter().any(|folder| path.starts_with(folder)) {
-                continue;
-            }
-            let full = self.worktree.join(path);
-            let link =
-                fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.file_type().is_symlink());
-            if link && (is_tagged(&full) || holds_profile(&full)) {
-                folders.push(path.to_path_buf());
-            }
-        }
-        folders.sort();
-        folders.dedup();
-        folders
+    pub(super) fn user_objects(&self) -> &Path {
+        &self.user_objects
+    }
+
+    pub(super) fn git_fn(&self) -> fn() -> Command {
+        self.git
+    }
+
+    /// The folder of the indexes of the other sources, for this worktree.
+    pub(super) fn sources_dir(&self) -> PathBuf {
+        self.git_dir.join(TOOL_DIR).join("sources")
+    }
+
+    /// The index that joins the trees of the sources.
+    pub(super) fn join_index(&self) -> PathBuf {
+        self.git_dir.join(TOOL_DIR).join("join-index")
     }
 
     fn tool_objects(&self) -> PathBuf {
@@ -470,17 +482,27 @@ impl Repository {
     }
 
     /// A git child in the worktree that reads and writes the tool index and
-    /// the tool object folder, and reads the user objects as an alternate.
-    fn tool_git(&self) -> Command {
+    /// the tool object folder, and reads the user objects and `objects` as
+    /// alternates. It hashes the raw content of the files (`RAW_CONTENT`,
+    /// `GIT_ATTR_SOURCE`).
+    pub(super) fn tool_git(&self, objects: &[PathBuf]) -> Command {
+        let mut alternates = alternate_entry(&self.user_objects);
+        for folder in objects
+            .iter()
+            .filter(|folder| **folder != self.user_objects)
+        {
+            alternates.push(":");
+            alternates.push(alternate_entry(folder));
+        }
         let mut command = (self.git)();
         command
             .current_dir(&self.worktree)
+            .args(RAW_CONTENT)
+            .env("GIT_ATTR_SOURCE", self.empty_tree)
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_INDEX_FILE", self.tool_index())
             .env("GIT_OBJECT_DIRECTORY", self.tool_objects())
-            .env(
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                alternate_entry(&self.user_objects),
-            );
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
         command
     }
 }
@@ -493,105 +515,21 @@ pub(crate) fn is_tagged(dir: &Path) -> bool {
         .is_ok_and(|()| &head == CACHE_TAG_SIGNATURE)
 }
 
-/// Whether the folder `dir` holds a profile folder one or two levels below
-/// it: a folder with Cargo's `.cargo-lock`, as `target/debug/` and
-/// `target/check/debug/`.
-fn holds_profile(dir: &Path) -> bool {
-    let folders = |dir: &Path| -> Vec<PathBuf> {
-        fs::read_dir(dir).map_or_else(
-            |_| Vec::new(),
-            |entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect()
-            },
-        )
-    };
-    folders(dir).iter().any(|child| {
-        child.join(PROFILE_LOCK).is_file()
-            || folders(child)
-                .iter()
-                .any(|grandchild| grandchild.join(PROFILE_LOCK).is_file())
-    })
-}
-
-/// A snapshot commit and the local times of its files.
+/// A snapshot commit, the local times of its files, the tree of its
+/// outside paths, and the object folders that its pack reads.
 #[derive(Debug)]
 pub struct Snapshot {
     pub commit: CommitId,
     pub times: FileTimes,
+    pub outside: Option<OutsideTree>,
+    pub objects: ObjectFolders,
 }
 
-/// One file of `git ls-files -z -t -s --cached --others`.
-struct ListedFile<'a> {
-    path: &'a Path,
-    kind: Listed,
-}
-
-#[derive(Clone, Copy)]
-enum Listed {
-    /// In the tool index; `link` when its mode is a symbolic link.
-    Indexed { link: bool },
-    /// Neither in the tool index nor ignored, so its mode is unknown.
-    Untracked,
-}
-
-impl<'a> ListedFile<'a> {
-    fn path(&self) -> &'a Path {
-        self.path
-    }
-
-    const fn indexed(&self) -> bool {
-        matches!(self.kind, Listed::Indexed { .. })
-    }
-
-    const fn can_be_link(&self) -> bool {
-        match self.kind {
-            Listed::Indexed { link } => link,
-            Listed::Untracked => true,
-        }
-    }
-}
-
-/// The records of `git ls-files -z -t -s`: `? <path>` for an untracked
-/// file, else a tag, a space, `<mode> <object> <stage>`, a tab, and the
-/// path.
-fn listed_files(listing: &[u8]) -> Result<Vec<ListedFile<'_>>, SnapshotError> {
-    let path = |bytes| Path::new(OsStr::from_bytes(bytes));
-    listing
-        .split(|&byte| byte == 0)
-        .filter(|record| !record.is_empty())
-        .map(|record| match record {
-            [b'?', b' ', file @ ..] => Ok(ListedFile {
-                path: path(file),
-                kind: Listed::Untracked,
-            }),
-            [_, b' ', rest @ ..] => {
-                let tab = rest
-                    .iter()
-                    .position(|&byte| byte == b'\t')
-                    .ok_or(SnapshotError::Output(Step::ListFiles))?;
-                Ok(ListedFile {
-                    path: path(&rest[tab + 1..]),
-                    kind: Listed::Indexed {
-                        link: rest.starts_with(SYMLINK_STAGE),
-                    },
-                })
-            }
-            _ => Err(SnapshotError::Output(Step::ListFiles)),
-        })
-        .collect()
-}
-
-/// `folder` behind the pathspec `magic`. `literal` keeps git from reading
-/// a wildcard in it.
-fn pathspec(magic: &str, folder: &Path) -> OsString {
-    let mut spec = OsString::from(magic);
-    spec.push(folder);
-    spec
-}
+/// The object folders of the repositories of a snapshot, besides the tool
+/// objects: the pack reads the blobs that a user repository holds from
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectFolders(Vec<PathBuf>);
 
 /// One entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES`. The list separates
 /// entries with `:`, so a path with `:`, or one that starts with `"`, goes
@@ -621,7 +559,11 @@ fn alternate_entry(path: &Path) -> OsString {
 /// `input` is a short list of revisions. `pack-objects` reads all of its
 /// input before it writes output, so writing it first cannot block on a
 /// full output pipe.
-fn run(step: Step, mut command: Command, input: Option<&[u8]>) -> Result<Vec<u8>, SnapshotError> {
+pub(super) fn run(
+    step: Step,
+    mut command: Command,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, SnapshotError> {
     let stdin = if input.is_some() {
         Stdio::piped()
     } else {
@@ -652,7 +594,7 @@ fn run(step: Step, mut command: Command, input: Option<&[u8]>) -> Result<Vec<u8>
 }
 
 /// The object name that `write-tree` and `commit-tree` print on one line.
-fn object_id(step: Step, output: &[u8]) -> Result<CommitId, SnapshotError> {
+pub(super) fn object_id(step: Step, output: &[u8]) -> Result<CommitId, SnapshotError> {
     let text = str::from_utf8(output).map_err(|_| SnapshotError::Output(step))?;
     let line = text.strip_suffix('\n').ok_or(SnapshotError::Output(step))?;
     CommitId::parse(line).map_err(|source| SnapshotError::ObjectId { step, source })
@@ -667,13 +609,33 @@ pub enum Step {
     Add,
     Unstage,
     WriteTree,
+    Join,
     CommitTree,
     Helper,
     Pack,
     FindMissing,
+    Metadata,
 }
 
 impl Step {
+    /// The program of the step.
+    const fn program(self) -> &'static str {
+        match self {
+            Self::Metadata => "cargo",
+            Self::Discover
+            | Self::ListFiles
+            | Self::ChangedFiles
+            | Self::Add
+            | Self::Unstage
+            | Self::WriteTree
+            | Self::Join
+            | Self::CommitTree
+            | Self::Helper
+            | Self::Pack
+            | Self::FindMissing => "git",
+        }
+    }
+
     const fn action(self) -> &'static str {
         match self {
             Self::Discover => "find the git folders (git rev-parse)",
@@ -682,10 +644,12 @@ impl Step {
             Self::Add => "hash the working tree (git add -A)",
             Self::Unstage => "drop the target folders from the snapshot index (git rm --cached)",
             Self::WriteTree => "write the snapshot tree (git write-tree)",
+            Self::Join => "join the trees of nested repositories (git read-tree)",
             Self::CommitTree => "write the snapshot commit (git commit-tree)",
             Self::Helper => "write the delta base commit (git commit-tree)",
             Self::Pack => "build the pack (git pack-objects)",
             Self::FindMissing => "look for missing objects (git rev-list --missing=print)",
+            Self::Metadata => "find the path dependencies outside the worktree (cargo metadata)",
         }
     }
 }
@@ -707,17 +671,34 @@ pub enum SnapshotError {
         path: PathBuf,
         source: io::Error,
     },
+    /// git failed because an object that the tool state names is gone,
+    /// probably after `git gc` of the user.
+    LostObject,
+    /// The local `cargo metadata` printed an output that the client cannot
+    /// read.
+    Metadata(MetadataError),
 }
 
 impl Display for SnapshotError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn { step, .. } => write!(f, "cannot run git to {}", step.action()),
-            Self::Git { step, status } => write!(f, "cannot {}: git {status}", step.action()),
+            Self::Spawn { step, .. } => {
+                write!(f, "cannot run {} to {}", step.program(), step.action())
+            }
+            Self::Git { step, status } => {
+                write!(f, "cannot {}: {} {status}", step.action(), step.program())
+            }
             Self::Output(step) | Self::ObjectId { step, .. } => {
-                write!(f, "unexpected output of git to {}", step.action())
+                write!(
+                    f,
+                    "unexpected output of {} to {}",
+                    step.program(),
+                    step.action()
+                )
             }
             Self::Io { action, path, .. } => write!(f, "cannot {action} at {}", path.display()),
+            Self::LostObject => f.write_str("an object of the snapshot state is gone"),
+            Self::Metadata(_) => write!(f, "cannot {}", Step::Metadata.action()),
         }
     }
 }
@@ -727,7 +708,8 @@ impl Error for SnapshotError {
         match self {
             Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
             Self::ObjectId { source, .. } => Some(source),
-            Self::Git { .. } | Self::Output(_) => None,
+            Self::Metadata(source) => Some(source),
+            Self::Git { .. } | Self::Output(_) | Self::LostObject => None,
         }
     }
 }

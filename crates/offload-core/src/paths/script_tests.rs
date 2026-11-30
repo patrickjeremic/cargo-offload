@@ -11,6 +11,7 @@ fn same_paths(cargo_home: &str, worktree: &str) -> Result<SamePaths, LocalPathEr
     SamePaths::new(
         Path::new(cargo_home),
         Path::new(worktree),
+        &[],
         "crates/app",
         ".cache/cargo-offload",
         &key(),
@@ -46,14 +47,14 @@ fn local_paths_are_normalized_or_refused() {
          'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' \
          'CARGO_HOME=/home/me/.cargo' 'cargo'"
     ));
-    assert!(text.contains("\nlt='\\''/home/me/project'\\''\n"));
+    assert!(text.contains("\nl2='\\''/home/me/project'\\''\n"));
     assert!(text.contains("\ndir='\\''/home/me/project/crates/app'\\''\n"));
     // The remote work tree is a home path, so it stays valid after the
     // script changes to the work folder.
     let key = key();
     let key = key.as_str();
     assert!(text.contains(&format!(
-        "\ntree=\"$HOME\"/'\\''.cache/cargo-offload/ws/{key}/src'\\''\n"
+        "\nr2=\"$HOME\"/'\\''.cache/cargo-offload/ws/{key}/src'\\''\n"
     )));
 
     for (cargo_home, worktree, expected) in [
@@ -69,9 +70,16 @@ fn local_paths_are_normalized_or_refused() {
         assert_eq!(problem(same_paths(cargo_home, worktree)), expected);
     }
     let not_utf8 = Path::new(OsStr::from_bytes(b"/home/\xff"));
-    let result = SamePaths::new(not_utf8, Path::new("/p"), "", "root", &self::key());
+    let result = SamePaths::new(not_utf8, Path::new("/p"), &[], "", "root", &self::key());
     assert_eq!(problem(result), LocalPathProblem::NotUtf8);
-    let result = SamePaths::new(Path::new("/c"), Path::new("/p"), "", "/abs", &self::key());
+    let result = SamePaths::new(
+        Path::new("/c"),
+        Path::new("/p"),
+        &[],
+        "",
+        "/abs",
+        &self::key(),
+    );
     assert_eq!(
         problem(result),
         LocalPathProblem::RemotePath(QuoteError::AbsoluteHomePath)
@@ -174,7 +182,7 @@ fn the_setup_creates_entries_only_under_the_new_root() {
                 .any(|tool| line.starts_with(tool))
         })
         .collect();
-    assert_eq!(creating.len(), 11, "{creating:?}");
+    assert_eq!(creating.len(), 9, "{creating:?}");
     let derived = [
         "\"$target\"",
         "\"$upper\"",

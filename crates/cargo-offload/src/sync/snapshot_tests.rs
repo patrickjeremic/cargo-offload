@@ -15,8 +15,8 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, FileTimes, RemoteScript, Repair, RepositoryKey, ScriptCommand,
-    ShellWord, SourceSync, TimeScope, WorktreeKey,
+    BOOTSTRAP_COMMAND, ClientId, FileTimes, OutsidePaths, RemoteScript, Repair, RepositoryKey,
+    ScriptCommand, ShellWord, SourceSync, TimeScope, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -73,11 +73,20 @@ fn open(dir: &Path) -> Repository {
     Repository::discover_with(dir, isolated_git).expect("discover")
 }
 
+/// A snapshot of `repo` with the times of all files and no outside path.
+fn take(repo: &Repository, known_targets: &[PathBuf]) -> Snapshot {
+    repo.snapshot(known_targets, TimeScope::All, &OutsideItems::default())
+        .expect("snapshot")
+}
+
 /// The commit of a snapshot of `repo` with the times of all files.
 fn commit(repo: &Repository, known_targets: &[PathBuf]) -> CommitId {
-    repo.snapshot(known_targets, TimeScope::All)
-        .expect("snapshot")
-        .commit
+    take(repo, known_targets).commit
+}
+
+/// The object folders of a snapshot of `repo` without nested repositories.
+fn own_objects(repo: &Repository) -> ObjectFolders {
+    ObjectFolders(vec![repo.user_objects().to_path_buf()])
 }
 
 fn host() -> Host {
@@ -86,15 +95,21 @@ fn host() -> Host {
 
 /// Files of a snapshot, as `git ls-tree -r` names them.
 fn snapshot_files(repo: &Repository, snapshot: &CommitId) -> String {
-    let mut ls_tree = repo.tool_git();
+    let mut ls_tree = repo.tool_git(&[]);
     ls_tree.args(["ls-tree", "-r", "--name-only", snapshot.as_str()]);
     String::from_utf8(run(Step::Pack, ls_tree, None).expect("ls-tree")).expect("UTF-8 names")
 }
 
-fn snapshot_file(repo: &Repository, snapshot: &CommitId, name: &str) -> String {
-    let mut show = repo.tool_git();
+/// The content of the file `name` of a snapshot, from the tool objects and
+/// the object folders `objects`.
+fn snapshot_bytes(repo: &Repository, objects: &[PathBuf], snapshot: &str, name: &str) -> Vec<u8> {
+    let mut show = repo.tool_git(objects);
     show.args(["cat-file", "blob", &format!("{snapshot}:{name}")]);
-    String::from_utf8(run(Step::Pack, show, None).expect("cat-file")).expect("UTF-8 content")
+    run(Step::Pack, show, None).expect("cat-file")
+}
+
+fn snapshot_file(repo: &Repository, snapshot: &CommitId, name: &str) -> String {
+    String::from_utf8(snapshot_bytes(repo, &[], snapshot.as_str(), name)).expect("UTF-8 content")
 }
 
 /// Every file under `dir` with its size, to compare a folder before and
@@ -218,16 +233,19 @@ impl Remote {
     /// One call: the sync of `plan` without file times, then `true` as the
     /// command.
     fn call(&self, repo: &Repository, plan: &SyncPlan) -> (RunOutcome, Option<Vec<u8>>) {
-        self.call_with(repo, plan, &FileTimes::new(TimeScope::All))
+        let times = FileTimes::new(TimeScope::All);
+        self.call_with(repo, plan, &times, None, &own_objects(repo))
     }
 
-    /// One call: the sync of `plan` with `times`, then `true` as the
-    /// command.
+    /// One call: the sync of `plan` with `times` and the `outside` tree,
+    /// whose pack reads `objects`, then `true` as the command.
     fn call_with(
         &self,
         repo: &Repository,
         plan: &SyncPlan,
         times: &FileTimes,
+        outside: Option<&OutsideTree>,
+        objects: &ObjectFolders,
     ) -> (RunOutcome, Option<Vec<u8>>) {
         let repository =
             RepositoryKey::new(CLIENT, repo.common_git_dir()).expect("absolute git dir");
@@ -235,8 +253,8 @@ impl Remote {
         let sync = SourceSync::new(self.root(), &repository, &worktree).expect("no NUL byte");
         let command = ScriptCommand::new(ShellWord::quote("true").expect("no NUL byte"));
         let builder = RemoteScript::builder(sync.workspace(), sync.work_dir(), command);
-        let script = sync.apply_to(builder, plan, times).build();
-        let pack = repo.pack(plan).expect("pack");
+        let script = sync.apply_to(builder, plan, times, outside).build();
+        let pack = repo.pack(plan, objects).expect("pack");
 
         let mut transport = Command::new("sh");
         transport
@@ -272,6 +290,15 @@ impl Remote {
     /// `ready`. Returns the bytes of the pack that applied, and the repair
     /// that the first call asked for.
     fn sync_repaired(&self, repo: &Repository) -> (Option<usize>, Option<Repair>) {
+        self.sync_with(repo, &OutsideItems::default())
+    }
+
+    /// [`Remote::sync_repaired`] with the `outside` paths.
+    fn sync_with(
+        &self,
+        repo: &Repository,
+        outside: &OutsideItems,
+    ) -> (Option<usize>, Option<Repair>) {
         let confirmed = repo.confirmed(&host());
         let worktree = WorktreeKey::new(CLIENT, repo.worktree()).expect("absolute worktree");
         let scope = if confirmed.holds(&worktree).expect("read the record") {
@@ -279,25 +306,32 @@ impl Remote {
         } else {
             TimeScope::All
         };
-        let snapshot = repo.snapshot(&[], scope).expect("snapshot");
+        let snapshot = repo.snapshot(&[], scope, outside).expect("snapshot");
         let plan = SyncPlan::new(snapshot.commit.clone(), confirmed.load().expect("load"));
-        let (outcome, pack) = self.call_with(repo, &plan, &snapshot.times);
+        let call = |plan: &SyncPlan, snapshot: &Snapshot| {
+            self.call_with(
+                repo,
+                plan,
+                &snapshot.times,
+                snapshot.outside.as_ref(),
+                &snapshot.objects,
+            )
+        };
+        let (outcome, pack) = call(&plan, &snapshot);
         let (repair, (outcome, pack)) = match outcome {
             RunOutcome::Repair(Repair::StaleTree) => {
                 confirmed.forget_all().expect("forget");
-                let full = repo.snapshot(&[], TimeScope::All).expect("snapshot");
-                let plan = SyncPlan::new(full.commit, []);
-                (
-                    Some(Repair::StaleTree),
-                    self.call_with(repo, &plan, &full.times),
-                )
+                let full = repo
+                    .snapshot(&[], TimeScope::All, outside)
+                    .expect("snapshot");
+                let plan = SyncPlan::new(full.commit.clone(), []);
+                (Some(Repair::StaleTree), call(&plan, &full))
             }
             RunOutcome::Repair(Repair::StaleTimes) => {
-                let full = repo.snapshot(&[], TimeScope::All).expect("snapshot");
-                (
-                    Some(Repair::StaleTimes),
-                    self.call_with(repo, &plan, &full.times),
-                )
+                let full = repo
+                    .snapshot(&[], TimeScope::All, outside)
+                    .expect("snapshot");
+                (Some(Repair::StaleTimes), call(&plan, &full))
             }
             other => (None, (other, pack)),
         };
@@ -447,7 +481,7 @@ fn first_sync_of_a_second_worktree_sends_only_the_difference() {
     let snapshot = commit(&linked, &[]);
     let plan = SyncPlan::new(snapshot.clone(), confirmed);
     let full_of_linked = linked
-        .pack(&SyncPlan::new(snapshot, []))
+        .pack(&SyncPlan::new(snapshot, []), &own_objects(&linked))
         .expect("pack")
         .expect("a full pack");
     println!("step: first sync of the second worktree");
@@ -939,4 +973,261 @@ fn remote_cargo_lists_the_package_files_as_local_cargo() {
     let local = doc_precalculated(&local_target);
     assert!(local.ends_with("s (.notes.toml)"), "{local}");
     assert_eq!(doc_precalculated(&remote_target), local);
+}
+
+/// Adds the repository `source` as the submodule `path` of `dir`, with the
+/// file protocol that git refuses by default.
+fn add_submodule(dir: &Path, source: &Path, path: &str) {
+    let source = source.to_str().expect("UTF-8 temp path");
+    git(
+        dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source,
+            path,
+        ],
+    );
+    git(dir, &["commit", "-q", "-m", &format!("add {path}")]);
+}
+
+/// The paths and the object types of the entries of a snapshot tree.
+fn snapshot_entries(repo: &Repository, objects: &[PathBuf], snapshot: &str) -> Vec<String> {
+    let mut ls_tree = repo.tool_git(objects);
+    ls_tree.args(["ls-tree", "-r", "--format=%(objecttype) %(path)", snapshot]);
+    String::from_utf8(run(Step::Pack, ls_tree, None).expect("ls-tree"))
+        .expect("UTF-8 names")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A repository with an initialized submodule, which has a nested
+/// submodule and uncommitted changes, and a submodule without a checkout.
+/// The snapshot holds the files of both initialized repositories as
+/// regular entries, with their uncommitted changes and their local times,
+/// and the remote work tree gets them. The submodule without a checkout is
+/// an empty folder locally and stays out of the snapshot.
+#[test]
+fn submodule_content_reaches_the_remote_work_tree() {
+    let temp = TempDir::new().expect("temp dir");
+    let inner = temp.path().join("inner");
+    user_repo(&inner, &[("inner.txt", "inner 1\n")]);
+    let sub = temp.path().join("sub");
+    user_repo(&sub, &[("lib.rs", "committed\n")]);
+    add_submodule(&sub, &inner, "inner");
+
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("main.rs", "main\n")]);
+    add_submodule(&dir, &sub, "sub");
+    git(
+        &dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+            "--recursive",
+        ],
+    );
+    add_submodule(&dir, &inner, "unused");
+    git(&dir, &["submodule", "deinit", "-q", "-f", "unused"]);
+
+    write(&dir.join("sub"), "lib.rs", "uncommitted\n");
+    write(&dir.join("sub"), "new.rs", "untracked\n");
+    write(&dir.join("sub/inner"), "inner.txt", "inner 2\n");
+    set_mtime_nanos(&dir.join("sub/lib.rs"), LOCAL_TIME);
+    let state = |dir: &Path| {
+        (
+            git(dir, &["ls-files", "-s"]),
+            git(dir, &["status", "--porcelain"]),
+        )
+    };
+    let before = (state(&dir), state(&dir.join("sub")));
+
+    let repo = open(&dir);
+    let snapshot = take(&repo, &[]);
+    let entries = snapshot_entries(&repo, &snapshot.objects.0, snapshot.commit.as_str());
+    for entry in [
+        "blob sub/lib.rs",
+        "blob sub/new.rs",
+        "blob sub/inner/inner.txt",
+    ] {
+        assert!(
+            entries.contains(&entry.to_owned()),
+            "{entry} in {entries:#?}"
+        );
+    }
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.starts_with("blob ") && !entry.contains("unused")),
+        "no gitlink and no entry of the folder without a checkout: {entries:#?}"
+    );
+
+    let remote = Remote::new();
+    println!("step: the first sync");
+    remote.sync(&repo).expect("a pack");
+    let src = remote.work_dir(&repo);
+    let read = |name: &str| fs::read_to_string(src.join(name)).expect("synced file");
+    assert_eq!(read("sub/lib.rs"), "uncommitted\n");
+    assert_eq!(read("sub/new.rs"), "untracked\n");
+    assert_eq!(read("sub/inner/inner.txt"), "inner 2\n");
+    assert_eq!(mtime_nanos(&src.join("sub/lib.rs")), LOCAL_TIME);
+    assert_eq!((state(&dir), state(&dir.join("sub"))), before);
+
+    println!("step: an edit in the nested submodule");
+    write(&dir.join("sub/inner"), "inner.txt", "inner 3\n");
+    remote.sync(&repo).expect("a changed tree sends a pack");
+    assert_eq!(read("sub/inner/inner.txt"), "inner 3\n");
+    assert_eq!(remote.sync(&repo), None, "an unchanged tree sends no pack");
+}
+
+/// Path dependencies outside the repository: a folder in no repository,
+/// with a target folder, and a folder in another repository, with a file
+/// that it ignores. The snapshot carries them in the parent commit, and the
+/// remote host gets them below `outside/` at their absolute paths, with
+/// their local times, without the target folder and the ignored file.
+#[test]
+fn outside_path_dependencies_reach_the_remote_host_at_their_paths() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical temp dir");
+    let dir = root.join("user");
+    user_repo(&dir, &[("main.rs", "main\n")]);
+
+    let plain = root.join("plain");
+    fs::create_dir_all(plain.join("src")).expect("plain dep");
+    write(&plain, "Cargo.toml", "[package]\n");
+    write(&plain.join("src"), "lib.rs", "plain 1\n");
+    set_mtime_nanos(&plain.join("src/lib.rs"), LOCAL_TIME);
+    cargo_tag(&plain.join("target"));
+    write(&plain.join("target"), "out.rlib", "build output\n");
+
+    let other = root.join("other");
+    user_repo(
+        &other,
+        &[(".gitignore", "*.secret\n"), ("README", "other\n")],
+    );
+    fs::create_dir_all(other.join("crates/dep")).expect("dep in a repository");
+    write(&other.join("crates/dep"), "Cargo.toml", "[package]\n");
+    write(&other.join("crates/dep"), "token.secret", "never leaves\n");
+
+    let mut paths = OutsidePaths::new(&dir);
+    let json = |root: &Path, folder: &Path, deps: &[&Path]| {
+        let deps: Vec<String> = deps
+            .iter()
+            .map(|dep| format!("{{\"path\":\"{}\"}}", dep.display()))
+            .collect();
+        format!(
+            "{{\"workspace_root\":\"{}\",\"packages\":[{{\"manifest_path\":\"{}/Cargo.toml\",\
+             \"dependencies\":[{}]}}]}}",
+            root.display(),
+            folder.display(),
+            deps.join(",")
+        )
+    };
+    let dep = other.join("crates/dep");
+    let first = json(&dir, &dir, &[&plain, &dep]);
+    paths.add_metadata(first.as_bytes()).expect("valid output");
+    // The questions come in the order of the folders.
+    for folder in [&dep, &plain] {
+        assert_eq!(paths.next_manifest(), Some(folder.join("Cargo.toml")));
+        let output = json(folder, folder, &[]);
+        paths.add_metadata(output.as_bytes()).expect("valid output");
+    }
+    assert_eq!(paths.next_manifest(), None);
+    let outside = paths.finish();
+
+    let repo = open(&dir);
+    let remote = Remote::new();
+    println!("step: the first sync");
+    remote.sync_with(&repo, &outside).0.expect("a pack");
+    let synced = |path: &Path| {
+        let relative = path.strip_prefix("/").expect("absolute path");
+        remote
+            .work_dir(&repo)
+            .with_file_name("outside")
+            .join(relative)
+    };
+    let read = |path: &Path| fs::read_to_string(synced(path)).expect("synced file");
+    assert_eq!(read(&plain.join("src/lib.rs")), "plain 1\n");
+    assert_eq!(mtime_nanos(&synced(&plain.join("src/lib.rs"))), LOCAL_TIME);
+    assert_eq!(read(&dep.join("Cargo.toml")), "[package]\n");
+    assert!(!synced(&plain.join("target")).exists(), "no target folder");
+    assert!(
+        !synced(&dep.join("token.secret")).exists(),
+        "no ignored file"
+    );
+    assert!(
+        !synced(&other.join("README")).exists(),
+        "only the dependency"
+    );
+    assert_eq!(
+        fs::read_to_string(remote.work_dir(&repo).join("main.rs")).expect("main"),
+        "main\n"
+    );
+
+    println!("step: an edit in the outside folder");
+    write(&plain.join("src"), "lib.rs", "plain 2\n");
+    remote
+        .sync_with(&repo, &outside)
+        .0
+        .expect("a changed tree sends a pack");
+    assert_eq!(read(&plain.join("src/lib.rs")), "plain 2\n");
+
+    println!("step: a sync without outside paths removes them");
+    remote.sync(&repo).expect("another snapshot");
+    assert!(!remote.work_dir(&repo).with_file_name("outside").exists());
+}
+
+/// The snapshot and the remote checkout take the raw bytes: no clean
+/// filter, no line-ending conversion of `text` and `eol`, and no `ident`
+/// applies, on either side.
+#[test]
+fn the_snapshot_takes_the_raw_bytes_without_git_attributes() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(
+        &dir,
+        &[(
+            ".gitattributes",
+            "* text eol=crlf\n*.sec filter=crypt\nid.txt ident\n",
+        )],
+    );
+    git(
+        &dir,
+        &["config", "filter.crypt.clean", "sed s/secret/CLEAN/"],
+    );
+    git(&dir, &["config", "filter.crypt.required", "true"]);
+    git(&dir, &["config", "core.autocrlf", "true"]);
+    let files: [(&str, &[u8]); 4] = [
+        ("crlf.txt", b"a\r\nb\r\n"),
+        ("lf.txt", b"lone\nfeeds\n"),
+        ("key.sec", b"secret\n"),
+        ("id.txt", b"$Id$\n"),
+    ];
+    for (name, content) in files {
+        fs::write(dir.join(name), content).expect("write fixture file");
+    }
+
+    let repo = open(&dir);
+    let snapshot = take(&repo, &[]);
+    for (name, content) in files {
+        assert_eq!(
+            snapshot_bytes(&repo, &[], snapshot.commit.as_str(), name),
+            content,
+            "{name} in the snapshot"
+        );
+    }
+    let remote = Remote::new();
+    remote.sync(&repo).expect("a pack");
+    for (name, content) in files {
+        let synced = fs::read(remote.work_dir(&repo).join(name)).expect("synced file");
+        assert_eq!(synced, content, "{name} in the remote work tree");
+    }
 }
