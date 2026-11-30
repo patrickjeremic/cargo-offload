@@ -25,6 +25,7 @@ Check every commit of the cleanroom code with `dlint` (D-018).
 - Run `nix develop -c cargo test --doc --workspace` when a change touches a doc comment or a public API.
 - Run `nix develop -c cargo clippy -p offload-core -p cargo-offload --all-targets -- -D warnings -D clippy::all`. The old root package is exempt until the cutover, then the command becomes `--workspace`.
 - Run `nix develop -c cargo fmt -p offload-core -p cargo-offload --check`. The code uses the default rustfmt style.
+- Also run the tests and clippy remotely with the installed test binary (D-037): `PATH="$HOME/.local/share/cargo-offload-test/bin:$PATH" nix develop -c cargo offload --host hetzner nextest run --workspace`, and the same with the clippy command. The local results stay the authority. Report any difference between local and remote results as a defect of the tool.
 
 ## Repo Facts
 

@@ -224,6 +224,14 @@ This file records the decisions of the user, with the reason and the history of 
 
 ## Workflow
 
+**D-037 - Build this project with cargo-offload as well**
+- Status: Accepted
+- Decision: The tests and clippy of this project also run through the installed test binary, `cargo offload --host hetzner`, inside the dev shell. The local checks stay the authority until the local continuation of the target sync has agreed with them for some slices. A difference between the two results is a defect of the tool and goes to the user.
+- Alternatives considered: Local checks only.
+- Rationale: User: "can we install cargo offload already so we can use it to build cargo offload?" A run on 2026-11-30 passed 127 of 127 tests remotely (409 s with a new dev shell, 1 s on a repeat) and clippy in 3 s.
+- Consequences/constraints: Every slice exercises the tool on real work: uncommitted changes, the Nix dev shell, and mbx. The test binary must be reinstalled after a change that the remote checks depend on.
+- Owning architecture section: [AGENTS.md, Verification](../AGENTS.md#verification)
+
 **D-018 - Check every commit with dlint**
 - Status: Accepted
 - Decision: Before each commit of this project, run `dlint --staged` and fix each rule finding in the cleanroom code under `crates/`. Improve the hygiene marks on the changed lines when the improvement is clear. The old code at the repository root is exempt.
