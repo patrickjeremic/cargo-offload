@@ -92,6 +92,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
   ws/<worktree key>/
     index                   git index of this work tree
     src/                    work tree; Cargo runs here
+      target/               plain target folder, never an mbx-managed target (D-045)
     env -> ../../envs/<derivation hash>/profile
     lock                    serializes calls on this worktree
     root/                   empty mount point of the namespace root (D-026)
@@ -108,6 +109,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 - The worktree key is a hash of the client ID and the absolute local worktree path. Each worktree has its own work tree, index, ref (`refs/offload/<worktree key>`), and lock.
 - The client ID is random. The client stores it in its local state folder.
 - mbx keeps compiled results in the mbx store of the remote user. All workspaces share them. When two builds start at the same time, dependency units compile once; build scripts and workspace crates can compile twice. Measured on `hetzner` on 2026-11-27: two parallel cold builds of a 43-unit project compiled 47 units, against 43 for one build.
+- Cargo runs with two parts of mbx turned off: managed targets (`MBX_TARGET_VIEWS=0`) and the shared `OUT_DIR` (`MBX_SHARE_OUT_DIR=0`). The target folder of a workspace is a plain folder of the work tree, so the collection of mbx, which removes a managed target whose checkout path does not exist, never removes it; the checkout path exists only in the namespace (D-045). The compile cache and the scheduler of mbx stay on. See [Target folder](target-sync.md#target-folder).
 - `cargo offload gc` deletes a worktree when its `last-use` is older than 30 days (D-014). It deletes an environment profile that no call used for 30 days. It prunes repository objects that no remaining worktree ref reaches. The mbx store keeps its own budget.
 - All calls to one host share one SSH connection. Beyond the session limit of the SSH server, `ssh` opens an extra connection (D-023). See [SSH session](transport.md#ssh-session).
 

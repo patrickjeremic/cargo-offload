@@ -36,10 +36,11 @@ const SYNCED_CALL: u64 = 5;
 const UNSYNCED_CALL: u64 = 20;
 const THIS_CALL: u64 = 30;
 
-/// The tools of the script and of the stand-in command.
-const TOOLS: [&str; 14] = [
-    "sh", "dd", "flock", "mkdir", "rm", "find", "sed", "sort", "wc", "sleep", "touch", "cat", "ls",
-    "head",
+/// The tools of the script and of the stand-in command. The command runs
+/// through `env`, so it needs `echo` as a program, not as the builtin.
+const TOOLS: [&str; 16] = [
+    "sh", "dd", "echo", "env", "flock", "mkdir", "rm", "find", "sed", "sort", "wc", "sleep",
+    "touch", "cat", "ls", "head",
 ];
 
 fn word(value: &str) -> ShellWord {

@@ -17,6 +17,7 @@ mod target;
 
 use std::{
     env,
+    error::Error,
     ffi::OsString,
     io::{self, Write},
     os::unix::process::ExitStatusExt,
@@ -38,7 +39,7 @@ use self::{
     paths::local_cargo_home,
     remote::SshRemote,
     repair::Repairs,
-    target::{LocalTarget, TargetSync, TargetSyncError, sync_target},
+    target::{LocalTarget, TargetSync, TargetSyncError, sync_target, tracked_env_differences},
 };
 pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost, target::TargetCreation};
 use crate::{
@@ -406,12 +407,13 @@ impl CargoCommand {
                         );
                     },
                 )?;
-                if let TargetSync::Outside(path) = synced {
-                    eprintln!(
+                match synced {
+                    TargetSync::Copied => warn_tracked_env(&report, &self.local_target),
+                    TargetSync::Outside(path) => eprintln!(
                         "cargo-offload: the target folder {} lies outside the worktree, so it \
                          stays on {host}",
                         path.display()
-                    );
+                    ),
                 }
                 Ok(())
             }
@@ -465,6 +467,30 @@ impl CargoCommand {
             TargetPlan::StaysRemote => builder,
         }
         .build()
+    }
+}
+
+/// Prints one line for each variable that a synced build script tracks
+/// and whose value differs from this environment (D-046), or why the
+/// comparison failed. The line names the variable, never its value.
+fn warn_tracked_env(report: &TargetReport, local: &LocalTarget) {
+    match tracked_env_differences(report, local, |var| env::var(var).ok()) {
+        Ok(differences) => {
+            for difference in differences {
+                eprintln!("cargo-offload: {difference}");
+            }
+        }
+        Err(error) => {
+            let mut line = format!(
+                "cargo-offload: cannot compare the environment that build scripts track: {error}"
+            );
+            let mut source = error.source();
+            while let Some(cause) = source {
+                line.push_str(&format!(": {cause}"));
+                source = cause.source();
+            }
+            eprintln!("{line}");
+        }
     }
 }
 

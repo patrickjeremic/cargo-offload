@@ -89,7 +89,7 @@ Target workflow: agent-orchestration
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout. The snapshot takes the raw file content with no git attributes applied, so no clean filter (for example git-crypt) and no line-ending conversion changes what the remote host builds.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
-  Depends on: Slice 10d
+  Depends on: Slice 10e
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
 - [x] Slice 6 (Track B): Nix mode
@@ -103,7 +103,7 @@ Target workflow: agent-orchestration
   Goal: Run Cargo through rustup when the project has no flake.
   Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`. Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup download timeouts are agreed with the user before they go into code.
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
-  Depends on: Slice 10d
+  Depends on: Slice 10e
   Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
 - [x] Slice 8: End-to-end Cargo command (join gate)
@@ -134,7 +134,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 9
   Parallel: no - depends on the same paths.
 
-- [ ] Slice 10c: Local `Fresh` in real projects
+- [x] Slice 10c: Local `Fresh` in real projects
   Goal: After a sync, local Cargo keeps the units of real projects, not only of a small scratch project.
   Acceptance: (1) All files of a unit that a call wrote get T, not only its fingerprint files: in the 1.100 layout `build/<pkg>/<hash>/**`, in the old layout all files with that hash (D-039 amendment), so files that a build script generates in `OUT_DIR` and `run/stdout` stay `Fresh`. (2) In the namespace, the script sets `MBX_SHARE_OUT_DIR=0`, so `OUT_DIR` stays in the synced target (D-044). (3) The remote target folder is a plain folder in the tool workspace, never an mbx-managed target, so the mbx collection on the remote host cannot remove it (D-045). (4) After a sync, the client compares the environment values that the synced build-script fingerprints track (`rerun-if-env-changed`) with its own environment and prints one line for each differing variable; `doctor` shows the same check later (D-046).
   Verification: Tests for each part. A manual run on `hetzner`: a scratch project whose build script generates an included `OUT_DIR` file stays `Fresh` locally; the dlint repository (after the user removed the global variables of D-046) stays `Fresh` locally except the units of Slice 10d; a differing tracked variable prints its line.
@@ -147,6 +147,13 @@ Target workflow: agent-orchestration
   Verification: Tests of the time transfer and of the `.git` file. A manual run on `hetzner`: a scratch project with a `build.rs` without `rerun-if` lines, and `cargo doc`, stays `Fresh` locally; an edit made during an earlier remote build is not missed by the remote Cargo; the dlint repository stays `Fresh` locally after `cargo offload build --release -p dlint`.
   Depends on: Slice 10c
   Parallel: no - changes the sync and the target sync that the next slices extend.
+
+- [ ] Slice 10e: The remote host follows the local mbx check lane
+  Goal: A local `cargo check` or `cargo clippy` after a remote one stays `Fresh` when the local target is mbx-managed.
+  Acceptance: mbx puts `check` and `clippy` into the lane `<workspace root>/target/check` when it places the target, lanes are on, no target folder or build folder is set, and the arguments name no `--target-dir` (mbx 1.31.0, `check_lane` in `cli/cargo.rs`). The client finds out whether local mbx would use the lane for this command, and then the remote call uses `--target-dir <target>/check` and the sync follows it. Without local mbx, nothing changes. Decide whether `.mbx-launcher-root` and `.mbx-build-script-shims/` still sync, now that the remote target is a plain folder (D-045).
+  Verification: A manual run on `hetzner` with an mbx-managed local target: `cargo offload clippy`, then a local `cargo clippy -v` reports only `Fresh`.
+  Depends on: Slice 10d
+  Parallel: no - changes the target sync that the next slices extend.
 
 - [ ] Slice 11: Shared target content across worktrees
   Goal: A second worktree of the same repository downloads only the target content that no local worktree has (D-019).

@@ -475,6 +475,43 @@ fn a_refused_namespace_and_an_unusable_path_run_without_local_paths() {
     }
 }
 
+/// Each path method runs the command without mbx's `OUT_DIR` sharing and
+/// without managed targets (D-044, D-045).
+#[test]
+fn every_path_method_runs_the_command_with_the_mbx_settings_of_the_tool() {
+    const SETTINGS: &str = r#"echo "${MBX_SHARE_OUT_DIR-unset} ${MBX_TARGET_VIEWS-unset}""#;
+    let mut methods = Vec::new();
+    for (refusal, cargo_home) in [
+        (None, "host/me/.cargo"),
+        (Some("unshare"), "host/me/.cargo"),
+        (Some("unshare"), "host/file/.cargo"),
+    ] {
+        let host = Host::new();
+        if let Some(step) = refusal {
+            host.refuse(step);
+        }
+        fs::write(host.path("host/file"), "").expect("file");
+        let (status, rest, exit) = host.run(&host.script(&host.path(cargo_home), SETTINGS));
+        println!("step: {status:?}");
+        assert_eq!(
+            (rest.as_str(), exit.code()),
+            ("0 0\n", Some(0)),
+            "{status:?}"
+        );
+        methods.push(status);
+    }
+    assert_eq!(
+        methods,
+        [
+            Status::Ready(Some(PathMethod::Namespace)),
+            Status::Ready(Some(PathMethod::Direct(NamespaceRefusal::UserNamespace))),
+            Status::Ready(Some(PathMethod::Unmirrored(
+                NamespaceRefusal::UserNamespace
+            ))),
+        ]
+    );
+}
+
 #[test]
 fn a_symbolic_link_in_a_local_path_refuses_the_namespace() {
     let host = Host::new();

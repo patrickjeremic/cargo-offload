@@ -15,6 +15,7 @@ mod steps;
 mod target_args;
 mod target_report;
 mod target_units;
+mod tracked_env;
 
 pub use call_times::{CallMarker, CallTime, RemoteTime, WrittenUnit, unit_call_times};
 pub use steps::{CommitId, CommitIdError, SourceSync, SyncPlan};
@@ -23,4 +24,7 @@ pub use target_report::{
     CargoTarget, MARKER_NONCE_LEN, RemoteRsync, ReportMarker, TargetReport, TargetReportError,
     TargetReportStep,
 };
-pub use target_units::{DocFolder, ProfileDir, TargetUnit, copy_rules};
+pub use target_units::{
+    DocFolder, HASHED_OUTPUT_FOLDERS, ProfileDir, TargetUnit, copy_rules, output_name_hashes,
+};
+pub use tracked_env::{BuildScriptEnv, EnvDifference, FingerprintJsonError};

@@ -14,7 +14,11 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
-    os::unix::{ffi::OsStringExt, fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{PermissionsExt, symlink},
+        process::CommandExt,
+    },
     path::PathBuf,
     process::{Command, Stdio},
     thread,
@@ -915,6 +919,42 @@ fn a_unit_outside_the_command_keeps_its_local_state() {
         let local = mtime(&fingerprint(&target, unit));
         assert_eq!(local, mtime(&fingerprint(&remote_target, unit)), "{unit}");
         assert!(local > mtime(&source), "{unit} is fresh locally");
+    }
+}
+
+/// An earlier call left `target` of the remote work tree as a link into
+/// the managed targets of mbx, which the collection of mbx may have
+/// removed. The call removes the link before Cargo starts, so Cargo builds
+/// into a plain folder of the tool workspace, and the content behind the
+/// link stays (D-045).
+#[test]
+fn a_managed_target_link_of_the_remote_work_tree_becomes_a_plain_folder() {
+    for dangling in [false, true] {
+        println!("step: dangling link {dangling}");
+        let (fixture, _fifos) = Fixture::building_the_library();
+        let managed = fixture.path("home/.cache/mbx/targets/v1/view");
+        if !dangling {
+            write(&managed.join("debug/kept"), "mbx\n");
+        }
+        let link = fixture.remote_src().join("target");
+        fs::create_dir_all(fixture.remote_src()).expect("remote work tree");
+        symlink(&managed, &link).expect("link");
+
+        assert_eq!(fixture.run(&fixture.app(), &["build"]).0.expect("call"), 0);
+
+        let metadata = fs::symlink_metadata(&link).expect("target folder");
+        assert!(metadata.is_dir(), "a plain folder, not a link");
+        assert_eq!(output_of(&link, LIB_UNIT), "lib-v1\n");
+        assert_eq!(output_of(&fixture.local_target(), LIB_UNIT), "lib-v1\n");
+        if dangling {
+            assert!(!managed.exists(), "nothing follows the link");
+        } else {
+            assert_eq!(
+                fs::read_to_string(managed.join("debug/kept")).expect("managed content"),
+                "mbx\n"
+            );
+            assert!(!managed.join(LIB_UNIT).exists(), "Cargo wrote beside it");
+        }
     }
 }
 

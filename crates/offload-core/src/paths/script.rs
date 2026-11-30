@@ -181,7 +181,7 @@ exec unshare --user --map-user="$uid" --map-group="$gid" "$@"
 /// )
 /// .same_paths(paths)
 /// .build();
-/// assert!(script.as_str().contains("'env' 'CARGO_HOME=/home/me/.cargo' 'cargo'"));
+/// assert!(script.as_str().contains("'CARGO_HOME=/home/me/.cargo' 'cargo'"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug)]

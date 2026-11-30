@@ -116,8 +116,12 @@ impl Display for ProfileDir {
 ///
 /// let unit = TargetUnit::parse("debug/build/anyhow/de03debe275e1025").expect("unit");
 /// assert_eq!(unit.fingerprint_dir(), "debug/build/anyhow/de03debe275e1025/fingerprint");
+/// assert_eq!(unit.folder(), "debug/build/anyhow/de03debe275e1025");
+/// assert_eq!(unit.output_hash(), None);
 /// let old = TargetUnit::parse("debug/.fingerprint/anyhow-de03debe275e1025").expect("unit");
 /// assert_eq!(old.fingerprint_dir(), "debug/.fingerprint/anyhow-de03debe275e1025");
+/// assert_eq!(old.output_hash(), Some("de03debe275e1025"));
+/// assert_eq!(old.package(), "anyhow");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetUnit {
@@ -174,13 +178,25 @@ impl TargetUnit {
         &self.profile
     }
 
-    /// The fingerprint folder of the unit, relative to the target. Cargo
-    /// compares the times of the sources with the times of its files.
+    /// The package of the unit: Cargo names the unit folders after it in
+    /// both layouts.
     #[must_use]
-    pub fn fingerprint_dir(&self) -> String {
+    pub fn package(&self) -> &str {
+        match &self.kind {
+            UnitKind::Folder { package, .. } => package,
+            UnitKind::Hashed { name, .. } => name,
+        }
+    }
+
+    /// The folder of the unit, relative to the target. Every file below it
+    /// belongs to the unit: `<profile>/build/<package>/<hash>` in the
+    /// build-dir layout, the fingerprint folder in the older layout, whose
+    /// other files carry [`TargetUnit::output_hash`].
+    #[must_use]
+    pub fn folder(&self) -> String {
         match &self.kind {
             UnitKind::Folder { package, hash } => {
-                format!("{}/build/{package}/{hash}/fingerprint", self.profile)
+                format!("{}/build/{package}/{hash}", self.profile)
             }
             UnitKind::Hashed { name, hash } => {
                 format!("{}/.fingerprint/{name}-{hash}", self.profile)
@@ -188,22 +204,63 @@ impl TargetUnit {
         }
     }
 
+    /// The fingerprint folder of the unit, relative to the target. Cargo
+    /// compares the times of the sources with the times of its files.
+    #[must_use]
+    pub fn fingerprint_dir(&self) -> String {
+        match &self.kind {
+            UnitKind::Folder { .. } => format!("{}/fingerprint", self.folder()),
+            UnitKind::Hashed { .. } => self.folder(),
+        }
+    }
+
+    /// The hash that names the outputs of the unit in the
+    /// [`HASHED_OUTPUT_FOLDERS`] of its profile folder, in the older layout.
+    /// None in the build-dir layout, where every output lies in
+    /// [`TargetUnit::folder`].
+    #[must_use]
+    pub fn output_hash(&self) -> Option<&str> {
+        match &self.kind {
+            UnitKind::Folder { .. } => None,
+            UnitKind::Hashed { hash, .. } => Some(hash),
+        }
+    }
+
     /// The rsync rules that keep every file of the unit out of the copy.
     fn push_exclude_rules(&self, rules: &mut String) {
-        let profile = &self.profile;
-        match &self.kind {
-            UnitKind::Folder { package, hash } => {
-                push_rule(rules, &format!("- /{profile}/build/{package}/{hash}/"));
-            }
-            UnitKind::Hashed { name, hash } => {
-                push_rule(rules, &format!("- /{profile}/.fingerprint/{name}-{hash}/"));
-                for folder in ["deps", "build", "examples"] {
-                    push_rule(rules, &format!("- /{profile}/{folder}/*-{hash}"));
-                    push_rule(rules, &format!("- /{profile}/{folder}/*-{hash}.*"));
-                }
+        push_rule(rules, &format!("- /{}/", self.folder()));
+        if let Some(hash) = self.output_hash() {
+            let profile = &self.profile;
+            for folder in HASHED_OUTPUT_FOLDERS {
+                push_rule(rules, &format!("- /{profile}/{folder}/*-{hash}"));
+                push_rule(rules, &format!("- /{profile}/{folder}/*-{hash}.*"));
             }
         }
     }
+}
+
+/// The folders of a profile folder that hold the outputs of the units in
+/// the older layout, as files and folders named `*-<hash>` or
+/// `*-<hash>.*` after the unit.
+pub const HASHED_OUTPUT_FOLDERS: [&str; 3] = ["deps", "build", "examples"];
+
+/// The unit hashes that the name of an entry in a
+/// [`HASHED_OUTPUT_FOLDERS`] folder can carry: the part after each `-`, up
+/// to the next `.` or the end. A name belongs to the unit with the hash
+/// [`TargetUnit::output_hash`] exactly when one of them is that hash, as
+/// the rsync patterns `*-<hash>` and `*-<hash>.*` of the copy match it.
+///
+/// ```
+/// use offload_core::output_name_hashes;
+///
+/// let hashes: Vec<&str> = output_name_hashes("libapp-de03debe275e1025.rlib").collect();
+/// assert_eq!(hashes, ["de03debe275e1025"]);
+/// ```
+pub fn output_name_hashes(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('-').map(|(index, _)| {
+        let rest = &name[index + 1..];
+        rest.split('.').next().unwrap_or(rest)
+    })
 }
 
 /// The rsync filter rules of one copy, in the merge-file syntax that

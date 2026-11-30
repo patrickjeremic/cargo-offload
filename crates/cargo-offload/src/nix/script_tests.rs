@@ -362,7 +362,8 @@ fn existing_profile_is_entered_and_linked_from_the_workspace() {
     assert_eq!(
         remote.log(),
         format!(
-            "nix develop {} -c sh -c printf 'command\\n' >'{}'; echo ran\n",
+            "nix develop {} -c env MBX_SHARE_OUT_DIR=0 MBX_TARGET_VIEWS=0 sh -c printf \
+             'command\\n' >'{}'; echo ran\n",
             remote.profile().display(),
             remote.path("events").display()
         )
@@ -511,6 +512,6 @@ fn an_end_of_input_during_the_pack_read_stops_the_build() {
         "a fake nix outlived the call: {}",
         String::from_utf8_lossy(&pgrep.stdout)
     );
-    assert!(!remote.log().contains(" -c sh "), "{}", remote.log());
+    assert!(!remote.log().contains(" -c env "), "{}", remote.log());
     assert!(!remote.profile().exists());
 }

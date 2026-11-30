@@ -555,6 +555,34 @@ fn closing_stdin_stops_a_prefixed_command() {
     assert_closing_stdin_stops(&script, "from prefix\n");
 }
 
+/// The command runs without mbx's `OUT_DIR` sharing and without managed
+/// targets, also when the prefix, the dev shell, turns both on (D-044,
+/// D-045).
+#[test]
+fn the_command_runs_without_mbx_out_dir_sharing_and_managed_targets() {
+    let fixture = Fixture::new();
+    let ticks = fixture.ticks("ticks");
+    let script = fixture
+        .builder(sh(
+            r#"echo "${MBX_SHARE_OUT_DIR-unset} ${MBX_TARGET_VIEWS-unset}""#,
+            &[],
+        ))
+        .command_prefix(
+            ScriptCommand::new(word("env"))
+                .arg(word("MBX_SHARE_OUT_DIR=1"))
+                .arg(word("MBX_TARGET_VIEWS=1")),
+        )
+        .watchdog_tick(ticks.command())
+        .build();
+
+    let (output, status) = Call::start(&script).finish();
+
+    assert_eq!(
+        (output.as_str(), status.code()),
+        ("cargo-offload ready\n0 0\n", Some(0))
+    );
+}
+
 /// How a script with three cleanups ends.
 enum End {
     /// The command runs and exits with 7.

@@ -12,6 +12,9 @@ sha2 = "0.10"
 # Operating system
 rustix = { version = "1.1", features = ["fs", "process", "termios"] }
 
+# Parsing
+serde_json = "1.0"
+
 # Testing
 tempfile = "3.27"
 

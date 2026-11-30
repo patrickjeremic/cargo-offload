@@ -13,7 +13,8 @@
 //! - [`Status`] parses the status line of the remote script.
 //! - [`SshOptions`] gives the `ssh` arguments of each call kind, and
 //!   [`RSYNC_SHELL`] runs rsync over them.
-//! - [`TargetReport`] and [`copy_rules`] drive the target sync.
+//! - [`TargetReport`] and [`copy_rules`] drive the target sync, and
+//!   [`BuildScriptEnv`] compares the environment that build scripts track.
 //! - [`limits`] holds the agreed time limits of the transport.
 
 pub mod limits;
@@ -39,9 +40,10 @@ pub use ssh_options::{
 };
 pub use status::{Repair, Status, StatusError};
 pub use sync::{
-    CallMarker, CallTime, CargoTarget, CommitId, CommitIdError, DocFolder, MARKER_NONCE_LEN,
-    ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs,
-    TargetReport, TargetReportError, TargetReportStep, TargetUnit, WrittenUnit, copy_rules,
+    BuildScriptEnv, CallMarker, CallTime, CargoTarget, CommitId, CommitIdError, DocFolder,
+    EnvDifference, FingerprintJsonError, HASHED_OUTPUT_FOLDERS, MARKER_NONCE_LEN, ProfileDir,
+    RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs, TargetReport,
+    TargetReportError, TargetReportStep, TargetUnit, WrittenUnit, copy_rules, output_name_hashes,
     unit_call_times,
 };
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};

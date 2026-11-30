@@ -279,20 +279,37 @@ fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
     }
 }
 
-/// The words of the command: `prefix`, then `env <assignment>` when
-/// `env` is given, then `command`.
+/// The mbx settings of the command, after the dev shell, so a dev shell
+/// cannot turn them back on. mbx keeps its compile cache and its scheduler.
+///
+/// - `MBX_SHARE_OUT_DIR=0`: rustc reads `OUT_DIR` in the target, which
+///   syncs, not in the mbx cache of the remote home (D-044). The variable
+///   wins over the mbx settings and the `.mbx.toml` of the workspace.
+/// - `MBX_TARGET_VIEWS=0`: mbx neither places the target folder in its
+///   managed target root nor adopts an existing one, so the target stays a
+///   plain folder of the tool workspace that the collection of mbx never
+///   removes (D-045). An existing managed link would still lead into the
+///   managed target; [`SourceSync`](crate::SourceSync) removes it.
+const COMMAND_ENV: [&str; 2] = ["'MBX_SHARE_OUT_DIR=0'", "'MBX_TARGET_VIEWS=0'"];
+
+/// The words of the command: `prefix`, then `env` with [`COMMAND_ENV`] and
+/// `assignment`, then `command`.
 pub(crate) fn push_command_line(
     text: &mut String,
     prefix: Option<&ScriptCommand>,
-    env: Option<&ShellWord>,
+    assignment: Option<&ShellWord>,
     command: &ScriptCommand,
 ) {
     if let Some(prefix) = prefix {
         prefix.push_to(text);
         text.push(' ');
     }
-    if let Some(assignment) = env {
-        text.push_str("'env' ");
+    text.push_str("'env' ");
+    for setting in COMMAND_ENV {
+        text.push_str(setting);
+        text.push(' ');
+    }
+    if let Some(assignment) = assignment {
         text.push_str(assignment.as_str());
         text.push(' ');
     }

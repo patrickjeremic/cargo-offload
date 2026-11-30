@@ -295,6 +295,12 @@ impl SourceSync {
     /// Points the ref of this worktree to the snapshot, writes it into the
     /// work tree, and runs the automatic housekeeping of git.
     ///
+    /// - A symbolic link `target` in the work tree is the managed target
+    ///   that mbx placed in an earlier call, often a dangling one after the
+    ///   collection of mbx removed its folder. The step removes the link
+    ///   itself, never the folder that it leads to, so Cargo creates a
+    ///   plain folder (D-045). It runs before `read-tree`, so a link
+    ///   `target` of the snapshot comes back.
     /// - `read-tree --reset -u` with the index of this worktree writes only
     ///   the files with changed content, so unchanged files keep their file
     ///   times. It deletes the files that the snapshot removed. It touches
@@ -309,6 +315,7 @@ impl SourceSync {
         let text = format!(
             "git {git_dir} update-ref {offload_ref} {snapshot}\n\
              mkdir -p -- {work_dir}\n\
+             if [ -L {work_dir}/target ]; then rm -f -- {work_dir}/target; fi\n\
              GIT_INDEX_FILE={index} GIT_WORK_TREE={work_dir} git {git_dir} read-tree --reset -u {snapshot}\n\
              git {git_dir} gc --auto --quiet\n\
              touch -- {last_use}\n",

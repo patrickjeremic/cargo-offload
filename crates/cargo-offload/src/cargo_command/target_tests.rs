@@ -57,7 +57,9 @@ struct Fixture {
 impl Fixture {
     /// The remote target has three units with remote times: `BUILT`, which
     /// Cargo wrote in this call, `KEPT`, which an earlier call built and
-    /// which exists locally, and `NEW`, which exists only remotely.
+    /// which exists locally, and `NEW`, which exists only remotely. Each
+    /// remote unit has the files of a build-script run as well: a
+    /// generated `out/gen.rs` and `run/stdout`.
     fn new() -> Self {
         let temp = TempDir::new().expect("temp dir");
         let root = fs::canonicalize(temp.path()).expect("canonical");
@@ -68,12 +70,9 @@ impl Fixture {
         let local = LocalTarget::new(&worktree, &key, &root.join("state"), TargetCreation::Plain);
         let dir = worktree.join("target");
         for unit in [BUILT, KEPT, NEW] {
-            write(
-                &remote.join(unit).join("fingerprint/dep-lib"),
-                "remote",
-                at(2_000),
-            );
-            write(&remote.join(unit).join("out/lib.rlib"), "remote", at(2_000));
+            for file in UNIT_FILES {
+                write(&remote.join(unit).join(file), "remote", at(2_000));
+            }
         }
         write(&remote.join("debug/.cargo-lock"), "", at(2_000));
         write(
@@ -134,37 +133,43 @@ impl Fixture {
 /// T of this call: 3000 s after the Unix epoch, in nanoseconds.
 const THIS_CALL: u64 = 3_000_000_000_000;
 
+/// The files of each remote unit of the fixture.
+const UNIT_FILES: [&str; 4] = [
+    "fingerprint/dep-lib",
+    "out/lib.rlib",
+    "out/gen.rs",
+    "run/stdout",
+];
+
+/// Every file of a unit that this call wrote gets T, also the files that
+/// its build script generated (D-039).
 #[test]
 fn written_units_get_t_kept_units_stay_and_new_units_keep_the_remote_time() {
     let fixture = Fixture::new();
 
     assert_eq!(fixture.sync().expect("sync"), TargetSync::Copied);
 
-    let fingerprint = |unit| fixture.local_file(unit, "fingerprint/dep-lib");
-    let output = |unit| fixture.local_file(unit, "out/lib.rlib");
+    for file in UNIT_FILES {
+        let path = fixture.local_file(BUILT, file);
+        assert_eq!(read(&path), "remote", "{file}");
+        assert_eq!(modified(&path), at(3_000), "{file} of a unit of this call");
+        let new = fixture.local_file(NEW, file);
+        assert_eq!(
+            modified(&new),
+            at(2_000),
+            "{file} of an absent unit keeps the remote time"
+        );
+    }
+    let kept = |file| fixture.local_file(KEPT, file);
+    assert_eq!(read(&kept("fingerprint/dep-lib")), "local");
     assert_eq!(
-        modified(&fingerprint(BUILT)),
-        at(3_000),
-        "written in this call"
-    );
-    assert_eq!(
-        modified(&output(BUILT)),
-        at(2_000),
-        "outputs keep the remote time"
-    );
-    assert_eq!(read(&fingerprint(KEPT)), "local");
-    assert_eq!(
-        read(&output(KEPT)),
+        read(&kept("out/lib.rlib")),
         "local",
         "a kept unit keeps its local output"
     );
-    assert_eq!(modified(&fingerprint(KEPT)), at(1_000));
-    assert_eq!(read(&fingerprint(NEW)), "remote");
-    assert_eq!(
-        modified(&fingerprint(NEW)),
-        at(2_000),
-        "absent units keep the remote time"
-    );
+    assert_eq!(modified(&kept("fingerprint/dep-lib")), at(1_000));
+    assert_eq!(modified(&kept("out/lib.rlib")), at(1_000));
+    assert!(!kept("out/gen.rs").exists(), "nothing of a kept unit syncs");
     assert_eq!(
         fixture.local.synced_through().expect("record"),
         Some(CallTime::from_nanos(THIS_CALL)),
@@ -178,6 +183,109 @@ fn written_units_get_t_kept_units_stay_and_new_units_keep_the_remote_time() {
     assert!(
         is_tagged(&fixture.dir),
         "the sync tags the local target folder"
+    );
+}
+
+/// In the older layout, the outputs of a written unit lie in `deps/`,
+/// `build/`, and `examples/`, named after its hash: they get T with its
+/// fingerprint folder, and the files of another unit keep their time.
+#[test]
+fn every_file_of_a_written_unit_of_the_older_layout_gets_t() {
+    const WRITTEN: &str = "1111111111111111";
+    const OTHER: &str = "2222222222222222";
+    let fixture = Fixture::new();
+    let written = [
+        format!(".fingerprint/gen-{WRITTEN}/lib-gen"),
+        format!(".fingerprint/gen-{WRITTEN}/dep-lib-gen"),
+        format!("deps/libgen-{WRITTEN}.rlib"),
+        format!("deps/gen-{WRITTEN}.d"),
+        format!("build/gen-{WRITTEN}/out/gen.rs"),
+        format!("build/gen-{WRITTEN}/output"),
+        format!("examples/demo-{WRITTEN}"),
+    ];
+    let other = [
+        format!(".fingerprint/dep-{OTHER}/lib-dep"),
+        format!("deps/libdep-{OTHER}.rlib"),
+        format!("deps/libgen-{WRITTEN}0.rlib"),
+    ];
+    for file in written.iter().chain(&other) {
+        write(
+            &fixture.remote.join("debug").join(file),
+            "remote",
+            at(2_000),
+        );
+    }
+    let report = TargetReport::parse(
+        format!(
+            "rsync yes\ntarget target\ncall {THIS_CALL} 1999.5\nprofile debug\n\
+             unit debug/.fingerprint/gen-{WRITTEN} 2000\nend\n"
+        )
+        .as_bytes(),
+    )
+    .expect("report");
+
+    fixture.sync_report(&report).expect("sync");
+
+    let local = |file: &str| fixture.dir.join("debug").join(file);
+    for file in &written {
+        assert_eq!(modified(&local(file)), at(3_000), "{file}");
+    }
+    for file in &other {
+        assert_eq!(modified(&local(file)), at(2_000), "{file}");
+    }
+}
+
+/// After a sync, the client reads the tracked variables of the build-script
+/// runs among the written units and names each variable whose recorded
+/// value differs from its own, also when it is unset on one side (D-046).
+/// The fingerprint of a kept unit is not read.
+#[test]
+fn a_tracked_variable_that_differs_is_named_with_its_package() {
+    let fixture = Fixture::new();
+    let json = |vars: &str| format!(r#"{{"rustc":1,"local":[{vars}]}}"#);
+    write(
+        &fixture
+            .remote
+            .join(BUILT)
+            .join("fingerprint/run-build-script-build-script-build.json"),
+        &json(
+            r#"{"RerunIfEnvChanged":{"var":"SAME","val":"x"}},
+               {"RerunIfEnvChanged":{"var":"OTHER","val":"remote"}},
+               {"RerunIfEnvChanged":{"var":"REMOTE_ONLY","val":"x"}},
+               {"RerunIfEnvChanged":{"var":"LOCAL_ONLY","val":null}}"#,
+        ),
+        at(2_000),
+    );
+    write(
+        &fixture
+            .dir
+            .join(KEPT)
+            .join("fingerprint/run-build-script-build-script-build.json"),
+        &json(r#"{"RerunIfEnvChanged":{"var":"KEPT_ONLY","val":"x"}}"#),
+        at(1_000),
+    );
+    let report = fixture.report("yes");
+    fixture.sync_report(&report).expect("sync");
+
+    let differences = tracked_env_differences(&report, &fixture.local, |var| match var {
+        "SAME" => Some("x".to_owned()),
+        "OTHER" | "LOCAL_ONLY" => Some("local".to_owned()),
+        _ => None,
+    })
+    .expect("readable fingerprints");
+
+    let named: Vec<(&str, &[String])> = differences
+        .iter()
+        .map(|difference| (difference.var(), difference.packages()))
+        .collect();
+    let app = ["app".to_owned()];
+    assert_eq!(
+        named,
+        [
+            ("LOCAL_ONLY", &app[..]),
+            ("OTHER", &app[..]),
+            ("REMOTE_ONLY", &app[..])
+        ]
     );
 }
 

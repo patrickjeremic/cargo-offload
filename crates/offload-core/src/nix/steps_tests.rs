@@ -127,6 +127,6 @@ fn prefix_enters_the_profile_by_its_home_path() {
         .build();
     assert!(script.as_str().contains(
         "\n'nix' 'develop' \"$HOME\"/'root/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' \
-         'cargo' </dev/null 9>&- &\n"
+         'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'cargo' </dev/null 9>&- &\n"
     ));
 }

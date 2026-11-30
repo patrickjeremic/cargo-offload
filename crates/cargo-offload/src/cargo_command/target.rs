@@ -4,6 +4,7 @@
 //! timestamp rule of D-039.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     error::Error,
     ffi::OsString,
     fmt::{self, Display, Formatter},
@@ -15,8 +16,9 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, CargoTarget, ProfileDir, RemoteRsync, TargetReport, TargetReportError, TargetUnit,
-    WorktreeKey, WrittenUnit, copy_rules,
+    BuildScriptEnv, CallTime, CargoTarget, EnvDifference, FingerprintJsonError,
+    HASHED_OUTPUT_FOLDERS, ProfileDir, RemoteRsync, TargetReport, TargetReportError, TargetUnit,
+    WorktreeKey, WrittenUnit, copy_rules, output_name_hashes,
 };
 use rustix::{
     fs::{FlockOperation, flock},
@@ -288,9 +290,9 @@ pub struct TargetTransfer {
 }
 
 /// Copies the remote target folder into the local target folder, as
-/// `report` describes them, and sets the fingerprints of each unit that
-/// remote Cargo wrote since the last finished sync to the local time of its
-/// call (D-039). `call` is the local time of this call; the record keeps it
+/// `report` describes them, and sets every file of each unit that remote
+/// Cargo wrote since the last finished sync to the local time of its call
+/// (D-039). `call` is the local time of this call; the record keeps it
 /// when the sync finished. `transfer` gives the transfer of the target
 /// folder, relative to the work tree.
 ///
@@ -340,12 +342,7 @@ pub fn sync_target(
         &dir,
         &copy_rules(profiles, &kept, report.docs()),
     )?;
-    for written in report.written() {
-        set_fingerprint_times(
-            &dir.join(written.unit().fingerprint_dir()),
-            UNIX_EPOCH + Duration::from_nanos(written.call().as_nanos()),
-        )?;
-    }
+    set_unit_times(&dir, report.written())?;
     local.record_synced(call)?;
     drop(locks);
     Ok(TargetSync::Copied)
@@ -430,20 +427,63 @@ fn copy(transfer: TargetTransfer, target: &Path, rules: &str) -> Result<(), Targ
     written.map_err(TargetSyncError::RsyncSpawn)
 }
 
-/// Sets the modification time of each file in the fingerprint folder `dir`
-/// to `time`.
-fn set_fingerprint_times(dir: &Path, time: SystemTime) -> Result<(), TargetSyncError> {
+/// Sets the modification time of every file of each `written` unit in the
+/// target `dir` to the local time of its call (D-039): Cargo compares the
+/// sources with the dep-info file, and the files that a build script
+/// generated in `OUT_DIR` and `run/stdout` with the dep-info file as well,
+/// so all files of a unit move together. In the older layout, the outputs
+/// of a unit lie in the [`HASHED_OUTPUT_FOLDERS`]; each of them is read
+/// once for each profile folder.
+fn set_unit_times(dir: &Path, written: &[WrittenUnit]) -> Result<(), TargetSyncError> {
+    let mut hashed: BTreeMap<&ProfileDir, HashMap<&str, SystemTime>> = BTreeMap::new();
+    for unit in written {
+        let time = UNIX_EPOCH + Duration::from_nanos(unit.call().as_nanos());
+        set_tree_times(&dir.join(unit.unit().folder()), time)?;
+        if let Some(hash) = unit.unit().output_hash() {
+            hashed
+                .entry(unit.unit().profile())
+                .or_default()
+                .insert(hash, time);
+        }
+    }
+    for (profile, hashes) in hashed {
+        for folder in HASHED_OUTPUT_FOLDERS {
+            let outputs = dir.join(profile.as_str()).join(folder);
+            let names = child_names(&outputs)?;
+            let owned = names.iter().filter_map(|name| {
+                let time = output_name_hashes(name).find_map(|hash| hashes.get(hash))?;
+                Some((name, *time))
+            });
+            for (name, time) in owned {
+                set_tree_times(&outputs.join(name), time)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sets the modification time of the file `root`, or of every file below
+/// the folder `root`, to `time`. It follows no symbolic link, so it never
+/// changes a file outside the target.
+fn set_tree_times(root: &Path, time: SystemTime) -> Result<(), TargetSyncError> {
     let io_error = |path: &Path| {
         let path = path.to_path_buf();
         move |source| TargetSyncError::Io {
-            action: "set the time of a fingerprint",
+            action: "set the time of a unit file",
             path,
             source,
         }
     };
-    for entry in fs::read_dir(dir).map_err(io_error(dir))? {
-        let path = entry.map_err(io_error(dir))?.path();
-        if path.is_file() {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let file_type = fs::symlink_metadata(&path)
+            .map_err(io_error(&path))?
+            .file_type();
+        if file_type.is_dir() {
+            for entry in fs::read_dir(&path).map_err(io_error(&path))? {
+                pending.push(entry.map_err(io_error(&path))?.path());
+            }
+        } else if file_type.is_file() {
             File::open(&path)
                 .and_then(|file| file.set_modified(time))
                 .map_err(io_error(&path))?;
@@ -600,6 +640,77 @@ impl Error for TargetSyncError {
             | Self::RemoteRsyncMissing
             | Self::MbxAdopt(_)
             | Self::Rsync(_) => None,
+        }
+    }
+}
+
+/// The variables that the build scripts of the units that `report` names
+/// as written track, whose value that the remote Cargo recorded differs
+/// from the value that `local_env` gives (D-046). It reads the JSON
+/// fingerprints of the build-script runs among these units in the target
+/// folder of the worktree of `local`, after their sync. A target folder
+/// outside the worktree has nothing to compare.
+pub fn tracked_env_differences(
+    report: &TargetReport,
+    local: &LocalTarget,
+    local_env: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<EnvDifference>, TrackedEnvError> {
+    let CargoTarget::Worktree(folder) = report.target() else {
+        return Ok(Vec::new());
+    };
+    let target = local.worktree.join(folder);
+    let mut env = BuildScriptEnv::default();
+    for written in report.written() {
+        let fingerprints = target.join(written.unit().fingerprint_dir());
+        let read_error = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| TrackedEnvError::Read { path, source }
+        };
+        for entry in fs::read_dir(&fingerprints).map_err(read_error(&fingerprints))? {
+            let name = entry.map_err(read_error(&fingerprints))?.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !BuildScriptEnv::is_fingerprint_file(name) {
+                continue;
+            }
+            let path = fingerprints.join(name);
+            let json = fs::read_to_string(&path).map_err(read_error(&path))?;
+            env.add_fingerprint(written.unit(), &json)
+                .map_err(|source| TrackedEnvError::Fingerprint { path, source })?;
+        }
+    }
+    Ok(env.differences(local_env))
+}
+
+/// A synced fingerprint that the comparison of the tracked environment
+/// cannot read. The comparison only warns, so the sync stays valid.
+#[derive(Debug)]
+pub enum TrackedEnvError {
+    /// The fingerprint folder or file cannot be read.
+    Read { path: PathBuf, source: io::Error },
+    /// The file is not a fingerprint in the shape of Cargo's.
+    Fingerprint {
+        path: PathBuf,
+        source: FingerprintJsonError,
+    },
+}
+
+impl Display for TrackedEnvError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, .. } | Self::Fingerprint { path, .. } => {
+                write!(f, "cannot read {}", path.display())
+            }
+        }
+    }
+}
+
+impl Error for TrackedEnvError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Fingerprint { source, .. } => Some(source),
         }
     }
 }

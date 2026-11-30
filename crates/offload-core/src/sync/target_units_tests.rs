@@ -65,6 +65,31 @@ fn units_of_both_layouts_name_their_fingerprint_folder() {
     }
 }
 
+/// The names of the older layout that belong to a unit are the names that
+/// the rsync patterns `*-<hash>` and `*-<hash>.*` of its exclude rules
+/// match.
+#[test]
+fn output_names_carry_the_hash_of_their_unit() {
+    for (name, belongs) in [
+        (format!("libanyhow-{HASH}.rlib"), true),
+        (format!("anyhow-{HASH}.d"), true),
+        (format!("anyhow-{HASH}"), true),
+        (format!("build_script_build-{HASH}"), true),
+        (format!("app-{HASH}.app.1a2b3c-cgu.0.rcgu.o"), true),
+        (format!("app-{HASH}.long-type-123.txt"), true),
+        (format!("app-{HASH}0"), false),
+        (format!("app-{HASH}-x"), false),
+        (format!("app{HASH}"), false),
+        (format!("libanyhow-{HASH}x.rlib"), false),
+    ] {
+        assert_eq!(
+            output_name_hashes(&name).any(|hash| hash == HASH),
+            belongs,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn invalid_unit_folders_are_rejected() {
     for invalid in [
