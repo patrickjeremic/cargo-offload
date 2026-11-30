@@ -46,6 +46,7 @@ Then it runs `git ls-files`, `git add -A` without the Cargo target folders, `git
 - The snapshot turns the Git LFS filter off, so the remote host receives the file content and not the LFS pointers.
 - `GIT_ALTERNATE_OBJECT_DIRECTORIES` separates its entries with `:`. A path with `:` goes in C-style double quotes, which git removes.
 - `git commit-tree` runs with `--no-gpg-sign`, the fixed author and committer `cargo-offload`, and the fixed time `@0 +0000`. The snapshot ID then depends only on the tree. An unchanged tree gives the same snapshot, and the identity of the user never reaches the remote host.
+- The snapshot carries the local file times, in nanoseconds, so the remote work tree has the same times as the local one (D-043). It takes the time of each regular file that is new since the last snapshot (untracked in the tool index) or whose file status differs from the tool index (`git diff-files --name-only`, which reads no content), or of every listed file when the remote host needs all times. The client reads each time with `lstat` before `git add` reads the content, so a file that changes in between reaches the remote host with its new content and an older time; the local file is then newer, and local Cargo builds again instead of taking the old build as fresh. The times reach the remote host in the script of the call; the remote script sets them after the checkout. See [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host).
 
 Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. The user object store kept 26 files before and after, and `git status` stayed clean.
 
@@ -75,7 +76,7 @@ Both reduced packs applied correctly into the shared bare repository on `hetzner
 
 The remote host keeps one bare repository for each repository, `repos/<repository key>/repo.git`. Each worktree has its own work tree, index, and ref. See [Remote layout](architecture.md#remote-layout).
 
-The remote script indexes the pack into the shared `repo.git` and updates `refs/offload/<worktree key>`. Then it runs `git read-tree --reset -u <snapshot>` with `GIT_INDEX_FILE` set to the index of that worktree and `GIT_WORK_TREE` set to its work tree.
+The remote script indexes the pack into the shared `repo.git` and updates `refs/offload/<worktree key>`. Then it runs `git read-tree --reset -u <snapshot>` with `GIT_INDEX_FILE` set to the index of that worktree, `ws/<worktree key>/git/index`, and `GIT_WORK_TREE` set to its work tree. It writes the `.git` file of the work tree and sets the local file times that the call carries (see [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host)).
 
 - `read-tree --reset -u` writes only the files with changed content. Unchanged files keep their file times and inodes, so Cargo does not rebuild them.
 - It deletes the files that the snapshot removed and restores tracked files that changed on the remote host. Untracked files, for example `target/`, stay.

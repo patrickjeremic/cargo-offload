@@ -141,7 +141,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 10
   Parallel: no - changes the target sync that the next slices extend.
 
-- [ ] Slice 10d: The remote host works in the local file times
+- [x] Slice 10d: The remote host works in the local file times
   Goal: Units whose fingerprint holds the newest source file time (doc units, build-script runs without `rerun-if` lines) stay `Fresh` locally after a sync (D-043).
   Acceptance: The snapshot carries the local file times in nanoseconds for each new or changed file; the client reads the time before the content, so a race can only cause a rebuild. The remote work tree gets these times. It has a `.git` file that points to a per-worktree git folder with the tool index, so remote Cargo lists the package files as local Cargo does, ties included. After the remote Cargo call, and for an interrupted call at the start of the next one, all files of the units that a call wrote get T on the remote host too, through the call markers. The docs describe that build scripts that call git see the helper commit.
   Verification: Tests of the time transfer and of the `.git` file. A manual run on `hetzner`: a scratch project with a `build.rs` without `rerun-if` lines, and `cargo doc`, stays `Fresh` locally; an edit made during an earlier remote build is not missed by the remote Cargo; the dlint repository stays `Fresh` locally after `cargo offload build --release -p dlint`.

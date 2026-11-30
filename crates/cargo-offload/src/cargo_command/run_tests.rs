@@ -249,15 +249,13 @@ exec "$@"
         //
         // A build logs the derivation hash of its dev shell, its folder, and
         // its arguments. With `block-<hash>`, it blocks until a signal ends
-        // it. The remote clock is a fixed timeline, so no file time depends
-        // on the clock: call n starts at 2100-01-01 00:n:00, which the fake
-        // gives the marker of the call (the newest call time), and writes
-        // each unit of the control file `units` (`<unit folder> <content>`
-        // per line) in the build-dir layout of the target folder at 00:n:30.
+        // it. It writes each unit of the control file `units` (`<unit
+        // folder> <content>` per line) in the build-dir layout of the target
+        // folder. The script maps the units to calls by the change time of
+        // their files, which the clock gives in the order of the writes, and
+        // gives every unit file the local time of its call.
         let target = self.remote_src().join("target");
         let target = path_str(&target);
-        let calls = self.remote_calls();
-        let calls = path_str(&calls);
         executable(
             &rbin.join("cargo"),
             &format!(
@@ -279,8 +277,6 @@ if [ -e '{ctl}'/block-"$h" ]; then
   printf 'blocked\n' >'{events}'
   read -r _ <'{never}'
 fi
-n=$(printf %02d "$(grep -c '^cargo ' '{log}')")
-touch -t "2100010100$n.00" '{calls}'/"$(ls '{calls}' | tail -n 1)"
 if [ -f '{ctl}'/units ]; then
   while read -r unit content; do
     [ -n "$unit" ] || continue
@@ -289,7 +285,6 @@ if [ -f '{ctl}'/units ]; then
     : >"$t/$p"/.cargo-lock
     echo "$content" >"$t/$unit"/fingerprint/dep-lib-app
     echo "$content" >"$t/$unit"/out/libapp.rlib
-    touch -t "2100010100$n.30" "$t/$unit"/fingerprint/dep-lib-app "$t/$unit"/out/libapp.rlib
   done <'{ctl}'/units
 fi
 printf 'ran %s\n' "$*"

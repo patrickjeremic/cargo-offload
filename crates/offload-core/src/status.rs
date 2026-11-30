@@ -50,12 +50,20 @@ pub enum Repair {
     StaleTree,
     /// The dev shell derivation is missing on the remote host.
     StaleEnv,
+    /// The remote work tree has not had the local file times of all its
+    /// files yet, and the call carries only the changed ones (D-043).
+    StaleTimes,
     /// Plain mode and no `rustup` on the remote host.
     MissingRustup,
 }
 
 impl Repair {
-    const ALL: [Self; 3] = [Self::StaleTree, Self::StaleEnv, Self::MissingRustup];
+    const ALL: [Self; 4] = [
+        Self::StaleTree,
+        Self::StaleEnv,
+        Self::StaleTimes,
+        Self::MissingRustup,
+    ];
 
     /// The status line of the repair, without the newline.
     #[must_use]
@@ -63,6 +71,7 @@ impl Repair {
         match self {
             Self::StaleTree => "cargo-offload stale tree",
             Self::StaleEnv => "cargo-offload stale env",
+            Self::StaleTimes => "cargo-offload stale times",
             Self::MissingRustup => "cargo-offload missing rustup",
         }
     }

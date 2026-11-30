@@ -11,8 +11,9 @@ use std::{
 
 use super::{
     call_times::{CallMarker, CallTime, RemoteTime, WrittenUnit, unit_call_times},
+    file_times::touch_stamp,
     target_args::TargetArgs,
-    target_units::{DocFolder, ProfileDir, TargetUnit},
+    target_units::{DocFolder, ProfileDir, TargetUnit, push_report_units, push_settle_function},
 };
 use crate::{PathMethod, ScriptCommand, ShellWord};
 
@@ -115,11 +116,20 @@ impl TargetReportStep {
             .args(command.words().iter().cloned())
     }
 
-    /// Removes the markers of the calls whose sync finished, then creates
-    /// the marker of this call in `$ws/calls/` as a new file, so its file
-    /// time is the remote start of this call. Without `--target-dir`, it
-    /// then opens descriptor 4 on `$ws/metadata` for [`metadata_wrapper`].
-    /// It runs before Cargo starts.
+    /// Removes the markers of the calls whose sync finished, creates the
+    /// marker of this call in `$ws/calls/` as a new file, so its file time
+    /// is the remote start of this call, and then gives the units of each
+    /// earlier call that ended before it could (an interrupted call) their
+    /// T. The marker holds T in the form of `touch -d`. Without
+    /// `--target-dir`, it then opens descriptor 4 on `$ws/metadata` for
+    /// [`metadata_wrapper`]. It runs before Cargo starts.
+    ///
+    /// `$ws/settled` lists the calls whose units have their T, and
+    /// `$ws/target` names the target folder of the last report. The earlier
+    /// calls get their units from the newest to the oldest, so the units of
+    /// a newer call are recorded before an older call looks for its units
+    /// (see [`push_settle_function`]). The records, not the order of the
+    /// clock, keep these units out of this call.
     pub(crate) fn push_call_start(&self, text: &mut String) {
         // `calls`, because the script keeps the process ID of Cargo in `c`.
         text.push_str("calls=\"$ws/calls\"\nmkdir -p -- \"$calls\"\n");
@@ -133,15 +143,34 @@ impl TargetReportStep {
             text.push_str(&synced.to_string());
             text.push_str(" ]; then rm -f -- \"$f\"; fi\ndone\n");
         }
+        text.push_str(
+            "if [ -f \"$ws/settled\" ]; then\n  \
+             while read -r n; do if [ -f \"$calls/$n\" ]; then printf '%s\\n' \"$n\"; fi; done \
+             <\"$ws/settled\" >\"$ws/settled.new\"\n  \
+             mv -f -- \"$ws/settled.new\" \"$ws/settled\"\n\
+             fi\n",
+        );
+        push_settle_function(text);
         let call = self.call.to_string();
         push_words(
             text,
             &[
                 "rm -f -- \"$calls/",
                 &call,
-                "\"\n: >\"$calls/",
+                "\"\nprintf '%s\\n' ",
+                &touch_stamp(self.call.as_nanos()),
+                " >\"$calls/",
                 &call,
-                "\"\n",
+                "\"\nif st=$(cat -- \"$ws/target\" 2>/dev/null) && [ -d \"$st\" ]; then\n  \
+                 for l in $(ls -t -- \"$calls\"); do\n    \
+                 if [ \"$l\" != ",
+                &call,
+                " ] && ! grep -qx -- \"$l\" \"$ws/settled\" 2>/dev/null; then\n      \
+                 settle_units \"$l\" \"$st\"\n      \
+                 printf '%s\\n' \"$l\" >>\"$ws/settled\"\n    \
+                 fi\n  \
+                 done\n\
+                 fi\n",
             ],
         );
         if self.args.target_dir().is_none() {
@@ -153,11 +182,18 @@ impl TargetReportStep {
     /// target folder that `--target-dir` or `cargo metadata` named, each
     /// call marker with its file time, each profile folder of the target
     /// folder (a folder one or two levels below it that holds Cargo's
-    /// `.cargo-lock`), and each fingerprint file newer than the oldest call
-    /// marker, in both layouts, as its unit folder and its file time, marked
-    /// `doc` for a doc unit. `end` closes the report, so the client can tell
-    /// a complete report from a cut one. A failure here does not change the
-    /// exit code of the script.
+    /// `.cargo-lock`), and the units since the oldest call marker (see
+    /// [`push_report_units`]): a unit that the script gave the T of a call
+    /// as `settled <unit> <T>`, any other unit with one line for each
+    /// fingerprint file whose ctime is not before the oldest marker, as its
+    /// unit folder and its ctime, marked `doc` for a doc unit. `end` closes
+    /// the report, so the client can tell a complete report from a cut one.
+    /// A failure here does not change the exit code of the script.
+    ///
+    /// Before the listing, the units of this call get its T on the remote
+    /// host as well, so the next remote Cargo sees an edit made during this
+    /// build as newer than its unit (D-043). The script then adds this call
+    /// to `$ws/settled` and records the target folder in `$ws/target`.
     ///
     /// Cargo names its folder as it sees it: in the namespace below the
     /// local worktree `namespace_worktree`, else below the remote work
@@ -201,7 +237,22 @@ impl TargetReportStep {
             }
         }
         text.push_str(REPORT_TARGET);
-        text.push_str(REPORT_UNITS);
+        let call = self.call.to_string();
+        push_words(
+            text,
+            &[
+                "if [ -n \"$t\" ]; then\n  \
+                 printf '%s\\n' \"$t\" >\"$ws/target\"\n  \
+                 if settle_units ",
+                &call,
+                " \"$t\"; then printf '%s\\n' ",
+                &call,
+                " >>\"$ws/settled\"; fi\nfi\n",
+                REPORT_UNITS_HEAD,
+            ],
+        );
+        push_report_units(text);
+        text.push_str(REPORT_UNITS_TAIL);
     }
 }
 
@@ -251,35 +302,23 @@ fi
 rm -f -- "$ws/metadata"
 "#;
 
-/// The call markers, the profile folders of `$t`, and the fingerprint
-/// files newer than the oldest marker. `ls -tr` sorts the markers by file
-/// time, oldest first. `find -printf` gives the file times with their
-/// fraction; `sed` keeps the fingerprint files and prints their unit
-/// folder. A fingerprint file whose name starts with `doc-` marks a doc
-/// unit: Cargo names the files of a unit `<flavor><kind>-<target>` with
-/// the flavor `doc-` for `cargo doc`, in both layouts
-/// (`CompilationFiles::fingerprint_file_path` in Cargo 1.97, seen with
-/// Cargo 1.97 as `debug/.fingerprint/dl-<hash>/doc-lib-dl` and with Cargo
-/// 1.100 as `debug/build/dl/<hash>/fingerprint/doc-lib-dl`). The doc
-/// expression runs first; its output no longer holds the fingerprint file,
-/// so the unit expression after it cannot match it again.
-const REPORT_UNITS: &str = r#"find "$calls" -mindepth 1 -maxdepth 1 -type f -printf 'call %f %T@\n'
+/// The call markers, then each profile folder of `$t` with its units since
+/// the oldest marker, whose file time is `om`. `ls -tr` sorts the markers
+/// by file time, oldest first. [`push_report_units`] prints the units of
+/// each profile folder.
+const REPORT_UNITS_HEAD: &str = r#"find "$calls" -mindepth 1 -maxdepth 1 -type f -printf 'call %f %T@\n'
 o=$(ls -tr -- "$calls" | head -n 1)
 if [ -n "$t" ]; then
+  om=$(find "$calls/$o" -prune -printf '%T@')
   for f in "$t"/*/.cargo-lock "$t"/*/*/.cargo-lock; do
     [ -f "$f" ] || continue
     p=${f%/.cargo-lock}
     p=${p#"$t"/}
     printf 'profile %s\n' "$p"
-    (cd -- "$t" && find "$p/build" "$p/.fingerprint" -mindepth 2 -maxdepth 4 -type f -newer "$calls/$o" -printf '%p %T@\n' 2>/dev/null) |
-      sed -n -e 's|^\(.*/build/[^/]*/[^/]*\)/fingerprint/doc-[^/ ]* \([0-9.]*\)$|doc \1 \2|p' \
-        -e 's|^\(.*/build/[^/]*/[^/]*\)/fingerprint/[^/ ]* \([0-9.]*\)$|unit \1 \2|p' \
-        -e 's|^\(.*/\.fingerprint/[^/]*\)/doc-[^/ ]* \([0-9.]*\)$|doc \1 \2|p' \
-        -e 's|^\(.*/\.fingerprint/[^/]*\)/[^/ ]* \([0-9.]*\)$|unit \1 \2|p'
-  done
-fi
-echo end
 "#;
+
+/// The end of the listing.
+const REPORT_UNITS_TAIL: &str = "  done\nfi\necho end\n";
 
 /// Whether the remote host has rsync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,12 +415,15 @@ impl TargetReport {
             Some("rsync no") => RemoteRsync::Missing,
             other => return Err(TargetReportError::line(other.unwrap_or(""))),
         };
+
         let mut target = None;
         let mut metadata_error = String::new();
         let mut markers = Vec::new();
         let mut profiles = Vec::new();
         let mut fingerprints = Vec::new();
+        let mut settled = Vec::new();
         let mut doc_units = Vec::new();
+
         for line in lines {
             let invalid = || TargetReportError::line(line);
             let (kind, rest) = line.split_once(' ').ok_or_else(invalid)?;
@@ -424,10 +466,26 @@ impl TargetReport {
                     }
                     fingerprints.push((unit, time));
                 }
+                "settled" | "settled-doc" => {
+                    let (unit, call) = rest.split_once(' ').ok_or_else(invalid)?;
+                    let unit = TargetUnit::parse(unit).ok_or_else(invalid)?;
+                    let call = CallTime::parse(call).ok_or_else(invalid)?;
+                    let known = markers.iter().any(|marker| marker.call() == call);
+                    if !known || !profiles.contains(unit.profile()) {
+                        return Err(invalid());
+                    }
+                    if kind == "settled-doc" {
+                        doc_units.push(unit.clone());
+                    }
+                    settled.push(WrittenUnit::new(unit, call));
+                }
                 _ => return Err(invalid()),
             }
         }
-        let written = unit_call_times(&markers, &fingerprints);
+
+        let mut written = unit_call_times(&markers, &fingerprints);
+        written.extend(settled);
+        written.sort_by(|a, b| a.unit().cmp(b.unit()));
         let docs = if written
             .iter()
             .any(|written| doc_units.contains(written.unit()))

@@ -12,13 +12,16 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     str,
 };
 
-use offload_core::{CommitId, CommitIdError, SyncPlan};
+use offload_core::{CommitId, CommitIdError, FileTimes, SyncPlan, TimeScope};
 
 use crate::{cli::Host, sync::confirmed::ConfirmedSnapshots};
 
@@ -160,7 +163,15 @@ impl Repository {
     /// hashing, and a file of them in the tool index leaves it.
     /// `known_targets` are the folders, relative to the worktree, that the
     /// client knows as target folders (D-040).
-    pub fn snapshot(&self, known_targets: &[PathBuf]) -> Result<CommitId, SnapshotError> {
+    ///
+    /// The snapshot carries the local times of the files of `scope`
+    /// (D-043), read before `git add` reads their content (see
+    /// `file_times`).
+    pub fn snapshot(
+        &self,
+        known_targets: &[PathBuf],
+        scope: TimeScope,
+    ) -> Result<Snapshot, SnapshotError> {
         for dir in [self.tool_objects(), self.git_dir.join(TOOL_DIR)] {
             fs::create_dir_all(&dir).map_err(|source| SnapshotError::Io {
                 action: "create the snapshot folder",
@@ -181,6 +192,7 @@ impl Repository {
         let listing = run(Step::ListFiles, list, None)?;
         let listed = listed_files(&listing)?;
         let folders = self.target_folders(&listed, known_targets);
+        let times = self.file_times(&listed, &folders, scope)?;
         // A folder with an untracked file is no ignored folder, and only
         // such a folder needs an exclusion: `git add` refuses a pathspec
         // that names an ignored path, also an excluding one.
@@ -229,7 +241,75 @@ impl Repository {
                 "cargo-offload snapshot",
             ])
             .arg(tree.as_str());
-        object_id(Step::CommitTree, &run(Step::CommitTree, commit_tree, None)?)
+        let commit = object_id(Step::CommitTree, &run(Step::CommitTree, commit_tree, None)?)?;
+        Ok(Snapshot { commit, times })
+    }
+
+    /// The local times of the files of `scope` in `listed`, outside the
+    /// target `folders`: the time of each regular file, in nanoseconds.
+    ///
+    /// The client reads each time before `git add` reads the content, so a
+    /// file that changes in between carries an older time than its content.
+    /// Local Cargo then sees the local file as newer than the remote one and
+    /// builds again; it never takes an old remote build of new content as
+    /// fresh.
+    ///
+    /// - [`TimeScope::All`]: every listed file.
+    /// - [`TimeScope::Changed`]: the files that are new since the last
+    ///   snapshot (untracked in the tool index), and the files whose file
+    ///   status differs from the tool index, as `git diff-files` reports
+    ///   them without reading their content. The remote work tree has the
+    ///   times of all other files from earlier snapshots.
+    ///
+    /// A file that is no regular file, a time before the Unix epoch, and a
+    /// path that the script cannot carry give no time; that file keeps the
+    /// time of its remote checkout, which only makes local Cargo build
+    /// again.
+    fn file_times(
+        &self,
+        listed: &[ListedFile<'_>],
+        folders: &[PathBuf],
+        scope: TimeScope,
+    ) -> Result<FileTimes, SnapshotError> {
+        let changed = match scope {
+            TimeScope::All => Vec::new(),
+            TimeScope::Changed => {
+                let mut diff = self.tool_git();
+                diff.args(["diff-files", "-z", "--name-only"]);
+                run(Step::ChangedFiles, diff, None)?
+            }
+        };
+        let listed = listed.iter().filter(|file| match scope {
+            TimeScope::All => true,
+            TimeScope::Changed => !file.indexed(),
+        });
+        let paths = listed.map(ListedFile::path).chain(
+            changed
+                .split(|&byte| byte == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| Path::new(OsStr::from_bytes(name))),
+        );
+        let mut times = FileTimes::new(scope);
+        for path in paths {
+            // The script carries UTF-8 paths only; any other path keeps
+            // the time of its remote checkout.
+            if path.to_str().is_none() || folders.iter().any(|folder| path.starts_with(folder)) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(self.worktree.join(path)) else {
+                continue;
+            };
+            let nanos = u64::try_from(metadata.mtime())
+                .ok()
+                .and_then(|secs| secs.checked_mul(1_000_000_000))
+                .and_then(|nanos| nanos.checked_add(u64::try_from(metadata.mtime_nsec()).ok()?));
+            if let (true, Some(nanos)) = (metadata.file_type().is_file(), nanos) {
+                times
+                    .insert(path.as_os_str(), nanos)
+                    .expect("a UTF-8 path from git holds no NUL byte");
+            }
+        }
+        Ok(times)
     }
 
     /// The pack of `plan`, or `None` when the plan
@@ -299,6 +379,7 @@ impl Repository {
             Step::WriteTree | Step::Helper | Step::Pack => true,
             Step::Discover
             | Step::ListFiles
+            | Step::ChangedFiles
             | Step::Add
             | Step::Unstage
             | Step::CommitTree
@@ -434,6 +515,13 @@ fn holds_profile(dir: &Path) -> bool {
                 .iter()
                 .any(|grandchild| grandchild.join(PROFILE_LOCK).is_file())
     })
+}
+
+/// A snapshot commit and the local times of its files.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub commit: CommitId,
+    pub times: FileTimes,
 }
 
 /// One file of `git ls-files -z -t -s --cached --others`.
@@ -575,6 +663,7 @@ fn object_id(step: Step, output: &[u8]) -> Result<CommitId, SnapshotError> {
 pub enum Step {
     Discover,
     ListFiles,
+    ChangedFiles,
     Add,
     Unstage,
     WriteTree,
@@ -589,6 +678,7 @@ impl Step {
         match self {
             Self::Discover => "find the git folders (git rev-parse)",
             Self::ListFiles => "list the files of the working tree (git ls-files)",
+            Self::ChangedFiles => "list the changed files (git diff-files)",
             Self::Add => "hash the working tree (git add -A)",
             Self::Unstage => "drop the target folders from the snapshot index (git rm --cached)",
             Self::WriteTree => "write the snapshot tree (git write-tree)",

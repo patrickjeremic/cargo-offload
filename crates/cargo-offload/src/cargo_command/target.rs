@@ -400,14 +400,21 @@ fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
     Ok(names)
 }
 
-/// Runs the transfer: `rsync -a -H -z` with the filter `rules` on standard
-/// input, from the remote target into `target`.
+/// Runs the transfer: `rsync -a -H -z --modify-window=-1` with the filter
+/// `rules` on standard input, from the remote target into `target`.
+///
+/// rsync skips a file whose size and time match the local one, and by
+/// default it compares whole seconds only. The remote units carry the T of
+/// their call (D-043), so a unit that two calls within one second wrote
+/// would look unchanged, and a rebuilt output of the same size would keep
+/// its old local content under the new time. `--modify-window=-1` compares
+/// the nanoseconds too (rsync 3.1.3 or later on the receiving side).
 fn copy(transfer: TargetTransfer, target: &Path, rules: &str) -> Result<(), TargetSyncError> {
     let TargetTransfer { mut rsync, source } = transfer;
     let mut destination = target.as_os_str().to_owned();
     destination.push("/");
     let mut child = rsync
-        .args(["-a", "-H", "-z", "--filter=. -"])
+        .args(["-a", "-H", "-z", "--modify-window=-1", "--filter=. -"])
         .arg(source)
         .arg(destination)
         .stdin(Stdio::piped())

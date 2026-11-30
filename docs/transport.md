@@ -146,6 +146,7 @@ The first line of standard output is a status line from the script:
 | `cargo-offload stale tree` | The confirmed snapshot is missing | Send a full pack, repeat once |
 | `cargo-offload missing rustup` | Plain mode and no `rustup` on the remote host | Ask `[y/N]` (D-012). On yes, repeat once with the install step |
 | `cargo-offload stale env` | The dev shell derivation is missing | Print one line that names the host, `nix copy --derivation`, repeat once |
+| `cargo-offload stale times` | The work tree never had the local times of all files, and the call carries only the changed ones (D-043) | Snapshot again with the times of all files, repeat once |
 
 `<reason>` is the word of the failed namespace step from [Same paths](target-sync.md#same-paths). The plain `ready` line stays valid for scripts without the same paths; the script of a Cargo command always reports a method, and the client treats a plain `ready` there as a protocol error. The client parses the line into typed values and never parses Cargo's output.
 
@@ -170,13 +171,15 @@ The report starts with a marker line: an ASCII record separator (byte 0x1e), `ca
 | `metadata-error <line>` | Without a folder: one line of the output of `cargo metadata`, which holds its error |
 | `call <T> <time>` | A call marker: the local time T of its call, and its remote file time from `find -printf '%T@'` |
 | `profile <folder>` | A profile folder of the remote target folder: a folder one or two levels below it that holds `.cargo-lock` |
-| `unit <folder> <time>` | A fingerprint file newer than the oldest call marker, as its unit folder (`<profile>/build/<package>/<hash>` or `<profile>/.fingerprint/<name>-<hash>`) and its remote file time. A unit has one line for each such file. |
+| `unit <folder> <time>` | A fingerprint file of a unit without a valid record, whose change time (ctime) is not before the oldest call marker, as its unit folder (`<profile>/build/<package>/<hash>` or `<profile>/.fingerprint/<name>-<hash>`) and its ctime from `find -printf '%C@'`. A unit has one line for each such file. The ctime, because the script sets the modification time of the units to T (see [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host)). |
 | `doc <folder> <time>` | As `unit`, for a fingerprint file whose name starts with `doc-`, which marks a doc unit (see [What syncs](target-sync.md#what-syncs)) |
+| `settled <folder> <T>` | A unit that the script gave the T of a call and recorded, whose fingerprint files still hold that T and that changed since the oldest call marker: it belongs to the call `<T>`, which has a marker in the report |
+| `settled-doc <folder> <T>` | As `settled`, for a doc unit |
 | `end` | The report is complete |
 
 - The client passes the output of Cargo through as before and holds back only bytes at the end of a chunk that can be the start of the marker. Everything from the marker on stays out of the output.
 - A Cargo call that finished without a complete report fails the sync. A call that ends with `ssh` exit code 255 is a lost connection, and the client does not read the report.
-- `find -newer` and the mapping compare remote file times only, so the remote clock does not matter.
+- The script compares the ctimes with the file times of the markers as text, with `awk`, so the remote clock does not matter.
 - The script takes the folder from the `target_directory` right after `"resolve":null`, the key that Cargo writes before it at the top level, so a key of the same name in user metadata cannot match. A folder in the work tree whose path holds a `\` or a `"`, which the JSON escapes, fails the sync. With `--target-dir`, the script takes the folder of that option and runs no `cargo metadata`.
 - The markers and the listing run in the script shell, outside the namespace, so both use the same folders of the remote host. Only `cargo metadata` runs in the environment of the command.
 
@@ -287,7 +290,7 @@ The second call starts only after the first one ended; it needs the report of th
 
 Measured on `hetzner` on 2026-11-27, ping 13.5 ms: one call over the shared connection takes about 68 ms. A target sync without changes of a 37-unit project takes about 290 ms with the timestamp rule of [Timestamps](target-sync.md#timestamps).
 
-A repair (`stale tree` or `stale env`) adds one call. It occurs after a wipe, on a new host, or after a change of the dev shell.
+A repair (`stale tree`, `stale env`, or `stale times`) adds one call. It occurs after a wipe, on a new host, after a change of the dev shell, or once for a workspace from before the local file times.
 
 ## Limits
 

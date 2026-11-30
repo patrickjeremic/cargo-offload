@@ -41,9 +41,9 @@ pub use ssh_options::{
 pub use status::{Repair, Status, StatusError};
 pub use sync::{
     BuildScriptEnv, CallMarker, CallTime, CargoTarget, CommitId, CommitIdError, DocFolder,
-    EnvDifference, FingerprintJsonError, HASHED_OUTPUT_FOLDERS, MARKER_NONCE_LEN, ProfileDir,
-    RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs, TargetReport,
-    TargetReportError, TargetReportStep, TargetUnit, WrittenUnit, copy_rules, output_name_hashes,
-    unit_call_times,
+    EnvDifference, FileTimes, FingerprintJsonError, HASHED_OUTPUT_FOLDERS, MARKER_NONCE_LEN,
+    ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs,
+    TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit,
+    copy_rules, output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};

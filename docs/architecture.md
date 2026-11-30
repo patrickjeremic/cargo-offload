@@ -90,9 +90,14 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     repo.git/               bare repository: snapshot objects of all worktrees
     lock                    held by pruning; syncs take it shared
   ws/<worktree key>/
-    index                   git index of this work tree
+    git/                    git folder of the work tree: index, HEAD at the snapshot, objects of repo.git through alternates (D-043)
     src/                    work tree; Cargo runs here
+      .git                  file that names git/ (D-043)
       target/               plain target folder, never an mbx-managed target (D-045)
+    calls/                  call markers of the calls since the last finished sync (D-039)
+    settled, settled-units  calls whose units have their T, and each such unit with its T (D-043)
+    target                  target folder of the last report (D-043)
+    version                 the work tree has had the local times of all files (D-043)
     env -> ../../envs/<derivation hash>/profile
     lock                    serializes calls on this worktree
     root/                   empty mount point of the namespace root (D-026)

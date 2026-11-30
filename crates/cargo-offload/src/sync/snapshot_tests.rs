@@ -4,17 +4,19 @@
 
 use std::{
     collections::BTreeMap,
+    env,
     fs::{self, Metadata},
     os::unix::{
         fs::{MetadataExt, symlink},
         process::CommandExt,
     },
     thread,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, RemoteScript, Repair, RepositoryKey, ScriptCommand, ShellWord,
-    SourceSync, WorktreeKey,
+    BOOTSTRAP_COMMAND, ClientId, FileTimes, RemoteScript, Repair, RepositoryKey, ScriptCommand,
+    ShellWord, SourceSync, TimeScope, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -66,6 +68,13 @@ fn user_repo(dir: &Path, files: &[(&str, &str)]) {
 
 fn open(dir: &Path) -> Repository {
     Repository::discover_with(dir, isolated_git).expect("discover")
+}
+
+/// The commit of a snapshot of `repo` with the times of all files.
+fn commit(repo: &Repository, known_targets: &[PathBuf]) -> CommitId {
+    repo.snapshot(known_targets, TimeScope::All)
+        .expect("snapshot")
+        .commit
 }
 
 fn host() -> Host {
@@ -139,7 +148,7 @@ fn snapshot_leaves_the_user_repository_unchanged() {
     let before = user_state(&dir);
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&repo, &[]);
 
     assert_eq!(
         user_state(&dir),
@@ -156,7 +165,7 @@ fn snapshot_leaves_the_user_repository_unchanged() {
         "unstaged 2\n"
     );
     assert_eq!(
-        repo.snapshot(&[]).expect("second snapshot"),
+        commit(&repo, &[]),
         snapshot,
         "an unchanged tree gives the same snapshot"
     );
@@ -173,7 +182,7 @@ fn snapshot_takes_the_content_and_not_the_lfs_pointer() {
     write(&dir, "data.bin", "content\n");
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&repo, &[]);
     assert_eq!(snapshot_file(&repo, &snapshot, "data.bin"), "content\n");
 }
 
@@ -203,15 +212,27 @@ impl Remote {
             .join("src")
     }
 
-    /// One call: the sync of `plan`, then `true` as the command.
+    /// One call: the sync of `plan` without file times, then `true` as the
+    /// command.
     fn call(&self, repo: &Repository, plan: &SyncPlan) -> (RunOutcome, Option<Vec<u8>>) {
+        self.call_with(repo, plan, &FileTimes::new(TimeScope::All))
+    }
+
+    /// One call: the sync of `plan` with `times`, then `true` as the
+    /// command.
+    fn call_with(
+        &self,
+        repo: &Repository,
+        plan: &SyncPlan,
+        times: &FileTimes,
+    ) -> (RunOutcome, Option<Vec<u8>>) {
         let repository =
             RepositoryKey::new(CLIENT, repo.common_git_dir()).expect("absolute git dir");
         let worktree = WorktreeKey::new(CLIENT, repo.worktree()).expect("absolute worktree");
         let sync = SourceSync::new(self.root(), &repository, &worktree).expect("no NUL byte");
         let command = ScriptCommand::new(ShellWord::quote("true").expect("no NUL byte"));
         let builder = RemoteScript::builder(sync.workspace(), sync.work_dir(), command);
-        let script = sync.apply_to(builder, plan).build();
+        let script = sync.apply_to(builder, plan, times).build();
         let pack = repo.pack(plan).expect("pack");
 
         let mut transport = Command::new("sh");
@@ -230,24 +251,53 @@ impl Remote {
         (outcome, pack)
     }
 
-    /// A sync as the client does it: assume the confirmed snapshots; on
-    /// `stale tree` forget them and send a full pack once; record the
-    /// snapshot after `ready`. Returns the bytes of the pack that applied.
-    fn sync(&self, repo: &Repository) -> Option<usize> {
+    /// A sync as the client does it: assume the confirmed snapshots and
+    /// send the times of the changed files, or of all files when the host
+    /// confirmed no snapshot of the worktree; on `stale tree` forget the
+    /// confirmed snapshots and send a full pack once; on `stale times`
+    /// send the times of all files once; record the snapshot after
+    /// `ready`. Returns the bytes of the pack that applied, and the repair
+    /// that the first call asked for.
+    fn sync_repaired(&self, repo: &Repository) -> (Option<usize>, Option<Repair>) {
         let confirmed = repo.confirmed(&host());
-        let snapshot = repo.snapshot(&[]).expect("snapshot");
-        let plan = SyncPlan::new(snapshot.clone(), confirmed.load().expect("load"));
-        let (outcome, pack) = match self.call(repo, &plan) {
-            (RunOutcome::Repair(Repair::StaleTree), _) => {
+        let worktree = WorktreeKey::new(CLIENT, repo.worktree()).expect("absolute worktree");
+        let scope = if confirmed.holds(&worktree).expect("read the record") {
+            TimeScope::Changed
+        } else {
+            TimeScope::All
+        };
+        let snapshot = repo.snapshot(&[], scope).expect("snapshot");
+        let plan = SyncPlan::new(snapshot.commit.clone(), confirmed.load().expect("load"));
+        let (outcome, pack) = self.call_with(repo, &plan, &snapshot.times);
+        let (repair, (outcome, pack)) = match outcome {
+            RunOutcome::Repair(Repair::StaleTree) => {
                 confirmed.forget_all().expect("forget");
-                self.call(repo, &SyncPlan::new(snapshot.clone(), []))
+                let full = repo.snapshot(&[], TimeScope::All).expect("snapshot");
+                let plan = SyncPlan::new(full.commit, []);
+                (
+                    Some(Repair::StaleTree),
+                    self.call_with(repo, &plan, &full.times),
+                )
             }
-            other => other,
+            RunOutcome::Repair(Repair::StaleTimes) => {
+                let full = repo.snapshot(&[], TimeScope::All).expect("snapshot");
+                (
+                    Some(Repair::StaleTimes),
+                    self.call_with(repo, &plan, &full.times),
+                )
+            }
+            other => (None, (other, pack)),
         };
         assert_finished(outcome);
-        let worktree = WorktreeKey::new(CLIENT, repo.worktree()).expect("absolute worktree");
-        confirmed.confirm(&worktree, &snapshot).expect("confirm");
-        pack.map(|pack| pack.len())
+        confirmed
+            .confirm(&worktree, &snapshot.commit)
+            .expect("confirm");
+        (pack.map(|pack| pack.len()), repair)
+    }
+
+    /// [`Remote::sync_repaired`] without its repair.
+    fn sync(&self, repo: &Repository) -> Option<usize> {
+        self.sync_repaired(repo).0
     }
 }
 
@@ -317,7 +367,7 @@ fn missing_base_gives_stale_tree_then_a_full_pack_succeeds() {
     let confirmed = repo.confirmed(&host());
     let assumed = confirmed.load().expect("load");
     assert_eq!(assumed.len(), 1);
-    let snapshot = repo.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&repo, &[]);
     println!("step: call with the lost base");
     let (outcome, _) = remote.call(&repo, &SyncPlan::new(snapshot.clone(), assumed));
     assert!(matches!(outcome, RunOutcome::Repair(Repair::StaleTree)));
@@ -381,7 +431,7 @@ fn first_sync_of_a_second_worktree_sends_only_the_difference() {
     );
     write(linked.worktree(), "a.txt", &edited);
     let confirmed = linked.confirmed(&host()).load().expect("load");
-    let snapshot = linked.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&linked, &[]);
     let plan = SyncPlan::new(snapshot.clone(), confirmed);
     let full_of_linked = linked
         .pack(&SyncPlan::new(snapshot, []))
@@ -465,7 +515,7 @@ fn a_folder_with_the_cache_tag_stays_out_of_the_snapshot() {
     write(&dir.join("fixtures"), CACHE_TAG, "not a cache tag\n");
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&repo, &[]);
 
     assert_eq!(
         snapshot_files(&repo, &snapshot),
@@ -492,7 +542,7 @@ fn a_link_to_a_target_folder_stays_out_of_the_snapshot() {
     symlink(&plain, dir.join("notes")).expect("link");
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&repo, &[]);
 
     assert_eq!(snapshot_files(&repo, &snapshot), "Cargo.toml\nnotes\n");
 }
@@ -513,14 +563,14 @@ fn known_target_folders_stay_out_of_the_snapshot() {
     symlink(&empty, dir.join("sub/target")).expect("link");
     let repo = open(&dir);
     assert_eq!(
-        snapshot_files(&repo, &repo.snapshot(&[]).expect("snapshot")),
+        snapshot_files(&repo, &commit(&repo, &[])),
         "Cargo.toml\nout/debug/app\nsub/target\n",
         "unknown and untagged, both look like sources"
     );
 
     println!("step: a report named `out`, and mbx names `sub/target`");
     let known = [PathBuf::from("out"), PathBuf::from("sub/target")];
-    let snapshot = repo.snapshot(&known).expect("snapshot");
+    let snapshot = commit(&repo, &known);
     assert_eq!(snapshot_files(&repo, &snapshot), "Cargo.toml\n");
 }
 
@@ -535,10 +585,345 @@ fn an_untracked_source_folder_goes_into_the_snapshot() {
     write(&dir.join("crates/new"), "Cargo.toml", "[package]\n");
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot(&[]).expect("snapshot");
+    let snapshot = commit(&repo, &[]);
 
     assert_eq!(
         snapshot_files(&repo, &snapshot),
         "Cargo.toml\ncrates/new/Cargo.toml\ncrates/new/src/lib.rs\n"
     );
+}
+
+/// The file time of `path` in nanoseconds since the Unix epoch.
+fn mtime_nanos(path: &Path) -> u64 {
+    let metadata = fs::metadata(path).expect("metadata");
+    let secs = u64::try_from(metadata.mtime()).expect("after the epoch");
+    let nanos = u64::try_from(metadata.mtime_nsec()).expect("a fraction");
+    secs * 1_000_000_000 + nanos
+}
+
+fn set_mtime_nanos(path: &Path, nanos: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_nanos(nanos)))
+        .expect("set the file time");
+}
+
+/// 2023-11-14, with a fraction that a time in seconds would lose. It lies
+/// before the tool index is written: git checks the content of a file whose
+/// time is not before the index ("racily clean"), and `git diff-files`
+/// then does not report a file whose time alone changed.
+const LOCAL_TIME: u64 = 1_700_000_000_123_456_789;
+
+/// One second in nanoseconds. git compares file times in whole seconds
+/// unless it is built with `USE_NSEC`, so the times of one file differ by
+/// whole seconds in the tests.
+const SECOND: u64 = 1_000_000_000;
+
+/// The remote work tree takes the local time of every file on the first
+/// sync, then of each changed or touched file, to the nanosecond (D-043).
+#[test]
+fn the_remote_work_tree_takes_the_local_file_times() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(
+        &dir,
+        &[
+            ("kept.txt", "kept\n"),
+            ("edited.txt", "old\n"),
+            ("touched.txt", "same\n"),
+        ],
+    );
+    write(&dir, "untracked.txt", "new\n");
+    for (index, name) in ["kept.txt", "edited.txt", "touched.txt", "untracked.txt"]
+        .iter()
+        .enumerate()
+    {
+        set_mtime_nanos(&dir.join(name), LOCAL_TIME + index as u64 * SECOND);
+    }
+    let repo = open(&dir);
+    let remote = Remote::new();
+    let src = remote.work_dir(&repo);
+
+    println!("step: the first sync sends the times of all files");
+    remote.sync(&repo).expect("a pack");
+    for name in ["kept.txt", "edited.txt", "touched.txt", "untracked.txt"] {
+        assert_eq!(
+            mtime_nanos(&src.join(name)),
+            mtime_nanos(&dir.join(name)),
+            "{name}"
+        );
+    }
+
+    println!("step: an edit and a touch send their times");
+    write(&dir, "edited.txt", "new\n");
+    set_mtime_nanos(&dir.join("edited.txt"), LOCAL_TIME + 10 * SECOND);
+    set_mtime_nanos(&dir.join("touched.txt"), LOCAL_TIME + 11 * SECOND);
+    let kept_before = fs::metadata(src.join("kept.txt")).expect("kept");
+    assert_eq!(remote.sync_repaired(&repo).1, None, "no repair");
+    assert_eq!(
+        fs::read_to_string(src.join("edited.txt")).expect("read"),
+        "new\n"
+    );
+    assert_eq!(
+        mtime_nanos(&src.join("edited.txt")),
+        LOCAL_TIME + 10 * SECOND
+    );
+    assert_eq!(
+        mtime_nanos(&src.join("touched.txt")),
+        LOCAL_TIME + 11 * SECOND
+    );
+    let kept_after = fs::metadata(src.join("kept.txt")).expect("kept");
+    assert_eq!(
+        (
+            kept_after.mtime_nsec(),
+            kept_after.ctime(),
+            kept_after.ctime_nsec()
+        ),
+        (
+            kept_before.mtime_nsec(),
+            kept_before.ctime(),
+            kept_before.ctime_nsec()
+        ),
+        "an unchanged file is neither written nor touched"
+    );
+}
+
+/// git without the configuration of the host that, before `git add` reads
+/// the files, writes `racy.txt` again with new content and a newer time.
+fn racing_git() -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(
+            r#"case " $* " in
+  *" add "*) printf 'new\n' >racy.txt && touch -m -d 2030-01-01T00:00:00Z racy.txt ;;
+esac
+exec git "$@""#,
+        )
+        .arg("sh")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+/// A file that changes after the client read its time and before git read
+/// its content reaches the remote host with the new content and the older
+/// time. The local file is then newer than the remote one, so local Cargo
+/// builds again; it never takes the old build for the new content.
+#[test]
+fn a_file_changed_after_its_time_was_read_keeps_the_older_time() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("racy.txt", "old\n")]);
+    set_mtime_nanos(&dir.join("racy.txt"), LOCAL_TIME);
+    let repo = Repository::discover_with(&dir, racing_git).expect("discover");
+    let remote = Remote::new();
+
+    remote.sync(&repo).expect("a pack");
+
+    let src = remote.work_dir(&repo);
+    assert_eq!(
+        fs::read_to_string(src.join("racy.txt")).expect("read"),
+        "new\n"
+    );
+    assert_eq!(
+        mtime_nanos(&src.join("racy.txt")),
+        LOCAL_TIME,
+        "the time read first"
+    );
+    assert!(
+        mtime_nanos(&dir.join("racy.txt")) > LOCAL_TIME,
+        "the local file is newer"
+    );
+}
+
+/// The remote work tree is a git work tree of the snapshot through its
+/// `.git` file: git and Cargo there list the files of the snapshot. The
+/// `.git` file stays out of the snapshot and survives later checkouts.
+#[test]
+fn the_remote_work_tree_is_a_git_work_tree_of_the_snapshot() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n"), ("gone.txt", "x\n")]);
+    write(&dir, "untracked.txt", "u\n");
+    let repo = open(&dir);
+    let remote = Remote::new();
+    let src = remote.work_dir(&repo);
+    let remote_git = |args: &[&str]| -> String {
+        let output = isolated_git()
+            .current_dir(&src)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+
+    let check = |step: &str| {
+        println!("step: {step}");
+        remote.sync(&repo);
+        let snapshot = commit(&repo, &[]);
+        let git_dir = fs::canonicalize(src.parent().expect("workspace"))
+            .expect("workspace")
+            .join("git");
+        assert_eq!(
+            fs::read_to_string(src.join(".git")).expect("the .git file"),
+            format!("gitdir: {}\n", git_dir.display())
+        );
+        assert_eq!(
+            remote_git(&["rev-parse", "--is-bare-repository"]),
+            "false\n"
+        );
+        assert_eq!(remote_git(&["rev-parse", "HEAD"]), format!("{snapshot}\n"));
+        assert_eq!(remote_git(&["ls-files"]), snapshot_files(&repo, &snapshot));
+        assert_eq!(
+            remote_git(&["status", "--porcelain"]),
+            "",
+            "a clean work tree"
+        );
+        assert!(
+            !snapshot_files(&repo, &snapshot).contains(".git"),
+            "the .git file is no file of the snapshot"
+        );
+    };
+    check("first sync");
+    fs::remove_file(dir.join("gone.txt")).expect("delete");
+    check("a sync that deletes a file");
+    assert!(!src.join("gone.txt").exists());
+}
+
+/// A workspace from before the local file times has its index beside its
+/// work tree and no version file. A call with the times of the changed
+/// files gets `stale times`; the call with the times of all files moves the
+/// index into the git folder and writes the version file, so later calls
+/// need no repair.
+#[test]
+fn a_workspace_from_before_gets_the_times_of_all_files_once() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    set_mtime_nanos(&dir.join("a.txt"), LOCAL_TIME);
+    set_mtime_nanos(&dir.join("b.txt"), LOCAL_TIME + 1);
+    let repo = open(&dir);
+    let remote = Remote::new();
+    let src = remote.work_dir(&repo);
+    let workspace = src.parent().expect("workspace").to_path_buf();
+
+    println!("step: a workspace as the tool before the local times left it");
+    remote.sync(&repo).expect("a pack");
+    fs::rename(workspace.join("git/index"), workspace.join("index")).expect("old index");
+    fs::remove_dir_all(workspace.join("git")).expect("no git folder");
+    fs::remove_file(workspace.join("version")).expect("no version file");
+    fs::remove_file(src.join(".git")).expect("no .git file");
+    for name in ["a.txt", "b.txt"] {
+        set_mtime_nanos(&src.join(name), LOCAL_TIME + 100);
+    }
+
+    println!("step: the next call repairs it once");
+    assert_eq!(remote.sync_repaired(&repo).1, Some(Repair::StaleTimes));
+    assert!(!workspace.join("index").exists(), "the index moved");
+    assert!(workspace.join("git/index").is_file());
+    assert_eq!(
+        fs::read_to_string(workspace.join("version")).expect("version"),
+        "1\n"
+    );
+    assert_eq!(mtime_nanos(&src.join("a.txt")), LOCAL_TIME);
+    assert_eq!(mtime_nanos(&src.join("b.txt")), LOCAL_TIME + 1);
+
+    println!("step: later calls need no repair");
+    write(&dir, "a.txt", "edited\n");
+    assert_eq!(remote.sync_repaired(&repo).1, None);
+    assert_eq!(
+        mtime_nanos(&src.join("a.txt")),
+        mtime_nanos(&dir.join("a.txt"))
+    );
+}
+
+/// Runs the Cargo of the dev shell with `args` in `dir`, without the
+/// environment of the host, and without network or mbx.
+fn cargo(dir: &Path, home: &Path, args: &[&str]) {
+    let output = Command::new("cargo")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", env::var_os("PATH").expect("PATH names cargo"))
+        .env("HOME", home)
+        .env("CARGO_HOME", home.join("cargo"))
+        .env("MBX_DISABLE", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run cargo");
+    assert!(output.status.success(), "cargo {args:?}: {output:?}");
+}
+
+/// The value that Cargo derived from the newest package file for the doc
+/// unit of the package `listed` in `target`: `"<secs>.<nanos>s (<path>)"`.
+fn doc_precalculated(target: &Path) -> String {
+    let mut pending = vec![target.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "doc-lib-listed.json")
+            {
+                let json = fs::read_to_string(&path).expect("fingerprint");
+                let start = json
+                    .find(r#""Precalculated":""#)
+                    .expect("a precalculated value")
+                    + r#""Precalculated":""#.len();
+                let end = json[start..].find('"').expect("its end");
+                return json[start..start + end].to_owned();
+            }
+        }
+    }
+    panic!("no doc unit in {}", target.display());
+}
+
+/// Remote Cargo lists the package files through the `.git` file as local
+/// Cargo does: the newest file is untracked locally and hidden, which only
+/// a git listing names, so a walk of the folder would name another file.
+/// Both sides then give the doc unit the same value (D-043).
+#[test]
+fn remote_cargo_lists_the_package_files_as_local_cargo() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(
+        &dir,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"listed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\npath = \"lib.rs\"\n",
+            ),
+            ("lib.rs", "//! A package for the listing.\n"),
+        ],
+    );
+    write(&dir, ".notes.toml", "untracked = true\n");
+    for name in ["Cargo.toml", "lib.rs"] {
+        set_mtime_nanos(&dir.join(name), LOCAL_TIME);
+    }
+    set_mtime_nanos(&dir.join(".notes.toml"), LOCAL_TIME + 1_000_000);
+    let repo = open(&dir);
+    let remote = Remote::new();
+    remote.sync(&repo).expect("a pack");
+
+    println!("step: cargo doc on both sides");
+    let home = temp.path().join("home");
+    fs::create_dir(&home).expect("home");
+    let (local_target, remote_target) = (temp.path().join("t-local"), temp.path().join("t-remote"));
+    let doc = |dir: &Path, target: &Path| {
+        let target = target.to_str().expect("UTF-8 temp path");
+        cargo(dir, &home, &["doc", "--offline", "--target-dir", target]);
+    };
+    doc(&dir, &local_target);
+    doc(&remote.work_dir(&repo), &remote_target);
+
+    let local = doc_precalculated(&local_target);
+    assert!(local.ends_with("s (.notes.toml)"), "{local}");
+    assert_eq!(doc_precalculated(&remote_target), local);
 }

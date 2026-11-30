@@ -58,6 +58,32 @@ fn a_report_without_profiles_is_valid() {
     assert!(report.written().is_empty());
 }
 
+/// A `settled` line names the call of its unit, whatever the times of the
+/// other lines; its call must have a marker in the report.
+#[test]
+fn a_settled_unit_keeps_the_call_of_its_record() {
+    const DOC: &str = "debug/build/app/1111111111111111";
+    let text = format!(
+        "rsync yes\ntarget target\ncall 1000 100\ncall 2000 200\nprofile debug\n\
+         settled {UNIT} 1000\nsettled-doc {DOC} 2000\nend\n"
+    );
+    let report = TargetReport::parse(text.as_bytes()).expect("valid report");
+    let written: Vec<(&str, u64)> = report
+        .written()
+        .iter()
+        .map(|written| (written.unit().package(), written.call().as_nanos()))
+        .collect();
+    assert_eq!(written, [("anyhow", 1000), ("app", 2000)]);
+    assert_eq!(report.docs(), DocFolder::Sync);
+    let unknown = format!(
+        "rsync yes\ntarget target\ncall 1000 100\nprofile debug\nsettled {UNIT} 3000\nend\n"
+    );
+    assert!(
+        TargetReport::parse(unknown.as_bytes()).is_err(),
+        "no marker of call 3000"
+    );
+}
+
 /// Cargo writes its folder without resolving `.` and `..`; the folder is
 /// in the worktree when the names resolve below it (D-040).
 #[test]

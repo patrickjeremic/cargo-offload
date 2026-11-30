@@ -48,6 +48,13 @@ impl ConfirmedSnapshots {
         Ok(snapshots)
     }
 
+    /// Whether the host confirmed a snapshot for `worktree`. Without one,
+    /// the remote work tree is new or unknown to the client, so the next
+    /// call sends the local times of all files (D-043).
+    pub fn holds(&self, worktree: &WorktreeKey) -> Result<bool, ConfirmedError> {
+        Ok(self.read()?.contains_key(worktree.as_str()))
+    }
+
     /// Records that the host confirmed `snapshot` for `worktree`. The
     /// client calls this only after the status line `ready`, because only
     /// then does the remote repository hold the snapshot.

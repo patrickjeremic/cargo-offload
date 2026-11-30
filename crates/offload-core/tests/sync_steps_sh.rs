@@ -10,8 +10,8 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, CommitId, RemoteScript, RepositoryKey, ScriptCommand, ScriptStep,
-    ShellWord, SourceSync, SyncPlan, WorktreeKey,
+    BOOTSTRAP_COMMAND, ClientId, CommitId, FileTimes, RemoteScript, RepositoryKey, ScriptCommand,
+    ScriptStep, ShellWord, SourceSync, SyncPlan, TimeScope, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -83,7 +83,9 @@ fn parallel_first_calls_create_one_repository() {
                 ScriptCommand::new(word("true")),
             )
             .guard(start_gate(&ready_path, &gate_path));
-            let script = sync.apply_to(builder, &plan).build();
+            let script = sync
+                .apply_to(builder, &plan, &FileTimes::new(TimeScope::All))
+                .build();
             let mut child = Command::new("sh")
                 .arg("-c")
                 .arg(BOOTSTRAP_COMMAND)

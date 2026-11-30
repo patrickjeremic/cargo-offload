@@ -130,6 +130,11 @@ pub struct WrittenUnit {
 }
 
 impl WrittenUnit {
+    /// The unit `unit` of the call at local time `call`.
+    pub(crate) const fn new(unit: TargetUnit, call: CallTime) -> Self {
+        Self { unit, call }
+    }
+
     /// The unit.
     #[inline]
     #[must_use]

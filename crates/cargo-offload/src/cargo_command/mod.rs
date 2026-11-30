@@ -28,8 +28,8 @@ use std::{
 
 use offload_core::{
     CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, RemoteScript, ReportMarker, RepositoryKey,
-    SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync, StoreDerivation, SyncPlan,
-    TargetArgs, TargetReport, TargetReportStep, TerminalStyle, WorktreeKey,
+    SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync, StoreDerivation, TargetArgs,
+    TargetReport, TargetReportStep, TerminalStyle, WorktreeKey,
 };
 
 use self::{
@@ -38,7 +38,7 @@ use self::{
     local_run::LocalRun,
     paths::local_cargo_home,
     remote::SshRemote,
-    repair::Repairs,
+    repair::{PreparedSync, Repairs},
     target::{LocalTarget, TargetSync, TargetSyncError, sync_target, tracked_env_differences},
 };
 pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost, target::TargetCreation};
@@ -305,7 +305,7 @@ impl CargoCommand {
         };
         // The snapshot runs while the dev shell is evaluated or looked up.
         let (mut sync, mut dev_shell) = thread::scope(|scope| {
-            let sync = scope.spawn(|| self.prepare_sync());
+            let sync = scope.spawn(|| self.prepare_sync(self.time_scope()?));
             let dev_shell = DevShell::start(&self.flake, nix, state, &self.worktree, system);
             let sync = sync
                 .join()
@@ -314,7 +314,7 @@ impl CargoCommand {
         })?;
         let mut repairs = Repairs::default();
         loop {
-            let script = self.script(&sync.plan, dev_shell.drv(), &target, sync.call);
+            let script = self.script(&sync, dev_shell.drv(), &target);
             let outcome = runner::run(
                 remote.script_command(),
                 &script,
@@ -420,15 +420,14 @@ impl CargoCommand {
         }
     }
 
-    /// The script of one call at local time `call`: the sync of `plan`, the
+    /// The script of one call: the sync of `sync` at its local time, the
     /// dev shell of `drv`, Cargo in the work folder, and the target report
     /// of `target`.
     fn script(
         &self,
-        plan: &SyncPlan,
+        sync: &PreparedSync,
         drv: &StoreDerivation,
         target: &TargetPlan,
-        call: CallTime,
     ) -> RemoteScript {
         let nix = NixSteps::new(REMOTE_ROOT, &self.worktree, drv)
             .expect("REMOTE_ROOT is a fixed relative path");
@@ -445,7 +444,7 @@ impl CargoCommand {
         );
         let builder = self
             .sync
-            .apply_to(builder, plan)
+            .apply_to(builder, &sync.plan, &sync.times)
             .guard(nix.guard())
             .after_pack(nix.realise())
             .after_pack(ScriptStep::command(make_work_dir))
@@ -460,7 +459,7 @@ impl CargoCommand {
                 marker.clone(),
                 ShellWord::home_path(&self.remote_tree)
                     .expect("a relative path under REMOTE_ROOT holds no NUL byte"),
-                call,
+                sync.call,
                 *synced_through,
                 self.target_args.clone(),
             )),

@@ -9,10 +9,16 @@ use std::{
     fmt::{self, Display, Formatter, Write},
 };
 
+use super::file_times::{FileTimes, TimeScope};
 use crate::{
     QuoteError, Repair, RepositoryKey, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord,
     WorktreeKey,
 };
+
+/// The content of the version file of a workspace once its work tree has
+/// had the local times of all its files and has its git folder (D-043). A
+/// workspace from before has no version file.
+const WORKSPACE_VERSION: &str = "1";
 
 /// The ID of a snapshot commit: the lowercase hex object name that git
 /// prints, 40 characters for SHA-1 and 64 for SHA-256 repositories.
@@ -141,15 +147,15 @@ impl SyncPlan {
 /// steps that sync a snapshot into them.
 ///
 /// The layout follows `docs/architecture.md`, section "Remote layout":
-/// `repos/<repository key>/repo.git` and `ws/<worktree key>/` with
-/// `index`, `src/`, and `last-use`.
+/// `repos/<repository key>/repo.git` and `ws/<worktree key>/` with `git/`,
+/// `src/`, `version`, and `last-use`.
 ///
 /// ```
 /// use std::path::Path;
 ///
 /// use offload_core::{
-///     ClientId, CommitId, RemoteScript, RepositoryKey, ScriptCommand, ShellWord, SourceSync,
-///     SyncPlan, WorktreeKey,
+///     ClientId, CommitId, FileTimes, RemoteScript, RepositoryKey, ScriptCommand, ShellWord,
+///     SourceSync, SyncPlan, TimeScope, WorktreeKey,
 /// };
 ///
 /// let client = ClientId::from_bytes([7; ClientId::LEN]);
@@ -163,7 +169,8 @@ impl SyncPlan {
 ///     sync.work_dir(),
 ///     ScriptCommand::new(ShellWord::quote("cargo")?),
 /// );
-/// let script = sync.apply_to(builder, &SyncPlan::new(snapshot, [])).build();
+/// let times = FileTimes::new(TimeScope::All);
+/// let script = sync.apply_to(builder, &SyncPlan::new(snapshot, []), &times).build();
 /// assert!(script.reads_pack());
 /// assert!(script.as_str().contains("read-tree"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -175,7 +182,14 @@ pub struct SourceSync {
     git_dir: ShellWord,
     workspace: ShellWord,
     work_dir: ShellWord,
-    index: ShellWord,
+    /// The git folder of the work tree, which its `.git` file names.
+    tree_git: ShellWord,
+    /// The object folder of `repo.git`, relative to the object folder of
+    /// `tree_git`, as `objects/info/alternates` names it.
+    alternate: ShellWord,
+    /// The index of the work tree before it moved into `tree_git`.
+    old_index: ShellWord,
+    version: ShellWord,
     last_use: ShellWord,
     offload_ref: ShellWord,
 }
@@ -209,7 +223,14 @@ impl SourceSync {
             repo_parent: ShellWord::quote(&repo_parent)?,
             repo: ShellWord::quote(&repo)?,
             work_dir: ShellWord::quote(&format!("{workspace}/src"))?,
-            index: ShellWord::quote(&format!("{workspace}/index"))?,
+            tree_git: ShellWord::quote(&format!("{workspace}/git"))?,
+            // From `<root>/ws/<worktree key>/git/objects` up to `<root>`.
+            alternate: ShellWord::quote(&format!(
+                "../../../../repos/{}/repo.git/objects",
+                repository.as_str()
+            ))?,
+            old_index: ShellWord::quote(&format!("{workspace}/index"))?,
+            version: ShellWord::quote(&format!("{workspace}/version"))?,
             last_use: ShellWord::quote(&format!("{workspace}/last-use"))?,
             workspace: ShellWord::quote(&workspace)?,
             offload_ref: ShellWord::quote(&format!("refs/offload/{}", worktree.as_str()))?,
@@ -229,22 +250,31 @@ impl SourceSync {
         self.work_dir.clone()
     }
 
-    /// Adds the sync of `plan` to a script: a guard that creates the bare
-    /// repository and checks the assumed snapshots, the pack reader when
-    /// the plan [needs a pack](SyncPlan::needs_pack), and the steps that
-    /// write the snapshot into the work tree.
-    pub fn apply_to(&self, builder: ScriptBuilder, plan: &SyncPlan) -> ScriptBuilder {
-        let builder = builder.guard(self.guard(plan.assumed()));
+    /// Adds the sync of `plan` with the local file `times` to a script: a
+    /// guard that creates the bare repository, checks the assumed
+    /// snapshots, and answers `stale times` when the work tree needs the
+    /// times of all files; the pack reader when the plan [needs a
+    /// pack](SyncPlan::needs_pack); and the steps that write the snapshot
+    /// into the work tree.
+    pub fn apply_to(
+        &self,
+        builder: ScriptBuilder,
+        plan: &SyncPlan,
+        times: &FileTimes,
+    ) -> ScriptBuilder {
+        let builder = builder.guard(self.guard(plan.assumed(), times.scope()));
         let builder = if plan.needs_pack() {
             builder.pack_reader(self.pack_reader())
         } else {
             builder
         };
-        builder.after_pack(self.apply(plan.snapshot()))
+        builder.after_pack(self.apply(plan.snapshot(), times))
     }
 
     /// Creates `repo.git` when it is absent, then answers `stale tree` when
-    /// it lacks an assumed snapshot.
+    /// it lacks an assumed snapshot. With the times of the changed files
+    /// only, it answers `stale times` when the workspace has no version
+    /// file: its work tree has never had the local times of all its files.
     ///
     /// Two worktrees can create the repository at the same time, and
     /// parallel `git init` calls on one folder fail. Each call therefore
@@ -256,7 +286,7 @@ impl SourceSync {
     /// The check covers the commit object only. `index-pack` stores only
     /// complete packs, and the ref of each worktree keeps its snapshot
     /// reachable, so a present commit has its tree.
-    fn guard(&self, assumed: &[CommitId]) -> ScriptStep {
+    fn guard(&self, assumed: &[CommitId], scope: TimeScope) -> ScriptStep {
         let parent = self.repo_parent.as_str();
         let repo = self.repo.as_str();
         let mut text = String::new();
@@ -279,6 +309,20 @@ impl SourceSync {
             )
             .expect("writing to a String cannot fail");
         }
+        match scope {
+            TimeScope::Changed => {
+                let stale = ShellWord::quote(Repair::StaleTimes.line())
+                    .expect("status lines hold no NUL byte");
+                writeln!(
+                    text,
+                    "if [ \"$(cat -- {} 2>/dev/null)\" != {WORKSPACE_VERSION} ]; then\n  \
+                     printf '%s\\n' {stale}\n  exit 0\nfi",
+                    self.version
+                )
+                .expect("writing to a String cannot fail");
+            }
+            TimeScope::All => {}
+        }
         ScriptStep::trusted(text)
     }
 
@@ -293,8 +337,22 @@ impl SourceSync {
     }
 
     /// Points the ref of this worktree to the snapshot, writes it into the
-    /// work tree, and runs the automatic housekeeping of git.
+    /// work tree with its local file `times`, and runs the automatic
+    /// housekeeping of git.
     ///
+    /// - The git folder `git/` of the workspace makes the work tree a git
+    ///   work tree, so remote Cargo lists the package files through git as
+    ///   local Cargo does (D-043): `HEAD` names the snapshot, the objects
+    ///   come from `repo.git` through `alternates`, and the index is the
+    ///   index of this worktree. It is a repository of its own with
+    ///   `bare = false`: a folder of `git worktree` reads the configuration
+    ///   of the bare `repo.git`, and Cargo then refuses it as bare. The
+    ///   index of a workspace from before moves into it.
+    /// - The `.git` file names the git folder by its absolute path, which
+    ///   the namespace shows at the same path. git never writes a path
+    ///   `.git` into a tree, so the snapshot never holds it, and
+    ///   `read-tree` keeps the untracked file; the step writes it after each
+    ///   checkout anyway.
     /// - A symbolic link `target` in the work tree is the managed target
     ///   that mbx placed in an earlier call, often a dangling one after the
     ///   collection of mbx removed its folder. The step removes the link
@@ -306,24 +364,61 @@ impl SourceSync {
     ///   times. It deletes the files that the snapshot removed. It touches
     ///   no shared ref; `git reset --hard` would update `HEAD` of the shared
     ///   repository, so parallel worktrees would fail.
+    /// - Each file of `times` gets its local time. After the times of all
+    ///   files, the version file records it, so later calls send only the
+    ///   times of changed files.
     /// - `gc --auto` uses the built-in thresholds of git and sets no
     ///   `gc.*` option (D-024).
     /// - `last-use` gives the age that `cargo offload gc` reads (D-014).
-    fn apply(&self, snapshot: &CommitId) -> ScriptStep {
+    fn apply(&self, snapshot: &CommitId, times: &FileTimes) -> ScriptStep {
         let git_dir = &self.git_dir;
+        let tree_git = &self.tree_git;
         let snapshot = snapshot.word();
-        let text = format!(
+        let mut text = format!(
             "git {git_dir} update-ref {offload_ref} {snapshot}\n\
-             mkdir -p -- {work_dir}\n\
+             mkdir -p -- {work_dir} {tree_git}/objects/info {tree_git}/refs\n\
+             if [ -f {old_index} ]; then mv -f -- {old_index} {tree_git}/index; fi\n\
+             printf '%s\\n' {alternate} >{tree_git}/objects/info/alternates\n\
+             printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n' \
+             >{tree_git}/config\n\
+             printf '%s\\n' {snapshot} >{tree_git}/HEAD\n\
              if [ -L {work_dir}/target ]; then rm -f -- {work_dir}/target; fi\n\
-             GIT_INDEX_FILE={index} GIT_WORK_TREE={work_dir} git {git_dir} read-tree --reset -u {snapshot}\n\
-             git {git_dir} gc --auto --quiet\n\
-             touch -- {last_use}\n",
+             GIT_INDEX_FILE={tree_git}/index GIT_WORK_TREE={work_dir} \
+             git {git_dir} read-tree --reset -u {snapshot}\n\
+             printf 'gitdir: %s/git\\n' \"$ws\" >{work_dir}/.git\n",
             offload_ref = self.offload_ref,
             work_dir = self.work_dir,
-            index = self.index,
-            last_use = self.last_use,
+            old_index = self.old_index,
+            alternate = self.alternate,
         );
+        if !times.is_empty() {
+            times.push_touches(&mut text, &self.work_dir);
+            // The new times make the index entries of these files stale,
+            // and `read-tree --reset -u` writes a file with a stale entry
+            // again, which would give it the time of the next checkout. The
+            // refresh reads only these files and records their times; `-q`
+            // keeps it from failing on a file that differs from the index.
+            writeln!(
+                text,
+                "GIT_INDEX_FILE={tree_git}/index GIT_WORK_TREE={work_dir} \
+                 git {git_dir} update-index -q --refresh",
+                work_dir = self.work_dir,
+            )
+            .expect("writing to a String cannot fail");
+        }
+        match times.scope() {
+            TimeScope::All => {
+                writeln!(text, "printf '%s\\n' {WORKSPACE_VERSION} >{}", self.version)
+                    .expect("writing to a String cannot fail");
+            }
+            TimeScope::Changed => {}
+        }
+        writeln!(
+            text,
+            "git {git_dir} gc --auto --quiet\ntouch -- {}",
+            self.last_use
+        )
+        .expect("writing to a String cannot fail");
         ScriptStep::trusted(text)
     }
 }

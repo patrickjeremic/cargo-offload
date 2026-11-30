@@ -232,8 +232,9 @@ impl TargetUnit {
         if let Some(hash) = self.output_hash() {
             let profile = &self.profile;
             for folder in HASHED_OUTPUT_FOLDERS {
-                push_rule(rules, &format!("- /{profile}/{folder}/*-{hash}"));
-                push_rule(rules, &format!("- /{profile}/{folder}/*-{hash}.*"));
+                for pattern in hashed_output_patterns(hash) {
+                    push_rule(rules, &format!("- /{profile}/{folder}/{pattern}"));
+                }
             }
         }
     }
@@ -243,6 +244,162 @@ impl TargetUnit {
 /// the older layout, as files and folders named `*-<hash>` or
 /// `*-<hash>.*` after the unit.
 pub const HASHED_OUTPUT_FOLDERS: [&str; 3] = ["deps", "build", "examples"];
+
+/// The name patterns of the outputs of the unit with `hash` in the
+/// [`HASHED_OUTPUT_FOLDERS`], in the glob syntax that rsync and `find
+/// -name` share.
+fn hashed_output_patterns(hash: &str) -> [String; 2] {
+    [format!("*-{hash}"), format!("*-{hash}.*")]
+}
+
+/// An `awk` program that groups the fingerprint files of a profile folder
+/// into units (D-039, D-043). Its input lines:
+///
+/// - `M <T>`: a call marker that exists.
+/// - `S <T> <unit>`: an entry of `settled-units`: the script set every file
+///   of `<unit>` to the time T of the call `<T>`. The last entry of a unit
+///   counts.
+/// - `F <ctime> <mtime> <path>`: a fingerprint file with its change time
+///   and its modification time, as `find -printf '%C@ %T@'` prints them.
+///
+/// It keeps the files whose ctime is not before the file time `m` of a
+/// marker. A unit is new when it has no entry, or when the modification
+/// time of one of its kept files is no longer the T of its entry: Cargo
+/// wrote it again, with a time of the remote clock. A unit whose kept files
+/// all still hold the T of its entry belongs to the call of that entry,
+/// whatever its ctime. With `mode=settle`, it prints each new unit as
+/// `<unit> <profile> <hash>`, the last two only in the older layout. With
+/// `mode=report`, it prints the report lines of each new unit, one for each
+/// kept file with its ctime, and `settled <unit> <T>` or `settled-doc <unit>
+/// <T>` for each other unit whose call still has its marker.
+///
+/// A fingerprint file whose name starts with `doc-` marks a doc unit: Cargo
+/// names the files of a unit `<flavor><kind>-<target>` with the flavor
+/// `doc-` for `cargo doc`, in both layouts
+/// (`CompilationFiles::fingerprint_file_path` in Cargo 1.97, seen with
+/// Cargo 1.97 as `debug/.fingerprint/dl-<hash>/doc-lib-dl` and with Cargo
+/// 1.100 as `debug/build/dl/<hash>/fingerprint/doc-lib-dl`).
+///
+/// Times are compared as text of fixed width, seconds and then nine digits
+/// of the fraction, because a number of `awk` holds only about 16 digits.
+const UNITS_AWK: &str = r#"'
+function parts(t, i) { i = index(t, "."); sec = i ? substr(t, 1, i - 1) : t; frac = substr((i ? substr(t, i + 1) : "") "000000000", 1, 9) }
+function key(t) { parts(t); return sprintf("%20s", sec) frac }
+function nanos(t, n) { parts(t); n = sec frac; sub(/^0+/, "", n); return n == "" ? "0" : n }
+BEGIN { b = key(m) }
+$1 == "M" { marker[$2] = 1; next }
+$1 == "S" { rec[$3] = $2; next }
+$1 != "F" || key($2) < b { next }
+{
+  u = $4; name = u; sub(/.*\//, "", name); h = ""; o = ""
+  if (u ~ /\/build\/[^\/]+\/[^\/]+\/fingerprint\/[^\/]+$/) sub(/\/fingerprint\/[^\/]+$/, "", u)
+  else if (u ~ /\/\.fingerprint\/[^\/]+-[0-9a-f]+\/[^\/]+$/) { sub(/\/[^\/]+$/, "", u); h = u; sub(/.*-/, "", h); o = u; sub(/\/\.fingerprint\/[^\/]+$/, "", o) }
+  else next
+  if (!(u in seen)) { seen[u] = 1; units[++count] = u; hash[u] = h; profile[u] = o }
+  if (!(u in rec) || nanos($3) != rec[u]) fresh[u] = 1
+  doc_file = name ~ /^doc-/
+  if (doc_file) doc[u] = 1
+  lines[u] = lines[u] (doc_file ? "doc" : "unit") " " u " " $2 "\n"
+}
+END {
+  for (i = 1; i <= count; i++) {
+    u = units[i]
+    if (mode == "settle") { if (u in fresh) print u, profile[u], hash[u] }
+    else if (u in fresh) printf "%s", lines[u]
+    else if (rec[u] in marker) print (u in doc ? "settled-doc" : "settled"), u, rec[u]
+  }
+}'"#;
+
+/// The lines `S <T> <unit>` of `$ws/settled-units` and `F <ctime> <mtime>
+/// <path>` of the fingerprint files of the profile folder `$p`, for
+/// [`UNITS_AWK`]. It runs in the target folder.
+const UNIT_LISTING: &str = "sed 's/^/S /' \"$ws/settled-units\" 2>/dev/null\n\
+     find \"$p/build\" \"$p/.fingerprint\" -mindepth 2 -maxdepth 4 -type f \
+     -printf 'F %C@ %T@ %p\\n' 2>/dev/null\n";
+
+/// The shell function `settle_units <marker> <target>`, which gives every
+/// file of each unit that the call of the marker wrote the local time T of
+/// that call on the remote host (D-039, D-043), and records each such unit
+/// with T in `$ws/settled-units`. It uses the variables `ws` and `calls`.
+///
+/// The units of the call are the new units of [`UNITS_AWK`] for the file
+/// time of the marker. T comes from the marker file, in the form of `touch
+/// -d`. The files of a unit are the same as on the client: every file
+/// below `build/<package>/<hash>/` in the build-dir layout; in the older
+/// layout every file below `.fingerprint/<name>-<hash>/` and every file
+/// below the entries of the [`HASHED_OUTPUT_FOLDERS`] whose names match
+/// [`hashed_output_patterns`]. Setting the times moves the ctime of the
+/// files to now; the record keeps them with their call, so no order of the
+/// clock between these writes and any marker matters. A marker without a
+/// time, from a call before this rule, sets nothing. The record keeps the
+/// last entry of each unit, so it holds at most one line for each unit of
+/// the target.
+///
+/// The paths of the units are relative to `<target>` and consist of names
+/// that Cargo gives (see `is_name`), so `xargs` reads them as they are.
+pub(crate) fn push_settle_function(text: &mut String) {
+    let folders = HASHED_OUTPUT_FOLDERS.join(" ");
+    let [ends_with_hash, hash_then_dot] = hashed_output_patterns("$h");
+    text.push_str(
+        "settle_units() {\n  \
+         s=$(cat -- \"$calls/$1\")\n  \
+         [ -n \"$s\" ] || return 0\n  \
+         m=$(find \"$calls/$1\" -prune -printf '%T@')\n  \
+         for f in \"$2\"/*/.cargo-lock \"$2\"/*/*/.cargo-lock; do\n    \
+         [ -f \"$f\" ] || continue\n    \
+         p=${f%/.cargo-lock}\n    \
+         p=${p#\"$2\"/}\n    \
+         (\n      \
+         cd -- \"$2\" || exit 1\n      \
+         {\n",
+    );
+    text.push_str(UNIT_LISTING);
+    text.push_str("} | awk -v mode=settle -v m=\"$m\" ");
+    text.push_str(UNITS_AWK);
+    text.push_str(
+        " >\"$ws/settle-units\"\n      \
+         while read -r u o h; do\n        \
+         printf '%s\\n' \"$u\"\n        \
+         [ -n \"$h\" ] || continue\n        \
+         for d in ",
+    );
+    text.push_str(&folders);
+    text.push_str(
+        "; do\n          \
+         [ ! -d \"$o/$d\" ] || find \"$o/$d\" -mindepth 1 -maxdepth 1 \\( -name \"",
+    );
+    text.push_str(&ends_with_hash);
+    text.push_str("\" -o -name \"");
+    text.push_str(&hash_then_dot);
+    text.push_str(
+        "\" \\) -print\n        \
+         done\n      \
+         done <\"$ws/settle-units\" |\n        \
+         xargs sh -c '[ \"$#\" -eq 0 ] || exec find \"$@\" -type f -exec touch -c -m -d \"$0\" {} +' \"$s\"\n      \
+         awk -v t=\"$1\" '{ print t, $1 }' \"$ws/settle-units\" >>\"$ws/settled-units\"\n    \
+         ) || return 1\n  \
+         done\n  \
+         rm -f -- \"$ws/settle-units\"\n  \
+         [ ! -f \"$ws/settled-units\" ] || \
+         { awk '{ last[$2] = $1 } END { for (u in last) print last[u], u }' \"$ws/settled-units\" \
+         >\"$ws/settled-units.new\" && mv -f -- \"$ws/settled-units.new\" \"$ws/settled-units\"; }\n\
+         }\n",
+    );
+}
+
+/// The report lines of the units of the profile folder `$p` of the target
+/// `$t` since the oldest marker, whose file time is `$om` (see
+/// [`UNITS_AWK`]). It runs in the script shell.
+pub(crate) fn push_report_units(text: &mut String) {
+    text.push_str(
+        "    (\n      cd -- \"$t\" && {\n        \
+         for n in \"$calls\"/*; do printf 'M %s\\n' \"${n##*/}\"; done\n",
+    );
+    text.push_str(UNIT_LISTING);
+    text.push_str("} | awk -v mode=report -v m=\"$om\" ");
+    text.push_str(UNITS_AWK);
+    text.push_str("\n    )\n");
+}
 
 /// The unit hashes that the name of an entry in a
 /// [`HASHED_OUTPUT_FOLDERS`] folder can carry: the part after each `-`, up

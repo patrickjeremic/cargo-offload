@@ -7,15 +7,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use offload_core::{CallTime, CommitId, Repair, StoreDerivation, SyncPlan};
+use offload_core::{CallTime, CommitId, FileTimes, Repair, StoreDerivation, SyncPlan, TimeScope};
 
 use super::{CargoCommand, CargoError, RemoteHost};
 use crate::sync::snapshot::SnapshotError;
 
-/// A snapshot and the pack that carries it, if the plan needs one.
+/// A snapshot, the pack that carries it if the plan needs one, and the
+/// local times of its files.
 pub(super) struct PreparedSync {
     pub(super) plan: SyncPlan,
     pub(super) pack: Option<Vec<u8>>,
+    pub(super) times: FileTimes,
     /// The local time right before the snapshot read the work tree: T of
     /// the timestamp rule (D-039), and the name of the call marker. A file
     /// changed after it has a newer time, so local Cargo builds its unit
@@ -26,7 +28,8 @@ pub(super) struct PreparedSync {
 impl CargoCommand {
     /// Runs the repair that the remote host answered, so the call can run
     /// again: a full pack for `stale tree`, a copy of `drv` for
-    /// `stale env`. [`Repairs::record`] accepted `repair` before.
+    /// `stale env`, the times of all files for `stale times`.
+    /// [`Repairs::record`] accepted `repair` before.
     pub(super) fn repair(
         &self,
         repair: Repair,
@@ -41,7 +44,7 @@ impl CargoCommand {
                      sending a full pack"
                 );
                 self.confirmed.forget_all()?;
-                *sync = self.prepare_sync()?;
+                *sync = self.prepare_sync(TimeScope::All)?;
             }
             Repair::StaleEnv => {
                 eprintln!(
@@ -49,6 +52,13 @@ impl CargoCommand {
                     self.host.as_str()
                 );
                 remote.copy_derivation(drv)?;
+            }
+            Repair::StaleTimes => {
+                eprintln!(
+                    "cargo-offload: the remote work tree lacks the local file times; \
+                     sending the times of all files"
+                );
+                *sync = self.prepare_sync(TimeScope::All)?;
             }
             Repair::MissingRustup => {
                 debug_assert!(false, "Repairs::record rejects missing rustup");
@@ -58,18 +68,29 @@ impl CargoCommand {
         Ok(())
     }
 
-    /// Takes the snapshot and builds its pack against the confirmed
-    /// snapshots. The snapshot leaves out the target folder that the last
-    /// target report named (D-040).
+    /// The file times that the first call sends: all, when the host has
+    /// confirmed no snapshot of this worktree, so its work tree is new or
+    /// unknown; else the changed ones (D-043).
+    pub(super) fn time_scope(&self) -> Result<TimeScope, CargoError> {
+        Ok(if self.confirmed.holds(&self.worktree)? {
+            TimeScope::Changed
+        } else {
+            TimeScope::All
+        })
+    }
+
+    /// Takes the snapshot with the file times of `scope` and builds its
+    /// pack against the confirmed snapshots. The snapshot leaves out the
+    /// target folder that the last target report named (D-040).
     ///
     /// When git fails because the user's `git gc` removed an object that
     /// the tool index or a confirmed snapshot names, the tool index and the
     /// confirmed record of the host go, and one full snapshot and pack
-    /// follow. A second failure is an error.
-    pub(super) fn prepare_sync(&self) -> Result<PreparedSync, CargoError> {
+    /// follow, with the times of all files. A second failure is an error.
+    pub(super) fn prepare_sync(&self, scope: TimeScope) -> Result<PreparedSync, CargoError> {
         let assumed = self.confirmed.load()?;
         let known_targets = self.local_target.known_folders()?;
-        let error = match self.snapshot_and_pack(assumed.clone(), &known_targets) {
+        let error = match self.snapshot_and_pack(assumed.clone(), &known_targets, scope) {
             Ok(prepared) => return Ok(prepared),
             Err(error) => error,
         };
@@ -82,7 +103,7 @@ impl CargoCommand {
         );
         self.repository.reset_index()?;
         self.confirmed.forget_all()?;
-        self.snapshot_and_pack(Vec::new(), &known_targets)
+        self.snapshot_and_pack(Vec::new(), &known_targets, TimeScope::All)
             .map_err(CargoError::SnapshotAfterReset)
     }
 
@@ -90,15 +111,22 @@ impl CargoCommand {
         &self,
         assumed: Vec<CommitId>,
         known_targets: &[PathBuf],
+        scope: TimeScope,
     ) -> Result<PreparedSync, SnapshotError> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
         let call = CallTime::from_nanos(nanos);
-        let plan = SyncPlan::new(self.repository.snapshot(known_targets)?, assumed);
+        let snapshot = self.repository.snapshot(known_targets, scope)?;
+        let plan = SyncPlan::new(snapshot.commit, assumed);
         let pack = self.repository.pack(&plan)?;
-        Ok(PreparedSync { plan, pack, call })
+        Ok(PreparedSync {
+            plan,
+            pack,
+            times: snapshot.times,
+            call,
+        })
     }
 }
 
@@ -108,6 +136,7 @@ impl CargoCommand {
 pub(super) struct Repairs {
     stale_tree: bool,
     stale_env: bool,
+    stale_times: bool,
 }
 
 impl Repairs {
@@ -115,6 +144,7 @@ impl Repairs {
         let done = match repair {
             Repair::StaleTree => &mut self.stale_tree,
             Repair::StaleEnv => &mut self.stale_env,
+            Repair::StaleTimes => &mut self.stale_times,
             // The Nix mode script has no rustup guard.
             Repair::MissingRustup => return Err(CargoError::UnexpectedRepair(repair)),
         };
