@@ -1,4 +1,4 @@
-//! Agreed limits of the transport.
+//! Agreed limits of the transport and of the dashboard.
 //!
 //! Each value cites its entry in `docs/decisions.md`. A new limit needs an
 //! agreed ledger entry before it goes in here.
@@ -39,3 +39,24 @@ const _: () = assert!(
         .is_multiple_of(WATCHDOG_TICK.as_secs()),
     "D-027: the watchdog timeout is a whole number of ticks"
 );
+
+/// A call publishes its state for the dashboard at most this often; a
+/// phase change and the end publish at once (D-050).
+pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// `cargo offload tui` reads the state files and redraws this often
+/// (D-050).
+pub const REDRAW_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A call keeps this many of its last lines of Cargo output for the
+/// dashboard (D-050).
+pub const OUTPUT_LINES_MAX: usize = 1000;
+
+/// The dashboard copy of the output keeps at most this many bytes of one
+/// line; the rest of the line is dropped, and the kept part ends with a
+/// mark. The output of the call stays whole. Agreed with the user (D-051).
+pub const OUTPUT_LINE_BYTES_MAX: usize = 4096;
+
+/// The dashboard shows a finished call this long after its end, then
+/// removes its state file (D-050).
+pub const FINISHED_VISIBLE: Duration = Duration::from_secs(10 * 60);

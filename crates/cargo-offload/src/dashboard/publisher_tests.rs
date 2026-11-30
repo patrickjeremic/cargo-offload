@@ -1,0 +1,57 @@
+use std::fs;
+
+use offload_core::dashboard::{ProcessStart, Transfer};
+use tempfile::TempDir;
+
+use super::*;
+
+fn info() -> CallInfo {
+    CallInfo {
+        project: "/p".to_owned(),
+        host: "builder".to_owned(),
+        command: vec!["test".to_owned()],
+    }
+}
+
+const PROCESS: CallProcess = CallProcess {
+    pid: 7,
+    start: ProcessStart::new(70),
+};
+
+#[test]
+fn the_end_publishes_the_last_phase_its_bytes_and_the_output() {
+    let dir = TempDir::new().expect("temp dir");
+    let publisher = Publisher::in_dir(dir.path(), PROCESS, info());
+    publisher.phase(Phase::Upload(Transfer::new(Some(10))));
+    publisher.transferred(4);
+    publisher.transferred(6);
+    publisher.output(OutputStream::Stderr, b"   Compiling a\n");
+    publisher.output(OutputStream::Stdout, b"partial");
+    publisher.finish(101);
+
+    let text = fs::read_to_string(dir.path().join(PROCESS.file_name())).expect("state file");
+    let call = CallState::parse(&text).expect("parse");
+    assert_eq!(call.process, PROCESS);
+    assert_eq!(
+        (call.project.as_str(), call.host.as_str()),
+        ("/p", "builder")
+    );
+    assert_eq!(call.command, ["test"]);
+    let Phase::Upload(transfer) = call.phase else {
+        panic!("upload phase: {:?}", call.phase);
+    };
+    assert_eq!((transfer.done, transfer.total), (10, Some(10)));
+    assert_eq!(call.output, ["   Compiling a", "partial"]);
+    assert_eq!(call.finished.map(|finished| finished.exit_code), Some(101));
+}
+
+#[test]
+fn a_call_that_ends_without_finish_stays_running() {
+    let dir = TempDir::new().expect("temp dir");
+    let publisher = Publisher::in_dir(dir.path(), PROCESS, info());
+    publisher.phase(Phase::Build);
+    drop(publisher);
+    let text = fs::read_to_string(dir.path().join(PROCESS.file_name())).expect("state file");
+    let call = CallState::parse(&text).expect("parse");
+    assert_eq!((call.phase, call.finished), (Phase::Build, None));
+}

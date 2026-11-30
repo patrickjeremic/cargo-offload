@@ -21,7 +21,10 @@ use offload_core::{
 use tempfile::TempDir;
 
 use super::*;
-use crate::runner::{self, CallStop, RunOutcome};
+use crate::{
+    dashboard::Publisher,
+    runner::{self, CallStop, RunOutcome},
+};
 
 const CLIENT: ClientId = ClientId::from_bytes([7; ClientId::LEN]);
 
@@ -245,8 +248,15 @@ impl Remote {
             .process_group(0);
         let mut output = Vec::new();
         let stop = CallStop::default();
-        let outcome =
-            runner::run(transport, &script, pack.as_deref(), &mut output, &stop).expect("run");
+        let outcome = runner::run(
+            transport,
+            &script,
+            pack.as_deref(),
+            &mut output,
+            &stop,
+            &Publisher::disabled(),
+        )
+        .expect("run");
         assert!(output.is_empty(), "`true` prints nothing");
         (outcome, pack)
     }

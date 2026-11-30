@@ -13,9 +13,8 @@ use std::{
 };
 
 use crate::{
-    QuoteError, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
-    remote_script::{lock_exec_step, lock_step},
-    status::Repair,
+    QuoteError, Repair, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
+    transport::{lock_exec_step, lock_step},
 };
 
 /// Length of the hash part of a store path name, in nix-base32 characters

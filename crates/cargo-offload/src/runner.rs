@@ -3,9 +3,13 @@
 //! The runner drives three pipes of one child at once. A feeder thread
 //! writes the script, the pack, and later the heartbeat on standard input.
 //! The calling thread reads the status line, then copies standard output.
-//! Standard error is inherited, so it reaches the user unchanged and at
-//! once. Without the feeder thread, a pack larger than the pipe buffer would
-//! block while the script waits for the workspace lock.
+//! A third thread copies standard error to the local standard error at
+//! once, chunk by chunk, unchanged. Without the feeder thread, a pack
+//! larger than the pipe buffer would block while the script waits for the
+//! workspace lock.
+//!
+//! The runner publishes the phases upload and build, the pack bytes
+//! written, and both output streams to the dashboard (D-042).
 //!
 //! A [`CallStop`] stops a running call from another thread.
 
@@ -16,7 +20,7 @@ use std::{
     mem,
     num::NonZeroU16,
     panic,
-    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         Mutex, MutexGuard, PoisonError,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -26,9 +30,17 @@ use std::{
 
 use offload_core::{
     PathMethod, RemoteScript, Repair, ReportMarker, Status, StatusError, TerminalStyle,
+    dashboard::{OutputStream, Phase, Transfer},
     limits::HEARTBEAT_INTERVAL,
 };
 use rustix::process::{Pid, Signal, kill_process};
+
+use crate::dashboard::Publisher;
+
+/// The pack goes to the transport in writes of this size, so the dashboard
+/// sees its bytes while they flow. 64 KiB is the default pipe capacity of
+/// Linux; the size changes only how often the count grows.
+const PACK_WRITE: usize = 64 * 1024;
 
 /// The end of a call.
 #[derive(Debug)]
@@ -172,14 +184,15 @@ pub fn local_terminal_style() -> TerminalStyle {
 }
 
 /// Runs `script` through `transport` and copies the command's standard
-/// output to `output`.
+/// output to `output`, and its standard error to the local standard error.
 ///
 /// `transport` runs [`BOOTSTRAP_COMMAND`](offload_core::BOOTSTRAP_COMMAND):
 /// `ssh ... -- host <bootstrap>` in production, `sh -c <bootstrap>` in
 /// tests. `pack` follows the script on standard input. After `ready`, one
 /// heartbeat line goes to standard input every
 /// [`HEARTBEAT_INTERVAL`](offload_core::limits::HEARTBEAT_INTERVAL) until
-/// the transport exits (D-027).
+/// the transport exits (D-027). `publisher` hears of the upload of the
+/// pack, of `ready`, and of both output streams.
 ///
 /// No signal handler is installed. On Ctrl-C, the local `ssh` and this
 /// process stop; standard input of the remote script then closes, and its
@@ -191,30 +204,46 @@ pub fn run(
     pack: Option<&[u8]>,
     output: &mut impl Write,
     stop: &CallStop,
+    publisher: &Publisher,
 ) -> Result<RunOutcome, RunError> {
     debug_assert_eq!(
         pack.is_some(),
         script.reads_pack(),
         "the client sends a pack exactly when the script reads one"
     );
+    let pack_len = pack.map_or(0, <[u8]>::len);
+    publisher.phase(Phase::Upload(Transfer::new(Some(
+        u64::try_from(pack_len).unwrap_or(u64::MAX),
+    ))));
     let mut child = transport
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(RunError::Spawn)?;
     let stdin = child.stdin.take().expect("stdin is piped above");
     let stdout = child.stdout.take().expect("stdout is piped above");
+    let stderr = child.stderr.take().expect("stderr is piped above");
     let prefix = script.stdin_prefix();
     let (feed_tx, feed_rx) = mpsc::channel();
     let attached = stop.attach(Pid::from_child(&child), feed_tx.clone());
 
+    // The scope also waits for the copy of standard error, which ends when
+    // the transport and its children have closed it.
     thread::scope(|scope| {
-        let feeder = scope.spawn(|| feed(stdin, &prefix, pack, feed_rx));
+        scope.spawn(|| pass_stderr(stderr, publisher));
+        let feeder = scope.spawn(|| feed(stdin, &prefix, pack, feed_rx, publisher));
         // `drive` owns `feed_tx` and drops it when it returns; `detach`
         // drops the clone of the stop. The feeder then sees the end of the
         // channel, which stops the heartbeat, also on an error.
-        let driven = drive(&mut child, stdout, output, script.report_marker(), feed_tx);
+        let mut published = CallOutput { output, publisher };
+        let driven = drive(
+            &mut child,
+            stdout,
+            &mut published,
+            script.report_marker(),
+            feed_tx,
+        );
         let stopped = attached.detach();
         let fed = feeder
             .join()
@@ -245,6 +274,54 @@ pub fn run(
     })
 }
 
+/// Copies standard error of the transport to the local standard error, one
+/// flushed chunk at a time, and to the dashboard. After a failed local
+/// write, it goes on reading without writing, so the transport never
+/// blocks on a full pipe.
+fn pass_stderr(stderr: ChildStderr, publisher: &Publisher) {
+    let mut remote = BufReader::new(stderr);
+    let mut local = Some(io::stderr());
+    loop {
+        let chunk = match remote.fill_buf() {
+            Ok([]) => return,
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        if let Some(writer) = &mut local
+            && writer
+                .write_all(chunk)
+                .and_then(|()| writer.flush())
+                .is_err()
+        {
+            local = None;
+        }
+        publisher.output(OutputStream::Stderr, chunk);
+        let len = chunk.len();
+        remote.consume(len);
+    }
+}
+
+/// Where the standard output of a call goes: `output`, and the dashboard
+/// through `publisher`.
+pub struct CallOutput<'a, W> {
+    pub output: &'a mut W,
+    pub publisher: &'a Publisher,
+}
+
+impl<W: Write> Write for CallOutput<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.output.write(bytes)?;
+        self.publisher
+            .output(OutputStream::Stdout, &bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 /// Writes the script and the pack, waits for `ready`, then writes one
 /// heartbeat line each interval until a stop or until every sender is gone.
 /// Standard input stays open until then, because its end of file stops the
@@ -254,10 +331,12 @@ fn feed(
     prefix: &[u8],
     pack: Option<&[u8]>,
     events: Receiver<Feed>,
+    publisher: &Publisher,
 ) -> io::Result<()> {
     stdin.write_all(prefix)?;
-    if let Some(pack) = pack {
-        stdin.write_all(pack)?;
+    for part in pack.unwrap_or_default().chunks(PACK_WRITE) {
+        stdin.write_all(part)?;
+        publisher.transferred(u64::try_from(part.len()).unwrap_or(u64::MAX));
     }
     stdin.flush()?;
     match events.recv() {
@@ -299,7 +378,7 @@ enum Driven {
 fn drive(
     child: &mut Child,
     stdout: ChildStdout,
-    output: &mut impl Write,
+    output: &mut CallOutput<'_, impl Write>,
     marker: Option<&ReportMarker>,
     feed: Sender<Feed>,
 ) -> Result<Driven, RunError> {
@@ -324,6 +403,7 @@ fn drive(
     };
     // The feeder is gone only after a write error, which `run` reports.
     let _ = feed.send(Feed::Ready);
+    output.publisher.phase(Phase::Build);
 
     let mut split = ReportSplit::new(marker.map(ReportMarker::as_bytes));
     loop {

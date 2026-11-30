@@ -118,6 +118,7 @@ impl Fixture {
                 self.transfer()
             },
             |_| panic!("no lock is held"),
+            |_| {},
         )
     }
 
@@ -309,6 +310,7 @@ fn a_target_folder_outside_the_worktree_stays_remote() {
             CallTime::from_nanos(THIS_CALL),
             |_| panic!("nothing to transfer"),
             |_| panic!("no lock is held"),
+            |_| panic!("nothing to transfer"),
         )
         .expect("no sync");
         let worktree = fixture.dir.parent().expect("the worktree");

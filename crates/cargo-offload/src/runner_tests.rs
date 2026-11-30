@@ -8,10 +8,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use offload_core::{BOOTSTRAP_COMMAND, ScriptBuilder, ScriptCommand, ShellWord};
+use offload_core::{
+    BOOTSTRAP_COMMAND, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord,
+    dashboard::{CallProcess, CallState, ProcessStart},
+};
 use tempfile::TempDir;
 
 use super::*;
+use crate::dashboard::CallInfo;
 
 fn word(value: &str) -> ShellWord {
     ShellWord::quote(value).expect("test values have no NUL byte")
@@ -124,6 +128,7 @@ fn streams_output_in_order_while_the_command_runs() {
         None,
         &mut output,
         &CallStop::default(),
+        &Publisher::disabled(),
     )
     .expect("run");
     assert_eq!(finished_code(outcome), Some(0));
@@ -142,6 +147,7 @@ fn exit_code_of_the_command_passes_through() {
         None,
         &mut output,
         &CallStop::default(),
+        &Publisher::disabled(),
     )
     .expect("run");
     assert_eq!(finished_code(outcome), Some(101));
@@ -173,6 +179,7 @@ fn pack_reaches_the_script_byte_exact() {
         Some(&pack),
         &mut output,
         &CallStop::default(),
+        &Publisher::disabled(),
     )
     .expect("run");
     assert_eq!(finished_code(outcome), Some(0));
@@ -206,6 +213,7 @@ fn repair_status_returns_to_the_caller() {
         None,
         &mut output,
         &CallStop::default(),
+        &Publisher::disabled(),
     )
     .expect("run");
     assert!(matches!(outcome, RunOutcome::Repair(Repair::StaleTree)));
@@ -224,6 +232,7 @@ fn unknown_first_line_is_an_error() {
         None,
         &mut output,
         &CallStop::default(),
+        &Publisher::disabled(),
     )
     .expect_err("no status");
     assert!(matches!(
@@ -281,7 +290,15 @@ fn stop_ends_the_running_command() {
 
     // The runner returns only at the end of standard output, which the
     // blocked command holds until the watcher stops it.
-    let outcome = run(local_bootstrap(), &script, None, &mut output, &stop).expect("run");
+    let outcome = run(
+        local_bootstrap(),
+        &script,
+        None,
+        &mut output,
+        &stop,
+        &Publisher::disabled(),
+    )
+    .expect("run");
     assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
     assert_eq!(output.seen, b"started\n");
 }
@@ -294,8 +311,68 @@ fn stop_before_the_call_stops_the_call_at_once() {
     stop.stop();
     let mut output = Vec::new();
 
-    let outcome = run(local_bootstrap(), &script, None, &mut output, &stop).expect("run");
+    let outcome = run(
+        local_bootstrap(),
+        &script,
+        None,
+        &mut output,
+        &stop,
+        &Publisher::disabled(),
+    )
+    .expect("run");
     assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
+}
+
+/// The pack reader reads the whole pack, then an after-pack step writes on
+/// standard error and fails before `ready`, so the call stays in the
+/// upload phase with its counted bytes.
+#[test]
+fn the_dashboard_counts_the_pack_bytes_and_sees_standard_error() {
+    let fixture = Fixture::new();
+    let pack = vec![b'p'; 3 * PACK_WRITE + 5];
+    let reader = sh(r#"head -c "$1" >/dev/null"#, &[&pack.len().to_string()]);
+    let script = fixture
+        .script(sh("echo never", &[]))
+        .pack_reader(reader)
+        .after_pack(ScriptStep::command(sh("echo applied >&2; exit 3", &[])))
+        .build();
+    let process = CallProcess {
+        pid: 1,
+        start: ProcessStart::new(2),
+    };
+    let info = CallInfo {
+        project: "/p".to_owned(),
+        host: "h".to_owned(),
+        command: vec!["build".to_owned()],
+    };
+    let publisher = Publisher::in_dir(fixture.root.path(), process, info);
+    let mut output = Vec::new();
+
+    let error = run(
+        local_bootstrap(),
+        &script,
+        Some(&pack),
+        &mut output,
+        &CallStop::default(),
+        &publisher,
+    )
+    .expect_err("no status line");
+    assert!(matches!(error, RunError::Status { .. }), "{error:?}");
+    publisher.finish(3);
+
+    let text = fs::read_to_string(fixture.path(&process.file_name())).expect("state file");
+    let call = CallState::parse(&text).expect("parse");
+    let total = u64::try_from(pack.len()).expect("small pack");
+    assert_eq!(
+        call.phase
+            .transfer()
+            .map(|transfer| (transfer.done, transfer.total)),
+        Some((total, Some(total))),
+        "{:?}",
+        call.phase
+    );
+    assert_eq!(call.phase.name(), "upload");
+    assert_eq!(call.output, ["applied"]);
 }
 
 /// The output holds a lone record separator and a cut copy of the marker,

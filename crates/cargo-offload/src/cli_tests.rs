@@ -61,6 +61,7 @@ fn parses_reserved_subcommands() {
         parse(&["--host", "h", "doctor"]).unwrap().command,
         Command::Doctor
     );
+    assert_eq!(parse(&["tui"]).unwrap().command, Command::Tui);
 }
 
 #[test]
@@ -81,20 +82,25 @@ fn resolves_host_and_command() {
         .unwrap();
     assert_eq!(
         invocation,
-        Invocation {
+        Invocation::Remote {
             host: Host("user@box".to_owned()),
-            command: Command::Cargo(os(&["check"])),
+            command: RemoteCommand::Cargo(os(&["check"])),
         }
     );
 }
 
 #[test]
-fn missing_host_is_an_error() {
+fn missing_host_is_an_error_except_for_the_dashboard() {
     let args = OffloadArgs {
         host: None,
         command: Command::Gc,
     };
     assert_eq!(args.resolve(), Err(CliError::MissingHost));
+    let args = OffloadArgs {
+        host: None,
+        command: Command::Tui,
+    };
+    assert_eq!(args.resolve(), Ok(Invocation::Dashboard));
 }
 
 #[test]

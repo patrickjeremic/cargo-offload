@@ -157,3 +157,25 @@ fn host_file_names_hold_no_path_syntax() {
         assert_eq!(host_file_name(host), name, "{host}");
     }
 }
+
+#[test]
+fn a_state_file_is_replaced_atomically() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("call-1-2.json");
+    write_state_file(&path, "first").expect("first write");
+    let mut old = File::open(&path).expect("open the first file");
+    write_state_file(&path, "second").expect("second write");
+    // The rename leaves the open file whole: a reader never sees a part.
+    let mut seen = String::new();
+    old.read_to_string(&mut seen).expect("read the first file");
+    assert_eq!(seen, "first\n");
+    assert_eq!(
+        read_state_file(&path).expect("read"),
+        Some("second".to_owned())
+    );
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(names, [OsString::from("call-1-2.json")]);
+}

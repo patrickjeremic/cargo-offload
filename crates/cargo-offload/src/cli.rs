@@ -39,9 +39,20 @@ pub enum Command {
     Gc,
     /// Check the SSH connection and the tools on the remote host.
     Doctor,
+    /// Show the running and recently finished calls of this machine.
+    Tui,
     /// Any other Cargo subcommand, with all its arguments unchanged. The
     /// first element is the subcommand name.
     #[command(external_subcommand)]
+    Cargo(Vec<OsString>),
+}
+
+/// A command that works on the remote host.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteCommand {
+    Gc,
+    Doctor,
+    /// The Cargo subcommand and its arguments.
     Cargo(Vec<OsString>),
 }
 
@@ -67,21 +78,29 @@ impl Host {
     }
 }
 
-/// A parsed command with its resolved host.
+/// A parsed command, with its resolved host when it needs one.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Invocation {
-    pub host: Host,
-    pub command: Command,
+pub enum Invocation {
+    /// `cargo offload tui`, which reads only local files.
+    Dashboard,
+    /// A command on the remote host `host`.
+    Remote { host: Host, command: RemoteCommand },
 }
 
 impl OffloadArgs {
-    /// Resolves the host. clap has already read `CARGO_OFFLOAD_HOST` when
-    /// `--host` is absent.
+    /// Resolves the host of a remote command. clap has already read
+    /// `CARGO_OFFLOAD_HOST` when `--host` is absent.
     pub fn resolve(self) -> Result<Invocation, CliError> {
+        let command = match self.command {
+            Command::Tui => return Ok(Invocation::Dashboard),
+            Command::Gc => RemoteCommand::Gc,
+            Command::Doctor => RemoteCommand::Doctor,
+            Command::Cargo(args) => RemoteCommand::Cargo(args),
+        };
         let host = self.host.ok_or(CliError::MissingHost)?;
-        Ok(Invocation {
+        Ok(Invocation::Remote {
             host: Host::parse(host)?,
-            command: self.command,
+            command,
         })
     }
 }

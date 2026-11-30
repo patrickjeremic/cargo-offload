@@ -15,30 +15,20 @@
 //!   [`RSYNC_SHELL`] runs rsync over them.
 //! - [`TargetReport`] and [`copy_rules`] drive the target sync, and
 //!   [`BuildScriptEnv`] compares the environment that build scripts track.
-//! - [`limits`] holds the agreed time limits of the transport.
+//! - [`dashboard`] holds the state that each call publishes for
+//!   `cargo offload tui`.
+//! - [`limits`] holds the agreed limits of the transport and the dashboard.
 
+pub mod dashboard;
 pub mod limits;
 mod nix;
 mod paths;
-mod remote_script;
-mod shell_word;
-mod ssh_options;
-mod status;
 mod sync;
+mod transport;
 mod workspace_key;
 
 pub use nix::{DerivationPathError, NixSteps, StoreDerivation};
 pub use paths::{LocalPathError, LocalPathProblem, NamespaceRefusal, PathMethod, SamePaths};
-pub use remote_script::{
-    BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep,
-    TerminalStyle,
-};
-pub use shell_word::{QuoteError, ShellWord};
-pub use ssh_options::{
-    ControlDir, ControlDirError, ControlDirProblem, RSYNC_SHELL, RSYNC_SHELL_HOST,
-    RSYNC_SHELL_OPTIONS, SshCall, SshOptions,
-};
-pub use status::{Repair, Status, StatusError};
 pub use sync::{
     BuildScriptEnv, CallMarker, CallTime, CargoRoots, CargoRootsError, CargoTarget, CheckLane,
     CommitId, CommitIdError, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,
@@ -46,5 +36,10 @@ pub use sync::{
     RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs, TargetReport,
     TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit, copy_rules,
     output_name_hashes, touch_stamp, unit_call_times,
+};
+pub use transport::{
+    BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, QuoteError, RSYNC_SHELL,
+    RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript, Repair, ScriptBuilder, ScriptCleanup,
+    ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions, Status, StatusError, TerminalStyle,
 };
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};

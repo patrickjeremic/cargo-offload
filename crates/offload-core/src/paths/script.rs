@@ -10,7 +10,7 @@ use std::{
 use super::{NamespaceRefusal, PathMethod};
 use crate::{
     QuoteError, ScriptCleanup, ScriptCommand, ShellWord, Status, WorktreeKey,
-    remote_script::push_command_line,
+    transport::push_command_line,
 };
 
 /// Exit code of the namespace setup when an existing part of a local path

@@ -33,8 +33,8 @@ The repository is a Cargo workspace with all crates under `crates/`.
 
 | Crate | Owns | I/O |
 |---|---|---|
-| `offload-core` | Remote script generation, argument quoting, the status-line protocol, workspace keys, selection of the path method, selection of the target folders to sync | None |
-| `cargo-offload` | The binary: clap command line, SSH, git, Nix, and rsync processes, local state files | All |
+| `offload-core` | Remote script generation, argument quoting, the status-line protocol, workspace keys, selection of the path method, selection of the target folders to sync, the call state of the dashboard and its file format | None |
+| `cargo-offload` | The binary: clap command line, SSH, git, Nix, and rsync processes, local state files, the dashboard | All |
 
 The core crate is pure. Its unit tests need no network and no remote host. The tests of the shell crate run the generated remote script locally with `sh` in a temporary folder.
 
@@ -51,8 +51,9 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 | `cargo offload gc` | Deletes remote workspaces that are unused for 30 days (D-014). |
 | `cargo offload doctor` | Checks the SSH connection and the tools on the remote host. |
 | `cargo offload skill` | Prints a usage guide for coding agents in skill format (D-036). |
+| `cargo offload tui` | Shows the running and recently finished calls of this machine in a full-screen view (D-042). See [Dashboard](#dashboard). |
 
-`gc`, `doctor`, and `skill` are reserved names. All other subcommands go to Cargo unchanged.
+`gc`, `doctor`, `skill`, and `tui` are reserved names. All other subcommands go to Cargo unchanged.
 
 The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both accept the forms of `ssh`, so `~/.ssh/config` host aliases work.
 
@@ -64,8 +65,37 @@ What works now, during the rewrite:
 
 - `cargo offload <cargo subcommand> [args]` in Nix mode: the source sync, the dev shell with the parallel check of D-021, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, so local Cargo continues from the remote build.
 - `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
+- `cargo offload tui`: the dashboard.
 - A project without `flake.nix` stops with an error, because plain mode does not exist yet.
 - `gc` and `doctor` stop with an error.
+
+## Dashboard
+
+Each Cargo call publishes its state for `cargo offload tui` (D-042). No call has a switch for it, and the plain output, the exit codes, and Ctrl-C of each call stay the same.
+
+The state files live in the runtime folder, the folder of the SSH control sockets: `$XDG_RUNTIME_DIR/cargo-offload/`, else `cargo-offload-<uid>` with mode `0700` in the temporary folder (see [SSH session](transport.md#ssh-session)).
+
+```text
+$XDG_RUNTIME_DIR/cargo-offload/
+  <hash>                     SSH control socket of a host (%C)
+  call-<pid>-<start>.json    state of one call
+```
+
+- The process ID and the start time of the process name each file, so a reused process ID is not mistaken for the call. On Linux, the start time is field 22 of `/proc/<pid>/stat`.
+- A call writes the file from the moment it knows its worktree: to a temporary file next to it, then a rename, so a reader sees a whole state. It writes at most every 250 ms, and at once at each phase change and at the end (D-050). A writer thread does the writes, so the call never waits for the file. When the folder or a write fails, the call prints one warning line and goes on without the dashboard.
+- The file is one JSON object with a format version: the process ID and start, the worktree path, the host, the Cargo command words, the start time, the phase, the bytes of its transfer, the last 1000 lines of Cargo output (D-050), and at the end the exit code and the end time. A reader skips a file of another version.
+- The phases are `snapshot`, `dev shell` (the dev shell recipe goes to the host), `upload` (the script and the pack go to the host, which applies the pack; it ends at `ready`), `build`, and `target sync`. The list is open: the dashboard shows the name of a phase that it does not know. The repairs `stale tree` and `stale times` publish `snapshot` again.
+- The upload counts the pack bytes that the client writes to the standard input of `ssh`; its total is the pack size. The target sync counts the bytes that `rsync --info=progress2` reports (see [What syncs](target-sync.md#what-syncs)): the bytes of the files that rsync updated, before compression, not the bytes on the wire. Its total is unknown. The speed is the mean since the start of the transfer, so it needs no time window; the download speed of the header is therefore a speed of file bytes.
+- The output is what the call prints of Cargo and of the remote script: both streams, with a carriage return that starts the line again, as Cargo draws its progress bar. The state file keeps at most 4 KiB (4096 bytes) of each line (D-051): the line is cut at a UTF-8 character boundary, the bytes after the cut are dropped until the next newline or carriage return, and the kept part ends with `…`. Only the dashboard copy is cut; the output of the call stays whole.
+- A call of `run` finishes its state with the exit code of the remote part, before the local `cargo run` starts.
+
+`cargo offload tui` reads all state files every 250 ms and redraws (D-050). It removes the file of a running call whose process is gone or whose process ID now has another start time, and the file of a call that finished more than 10 minutes ago (D-050). Each call also removes such files when it starts, so the folder does not grow while no dashboard runs. It shows:
+
+- A header with the total upload and download speed of all running calls, and the number of running and finished calls.
+- A table of the calls, the latest start first: project (the last folder name of the worktree), host, command, phase, a progress bar, bytes, speed, elapsed time, and the exit code of a finished call.
+- The Cargo output of the selected call, with its colors.
+
+The layout, the colors, and the keys follow `mbx tui`: `q`, `Esc`, or Ctrl-C quit, `↑`/`↓` or `k`/`j` select a call, `PgUp`/`PgDn` scroll its output, and `End` follows the latest output. Without a terminal on standard output, `cargo offload tui` prints one line and exits with 1. The terminal returns to its normal state on every exit, also after a panic.
 
 ## Remote requirements
 

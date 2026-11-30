@@ -28,9 +28,10 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, RemoteScript, ReportMarker, RepositoryKey,
-    SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync, StoreDerivation, TargetArgs,
-    TargetReport, TargetReportStep, TerminalStyle, WorktreeKey,
+    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, RemoteScript, Repair, ReportMarker,
+    RepositoryKey, SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync, StoreDerivation,
+    TargetArgs, TargetReport, TargetReportStep, TerminalStyle, WorktreeKey,
+    dashboard::{Phase, Transfer},
 };
 
 use self::{
@@ -46,9 +47,10 @@ use self::{
 pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost, target::TargetCreation};
 use crate::{
     cli::Host,
+    dashboard::{CallInfo, Publisher},
     local_state::{load_or_create_client_id, random_bytes, state_dir},
     nix::{EnvMode, Flake, NixCli, NixState, NixSystem, system_query},
-    runner::{self, RunOutcome, local_terminal_style},
+    runner::{self, CallOutput, RunOutcome, local_terminal_style},
     ssh_session::SshSession,
     sync::{confirmed::ConfirmedSnapshots, snapshot::Repository},
 };
@@ -61,6 +63,10 @@ const REMOTE_ROOT: &str = ".cache/cargo-offload";
 /// folder, syncs the target, and returns the exit code of Cargo. For `run`
 /// and its alias `r`, it builds remotely and returns the exit code of the
 /// local `cargo run` (D-007).
+///
+/// The call publishes its state for `cargo offload tui` from the moment it
+/// knows its worktree. It finishes with the exit code of the remote part,
+/// before a local `cargo run` starts (D-042).
 pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     let current_dir = env::current_dir().map_err(CargoError::CurrentDir)?;
     let local = LocalContext {
@@ -72,20 +78,59 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     };
 
     let local_run = LocalRun::split(args);
-    let remote_args = local_run.as_ref().map(LocalRun::remote_args);
-    let remote_args = remote_args.as_deref().unwrap_or(args);
     let repository = Repository::discover(&current_dir)?;
+    let publisher = Publisher::start(CallInfo {
+        project: repository.worktree().display().to_string(),
+        host: host.as_str().to_owned(),
+        command: args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+    });
+    let remote = run_remote(
+        host,
+        args,
+        &current_dir,
+        &local,
+        local_run.as_ref(),
+        repository,
+        &publisher,
+    );
+    publisher.finish(match &remote {
+        Ok(code) => *code,
+        Err(error) => error.exit_code(),
+    });
+
+    let code = remote?;
+    match local_run {
+        Some(local_run) if code == 0 => run_locally(&local_run),
+        Some(_) | None => Ok(code),
+    }
+}
+
+/// The remote part of [`run`]: the remote call and the target sync.
+fn run_remote(
+    host: Host,
+    args: &[OsString],
+    current_dir: &Path,
+    local: &LocalContext,
+    local_run: Option<&LocalRun>,
+    repository: Repository,
+    publisher: &Publisher,
+) -> Result<u8, CargoError> {
+    let remote_args = local_run.map(LocalRun::remote_args);
+    let remote_args = remote_args.as_deref().unwrap_or(args);
     let laned = with_check_lane(
         remote_args,
         &local.target_creation,
         repository.worktree(),
-        &current_dir,
+        current_dir,
     )?;
     let client = load_or_create_client_id(&local.state_dir)?;
     let command = CargoCommand::new(
         repository,
-        &current_dir,
-        &local,
+        current_dir,
+        local,
         &host,
         client,
         laned.as_deref().unwrap_or(remote_args),
@@ -100,7 +145,7 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     })?;
     if local_run.is_some() && system != local.system {
         return Err(CargoError::RunCrossSystem {
-            local: local.system,
+            local: local.system.clone(),
             remote: system,
         });
     }
@@ -110,19 +155,17 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
         session: &session,
         nix: &nix,
     };
-    let code = command.run(
+    command.run(
         &remote,
         &nix,
         &nix_state,
         &path_methods,
         &system,
-        &mut io::stdout().lock(),
-    )?;
-
-    match local_run {
-        Some(local_run) if code == 0 => run_locally(&local_run),
-        Some(_) | None => Ok(code),
-    }
+        &mut CallOutput {
+            output: &mut io::stdout().lock(),
+            publisher,
+        },
+    )
 }
 
 /// Runs `cargo run` locally and returns its exit code, or 128 plus the
@@ -301,7 +344,7 @@ impl CargoCommand {
         state: &NixState,
         methods: &PathMethods,
         system: &NixSystem,
-        output: &mut impl Write,
+        output: &mut CallOutput<'_, impl Write>,
     ) -> Result<u8, CargoError> {
         let target = if *system == self.local_system {
             let nonce = random_bytes::<MARKER_NONCE_LEN>().map_err(CargoError::Random)?;
@@ -328,8 +371,9 @@ impl CargoCommand {
                 remote.script_command(),
                 &script,
                 sync.pack.as_deref(),
-                output,
+                &mut *output.output,
                 dev_shell.stop(),
+                output.publisher,
             )
             .map_err(CargoError::from_run)?;
             // D-021: no result counts before the evaluation confirmed the
@@ -362,11 +406,24 @@ impl CargoCommand {
                     }
                     // A lost connection ends here, before the sync.
                     let code = cargo_exit(exit)?;
-                    self.finish_target(remote, &target, system, report, sync.call)?;
+                    self.finish_target(
+                        remote,
+                        &target,
+                        system,
+                        report,
+                        sync.call,
+                        output.publisher,
+                    )?;
                     return Ok(code);
                 }
                 RunOutcome::Repair(repair) => {
                     repairs.record(repair)?;
+                    output.publisher.phase(match repair {
+                        Repair::StaleEnv => Phase::DevShell,
+                        Repair::StaleTree | Repair::StaleTimes | Repair::MissingRustup => {
+                            Phase::Snapshot
+                        }
+                    });
                     self.repair(repair, remote, dev_shell.drv(), &mut sync)?;
                 }
                 RunOutcome::Stopped => {
@@ -381,7 +438,8 @@ impl CargoCommand {
     }
 
     /// Syncs the remote target folder into the local worktree after Cargo
-    /// exited (`docs/target-sync.md`), or says that it stays remote.
+    /// exited (`docs/target-sync.md`), or says that it stays remote. The
+    /// sync publishes its phase and its bytes to `publisher`.
     fn finish_target(
         &self,
         remote: &impl RemoteHost,
@@ -389,6 +447,7 @@ impl CargoCommand {
         system: &NixSystem,
         report: Option<Vec<u8>>,
         call: CallTime,
+        publisher: &Publisher,
     ) -> Result<(), CargoError> {
         let host = self.host.as_str();
         match target {
@@ -402,6 +461,7 @@ impl CargoCommand {
                 Ok(())
             }
             TargetPlan::Sync { .. } => {
+                publisher.phase(Phase::TargetSync(Transfer::new(None)));
                 let report = report.ok_or(TargetSyncError::NoReport)?;
                 let report = TargetReport::parse(&report).map_err(TargetSyncError::Report)?;
                 let synced = sync_target(
@@ -415,6 +475,7 @@ impl CargoCommand {
                             lock.display()
                         );
                     },
+                    |done| publisher.transfer_done(done),
                 )?;
                 match synced {
                     TargetSync::Copied => warn_tracked_env(&report, &self.local_target),

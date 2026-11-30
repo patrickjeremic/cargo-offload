@@ -435,3 +435,11 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: Four updates a second keep progress bars fluid and cost one small file write for each call. 1000 lines hold a long compile error. 10 minutes give time to look at the result after a build ends. The user agreed the values on 2026-11-30.
 - Consequences/constraints: Output beyond 1000 lines stays in the terminal of the call only.
 - Owning architecture section: [Command surface](architecture.md#command-surface)
+
+**D-051 - The dashboard copy cuts a line at 4 KiB**
+- Status: Accepted
+- Decision: In the copy of the Cargo output that a call keeps for the dashboard, a line longer than 4 KiB is cut and ends with a mark. The terminal of the call always gets the full output. The download speed of the target sync counts the bytes of the files that rsync writes (its `--info=progress2` output), not the bytes on the connection.
+- Alternatives considered: No limit on the line length. Count the bytes on the connection, which needs the ssh of rsync to run through the tool.
+- Rationale: A line without a newline would otherwise grow without a bound in memory; 4 KiB keeps long Rust type errors readable. The file bytes need no relay of the rsync connection. The user agreed both on 2026-11-30 and approved the dashboard from captures of two parallel calls.
+- Consequences/constraints: With compression, the connection carries fewer bytes than the dashboard shows for the download.
+- Owning architecture section: [Command surface](architecture.md#command-surface)

@@ -1,0 +1,148 @@
+//! The last lines of Cargo output of one call, for its state file.
+
+use std::collections::VecDeque;
+
+use crate::limits::{OUTPUT_LINE_BYTES_MAX, OUTPUT_LINES_MAX};
+
+/// The mark at the end of a line that lost its bytes beyond
+/// [`OUTPUT_LINE_BYTES_MAX`].
+const CUT_MARK: char = '…';
+
+/// The output stream that a chunk came from. Each stream keeps its own
+/// unfinished line, so two streams never mix inside one line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// The last [`OUTPUT_LINES_MAX`] lines of the output of a call.
+///
+/// A carriage return starts the line again, as on a terminal: Cargo draws
+/// its progress bar that way, so the tail keeps only the latest bar. The
+/// unfinished line of each stream counts as a line, so the bar shows
+/// before its line ends. Bytes that are not UTF-8 become U+FFFD.
+///
+/// A line keeps at most [`OUTPUT_LINE_BYTES_MAX`] bytes, cut at a UTF-8
+/// character boundary; the bytes after the cut are dropped until the next
+/// newline or carriage return, and the kept part ends with [`CUT_MARK`].
+/// Only this copy is cut; the output of the call stays whole.
+#[derive(Debug, Default)]
+pub struct OutputTail {
+    lines: VecDeque<String>,
+    stdout: Partial,
+    stderr: Partial,
+}
+
+/// The unfinished line of one stream.
+#[derive(Debug, Default)]
+struct Partial {
+    text: Vec<u8>,
+    /// A carriage return came: the next byte starts the line again.
+    restart: bool,
+    /// The line reached the cap: its next bytes are dropped.
+    cut: bool,
+}
+
+impl Partial {
+    fn push(&mut self, byte: u8) {
+        if self.restart {
+            self.text.clear();
+            self.restart = false;
+            self.cut = false;
+        }
+        if self.cut {
+            return;
+        }
+        if self.text.len() < OUTPUT_LINE_BYTES_MAX {
+            self.text.push(byte);
+            return;
+        }
+        self.text.truncate(char_boundary(&self.text));
+        self.cut = true;
+    }
+
+    /// The line as text, with the mark when it was cut.
+    fn display(&self) -> String {
+        let mut line = String::from_utf8_lossy(&self.text).into_owned();
+        if self.cut {
+            line.push(CUT_MARK);
+        }
+        line
+    }
+
+    fn take_line(&mut self) -> String {
+        let line = self.display();
+        self.text.clear();
+        self.restart = false;
+        self.cut = false;
+        line
+    }
+}
+
+/// The length of `text` without an unfinished UTF-8 character at its end.
+/// Invalid bytes before it stay; they become U+FFFD later.
+fn char_boundary(text: &[u8]) -> usize {
+    let tail_start = text.len().saturating_sub(4);
+    let Some(lead) = (tail_start..text.len())
+        .rev()
+        .find(|&index| text[index] & 0b1100_0000 != 0b1000_0000)
+    else {
+        return text.len();
+    };
+    let width = match text[lead] {
+        0b1111_0000.. => 4,
+        0b1110_0000.. => 3,
+        0b1100_0000.. => 2,
+        _ => 1,
+    };
+    if lead + width > text.len() {
+        lead
+    } else {
+        text.len()
+    }
+}
+
+impl OutputTail {
+    /// Adds a chunk of `stream`, which can end inside a line.
+    pub fn push(&mut self, stream: OutputStream, chunk: &[u8]) {
+        let partial = match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
+        };
+        for &byte in chunk {
+            match byte {
+                b'\n' => {
+                    let line = partial.take_line();
+                    if self.lines.len() == OUTPUT_LINES_MAX {
+                        self.lines.pop_front();
+                    }
+                    self.lines.push_back(line);
+                }
+                b'\r' => partial.restart = true,
+                _ => partial.push(byte),
+            }
+        }
+        debug_assert!(
+            self.lines.len() <= OUTPUT_LINES_MAX,
+            "push drops the oldest line before it adds one (D-050)"
+        );
+    }
+
+    /// The last [`OUTPUT_LINES_MAX`] lines, oldest first, with the
+    /// unfinished lines of standard output and standard error last.
+    pub fn lines(&self) -> Vec<String> {
+        let partials = [&self.stdout, &self.stderr]
+            .into_iter()
+            .filter(|partial| !partial.text.is_empty())
+            .map(Partial::display);
+        let mut lines: Vec<String> = self.lines.iter().cloned().chain(partials).collect();
+        let excess = lines.len().saturating_sub(OUTPUT_LINES_MAX);
+        lines.drain(..excess);
+        lines
+    }
+}
+
+#[cfg(test)]
+#[path = "output_tail_tests.rs"]
+mod tests;

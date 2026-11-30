@@ -1,7 +1,9 @@
 //! Local folders of the client: the state folder with the client ID and
-//! the state files, and the folder of the SSH control sockets.
+//! the state files, and the runtime folder with the SSH control sockets
+//! and the call states of the dashboard.
 
 use std::{
+    env,
     error::Error,
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
@@ -43,6 +45,16 @@ pub fn control_dir_path(xdg_runtime_dir: Option<OsString>, temp_dir: &Path, uid:
 
 fn absolute(value: Option<OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
+/// The runtime folder of the current user, from `XDG_RUNTIME_DIR` or the
+/// temporary folder, prepared with [`prepare_control_dir`]: the folder of
+/// the SSH control sockets and of the call state files of the dashboard.
+pub fn runtime_dir() -> Result<(PathBuf, ControlDir), LocalStateError> {
+    let uid = rustix::process::getuid().as_raw();
+    let path = control_dir_path(env::var_os("XDG_RUNTIME_DIR"), &env::temp_dir(), uid);
+    let control_dir = prepare_control_dir(&path, uid)?;
+    Ok((path, control_dir))
 }
 
 /// Checks the control socket folder, then creates it with mode `0700`.

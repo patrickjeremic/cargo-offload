@@ -23,7 +23,10 @@ use offload_core::{
 };
 use tempfile::TempDir;
 
-use crate::runner::{CallStop, RunError, RunOutcome, run};
+use crate::{
+    dashboard::Publisher,
+    runner::{CallStop, RunError, RunOutcome, run},
+};
 
 const DRV: &str = "/nix/store/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc-nix-shell.drv";
 const HASH: &str = "0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc";
@@ -284,6 +287,7 @@ exec "$@"
             pack,
             &mut output,
             &CallStop::default(),
+            &Publisher::disabled(),
         );
         (outcome, output)
     }

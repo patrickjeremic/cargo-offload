@@ -15,6 +15,9 @@ rustix = { version = "1.1", features = ["fs", "process", "termios"] }
 # Parsing
 serde_json = "1.0"
 
+# Terminal user interface, with the same library and features as `mbx tui`
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+
 # Testing
 tempfile = "3.27"
 

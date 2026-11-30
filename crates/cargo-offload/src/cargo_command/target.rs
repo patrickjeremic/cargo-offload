@@ -9,16 +9,18 @@ use std::{
     ffi::OsString,
     fmt::{self, Display, Formatter},
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind, Write},
+    io::{self, BufRead, BufReader, ErrorKind, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{ChildStdout, Command, ExitStatus, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use offload_core::{
     BuildScriptEnv, CallTime, CargoTarget, EnvDifference, FingerprintJsonError,
     HASHED_OUTPUT_FOLDERS, ProfileDir, RemoteRsync, TargetReport, TargetReportError, TargetUnit,
-    WorktreeKey, WrittenUnit, copy_rules, output_name_hashes,
+    WorktreeKey, WrittenUnit, copy_rules,
+    dashboard::{RsyncProgress, RsyncRecord},
+    output_name_hashes,
 };
 use rustix::{
     fs::{FlockOperation, flock},
@@ -328,12 +330,14 @@ pub struct TargetTransfer {
 ///   arrives with the remote times.
 /// - `doc/` syncs only when a reported call wrote a doc unit; otherwise the
 ///   local `doc/` stays as it is.
+/// - `on_progress` hears the bytes that rsync has copied so far.
 pub fn sync_target(
     report: &TargetReport,
     local: &LocalTarget,
     call: CallTime,
     transfer: impl FnOnce(&str) -> TargetTransfer,
     on_wait: impl FnMut(&Path),
+    on_progress: impl FnMut(u64),
 ) -> Result<TargetSync, TargetSyncError> {
     let folder = match report.target() {
         CargoTarget::Worktree(folder) => folder,
@@ -360,6 +364,7 @@ pub fn sync_target(
         transfer(folder),
         &dir,
         &copy_rules(profiles, &kept, report.docs()),
+        on_progress,
     )?;
     set_unit_times(&dir, report.written())?;
     local.record_synced(call)?;
@@ -428,29 +433,77 @@ fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
 /// would look unchanged, and a rebuilt output of the same size would keep
 /// its old local content under the new time. `--modify-window=-1` compares
 /// the nanoseconds too (rsync 3.1.3 or later on the receiving side).
-fn copy(transfer: TargetTransfer, target: &Path, rules: &str) -> Result<(), TargetSyncError> {
+///
+/// `--info=progress2` (rsync 3.1.0 or later on this machine) reports the
+/// bytes copied so far on standard output; they go to `on_progress`, and
+/// any other text of standard output reaches the local standard output.
+fn copy(
+    transfer: TargetTransfer,
+    target: &Path,
+    rules: &str,
+    mut on_progress: impl FnMut(u64),
+) -> Result<(), TargetSyncError> {
     let TargetTransfer { mut rsync, source } = transfer;
     let mut destination = target.as_os_str().to_owned();
     destination.push("/");
     let mut child = rsync
-        .args(["-a", "-H", "-z", "--modify-window=-1", "--filter=. -"])
+        .args([
+            "-a",
+            "-H",
+            "-z",
+            "--modify-window=-1",
+            "--info=progress2",
+            "--filter=. -",
+        ])
         .arg(source)
         .arg(destination)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .map_err(TargetSyncError::RsyncSpawn)?;
+    // rsync reads all rules before it writes any progress, so the rules
+    // and the progress need no second thread.
     let written = child
         .stdin
         .take()
         .expect("stdin is piped above")
         .write_all(rules.as_bytes());
+    let read = read_progress(
+        child.stdout.take().expect("stdout is piped above"),
+        &mut on_progress,
+    );
     let status = child.wait().map_err(TargetSyncError::RsyncSpawn)?;
     if !status.success() {
         return Err(TargetSyncError::Rsync(status));
     }
     // rsync reads all rules before it starts, so a write error with a
     // successful rsync cannot happen; report it anyway.
-    written.map_err(TargetSyncError::RsyncSpawn)
+    written.and(read).map_err(TargetSyncError::RsyncSpawn)
+}
+
+/// Reads the standard output of rsync until its end: each progress record
+/// goes to `on_progress`, each other record to the local standard output.
+fn read_progress(stdout: ChildStdout, on_progress: &mut impl FnMut(u64)) -> io::Result<()> {
+    let mut stdout = BufReader::new(stdout);
+    let mut records = RsyncProgress::default();
+    let mut local = io::stdout().lock();
+    let mut on_record = |record: RsyncRecord<'_>| match record {
+        RsyncRecord::Progress(bytes) => on_progress(bytes),
+        RsyncRecord::Other(text) => {
+            let _ = local.write_all(text).and_then(|()| local.write_all(b"\n"));
+        }
+    };
+    loop {
+        let chunk = stdout.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        records.push(chunk, &mut on_record);
+        let len = chunk.len();
+        stdout.consume(len);
+    }
+    records.finish(&mut on_record);
+    local.flush()
 }
 
 /// Sets the modification time of every file of each `written` unit in the

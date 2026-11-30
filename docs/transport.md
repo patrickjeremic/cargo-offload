@@ -188,6 +188,7 @@ The report starts with a marker line: an ASCII record separator (byte 0x1e), `ca
 The Cargo call uses no TTY, because the call carries a binary pack on its standard input.
 
 - When the local standard error is a terminal, the client sets `CARGO_TERM_COLOR=always`, `CARGO_TERM_PROGRESS_WHEN=always`, and `CARGO_TERM_PROGRESS_WIDTH` from the local terminal width.
+- The client copies both output streams of the call itself: standard output after the status line, and standard error from a thread that writes each chunk to the local standard error at once, unchanged. Both copies also feed the last lines of output to the dashboard (see [Dashboard](architecture.md#dashboard)). After a failed write to the local standard error, the thread keeps reading, so the call never blocks on a full pipe.
 - After the pack, the client keeps standard input open and writes nothing more. When the client stops, for example after Ctrl-C or `SIGKILL`, the session closes. The remote standard input then reaches end of file.
 - The script starts Cargo as an asynchronous list. In a shell without job control, an asynchronous list gets `/dev/null` as standard input. Cargo therefore never reads the input stream.
 - A watcher subshell reads the saved standard input until end of file. Then it sends `SIGTERM` to the process group of the script.

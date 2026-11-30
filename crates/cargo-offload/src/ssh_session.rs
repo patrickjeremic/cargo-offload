@@ -2,7 +2,6 @@
 //! "SSH session").
 
 use std::{
-    env,
     error::Error,
     fmt::{self, Display, Formatter},
     io,
@@ -15,7 +14,7 @@ use offload_core::{
 
 use crate::{
     cli::Host,
-    local_state::{LocalStateError, control_dir_path, prepare_control_dir},
+    local_state::{LocalStateError, runtime_dir},
 };
 
 /// A host with a running master connection.
@@ -34,9 +33,7 @@ impl SshSession {
     /// forwards the agent (`docs/transport.md`, section "Agent
     /// forwarding").
     pub fn open(host: Host) -> Result<Self, SessionError> {
-        let uid = rustix::process::getuid().as_raw();
-        let path = control_dir_path(env::var_os("XDG_RUNTIME_DIR"), &env::temp_dir(), uid);
-        let control_dir = prepare_control_dir(&path, uid).map_err(SessionError::LocalState)?;
+        let (_, control_dir) = runtime_dir().map_err(SessionError::LocalState)?;
         let session = Self {
             host,
             options: SshOptions::new(control_dir),

@@ -16,6 +16,9 @@ clap.workspace = true
 # Operating system
 rustix.workspace = true
 
+# Terminal user interface
+ratatui.workspace = true
+
 # Workspace crates
 offload-core.workspace = true
 

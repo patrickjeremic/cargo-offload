@@ -7,10 +7,10 @@
 
 use std::num::NonZeroU16;
 
+use super::status::{Repair, Status};
 use crate::{
     SamePaths, ShellWord,
     limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
-    status::{Repair, Status},
     sync::{ReportMarker, TargetReportStep},
 };
 

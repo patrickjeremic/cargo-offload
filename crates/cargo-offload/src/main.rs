@@ -2,6 +2,7 @@
 
 mod cargo_command;
 mod cli;
+mod dashboard;
 mod local_state;
 mod nix;
 mod runner;
@@ -12,7 +13,7 @@ use std::{error::Error, process::ExitCode};
 
 use clap::Parser;
 
-use crate::cli::{CargoCli, Command};
+use crate::cli::{CargoCli, Invocation, RemoteCommand};
 
 fn main() -> ExitCode {
     let CargoCli::Offload(args) = CargoCli::parse();
@@ -23,9 +24,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let name = match invocation.command {
-        Command::Cargo(args) => {
-            return match cargo_command::run(invocation.host, &args) {
+    let name = match invocation {
+        Invocation::Dashboard => {
+            return match dashboard::show() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    report(&error);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Invocation::Remote {
+            host,
+            command: RemoteCommand::Cargo(args),
+        } => {
+            return match cargo_command::run(host, &args) {
                 Ok(code) => ExitCode::from(code),
                 Err(error) => {
                     report(&error);
@@ -33,8 +46,14 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Gc => "gc",
-        Command::Doctor => "doctor",
+        Invocation::Remote {
+            command: RemoteCommand::Gc,
+            ..
+        } => "gc",
+        Invocation::Remote {
+            command: RemoteCommand::Doctor,
+            ..
+        } => "doctor",
     };
     eprintln!("error: `cargo offload {name}` is not implemented yet");
     ExitCode::FAILURE

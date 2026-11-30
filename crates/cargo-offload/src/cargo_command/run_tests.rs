@@ -25,7 +25,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use offload_core::{BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair};
+use offload_core::{
+    BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair,
+    dashboard::{CallProcess, CallState, ProcessStart},
+};
 use tempfile::TempDir;
 
 use super::*;
@@ -367,6 +370,15 @@ fi
     }
 
     fn run_command(&self, command: &CargoCommand) -> (Result<u8, CargoError>, String) {
+        self.run_published(command, &Publisher::disabled())
+    }
+
+    /// One call of `command` that publishes its state to `publisher`.
+    fn run_published(
+        &self,
+        command: &CargoCommand,
+        publisher: &Publisher,
+    ) -> (Result<u8, CargoError>, String) {
         let nix = NixCli::with_program(self.path("lnix").into_os_string());
         let mut output = Vec::new();
         let result = command.run(
@@ -375,7 +387,10 @@ fi
             &self.state(),
             &PathMethods::new(&self.path("state")),
             &system(),
-            &mut output,
+            &mut CallOutput {
+                output: &mut output,
+                publisher,
+            },
         );
         (result, String::from_utf8(output).expect("UTF-8 output"))
     }
@@ -1176,5 +1191,44 @@ fn the_target_folder_follows_the_arguments_of_the_command() {
     assert_eq!(
         metadata,
         ["metadata --no-deps --format-version 1 --config a=1 -Zx --manifest-path=Cargo.toml"]
+    );
+}
+
+/// The dashboard state of a call through the real runner: the last phase
+/// with the bytes that rsync copied, the output of Cargo, and the end.
+#[test]
+fn a_call_publishes_its_state_and_finishes_its_file() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+    let dashboard = fixture.path("dashboard");
+    let process = CallProcess {
+        pid: 9,
+        start: ProcessStart::new(90),
+    };
+    let info = CallInfo {
+        project: path_str(&fixture.user()).to_owned(),
+        host: "test-host".to_owned(),
+        command: vec!["build".to_owned()],
+    };
+    let publisher = Publisher::in_dir(&dashboard, process, info);
+    let command = fixture
+        .command(&fixture.user(), &["build"])
+        .expect("command");
+
+    let (result, output) = fixture.run_published(&command, &publisher);
+    let code = result.expect("call");
+    assert_eq!((code, output.as_str()), (0, "ran build\n"));
+    publisher.finish(code);
+
+    let text = fs::read_to_string(dashboard.join(process.file_name())).expect("state file");
+    let call = CallState::parse(&text).expect("parse");
+    assert_eq!(call.finished.map(|finished| finished.exit_code), Some(0));
+    let Phase::TargetSync(transfer) = call.phase else {
+        panic!("the target sync is the last phase: {:?}", call.phase);
+    };
+    assert!(transfer.done > 0, "rsync reported its bytes: {transfer:?}");
+    assert!(
+        call.output.iter().any(|line| line == "ran build"),
+        "{:?}",
+        call.output
     );
 }
