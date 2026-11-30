@@ -18,14 +18,17 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     thread,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use offload_core::{BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair};
 use tempfile::TempDir;
 
 use super::*;
-use crate::nix::NixError;
+use crate::{
+    cargo_command::target::{TargetSyncError, TargetTransfer},
+    nix::NixError,
+};
 
 const CLIENT: ClientId = ClientId::from_bytes([7; ClientId::LEN]);
 const DRV_A: &str = "/nix/store/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc-nix-shell.drv";
@@ -105,6 +108,9 @@ fn user_repo(dir: &Path, flake: bool) {
         write(&dir.join(format!("data/file{index}.txt")), &content);
     }
     write(&dir.join("crates/app/lib.rs"), "fn one() {}\nfn two() {}\n");
+    // As `cargo new` writes it: the snapshot then leaves the local target
+    // out.
+    write(&dir.join(".gitignore"), "/target\n");
     if flake {
         write(&dir.join("flake.nix"), "{ }\n");
     }
@@ -172,6 +178,15 @@ impl Fixture {
         (fixture, fifos)
     }
 
+    /// A fixture whose remote store holds the dev shell `DRV_A` and whose
+    /// Cargo builds `LIB_UNIT` as `lib-v1`.
+    fn building_the_library() -> (Self, Fifos) {
+        let (fixture, fifos) = Self::new();
+        fixture.in_remote_store(DRV_A);
+        fixture.control("units", &format!("{LIB_UNIT} lib-v1"));
+        (fixture, fifos)
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -223,17 +238,55 @@ exec "$@"
 "#
             ),
         );
-        // Logs the derivation hash of its dev shell, its folder, and its
-        // arguments. With `block-<hash>`, it blocks until a signal ends it.
+        // `cargo metadata` logs its arguments and names the target folder
+        // of the control file `target-dir`, relative to the folder of the
+        // call as `CARGO_TARGET_DIR`, else `target` of the work tree, or
+        // fails with the control file `metadata-fail`.
+        //
+        // A build logs the derivation hash of its dev shell, its folder, and
+        // its arguments. With `block-<hash>`, it blocks until a signal ends
+        // it. The remote clock is a fixed timeline, so no file time depends
+        // on the clock: call n starts at 2100-01-01 00:n:00, which the fake
+        // gives the marker of the call (the newest call time), and writes
+        // each unit of the control file `units` (`<unit folder> <content>`
+        // per line) in the build-dir layout of the target folder at 00:n:30.
+        let target = self.remote_src().join("target");
+        let target = path_str(&target);
+        let calls = self.remote_calls();
+        let calls = path_str(&calls);
         executable(
             &rbin.join("cargo"),
             &format!(
-                r#"h=${{FAKE_PROFILE%/profile}}
+                r#"t=$(cat '{ctl}'/target-dir 2>/dev/null || echo '{target}')
+case $t in /*) ;; *) t=$(pwd -P)/$t ;; esac
+if [ "$1" = metadata ]; then
+  printf '%s\n' "$*" >>'{log}'
+  if [ -e '{ctl}'/metadata-fail ]; then
+    echo 'error: could not find `Cargo.toml`' >&2
+    exit 101
+  fi
+  printf '{{"packages":[],"resolve":null,"target_directory":"%s","version":1}}\n' "$t"
+  exit 0
+fi
+h=${{FAKE_PROFILE%/profile}}
 h=${{h##*/}}
 printf 'cargo %s %s %s\n' "$h" "$(pwd -P)" "$*" >>'{log}'
 if [ -e '{ctl}'/block-"$h" ]; then
   printf 'blocked\n' >'{events}'
   read -r _ <'{never}'
+fi
+n=$(printf %02d "$(grep -c '^cargo ' '{log}')")
+touch -t "2100010100$n.00" '{calls}'/"$(ls '{calls}' | tail -n 1)"
+if [ -f '{ctl}'/units ]; then
+  while read -r unit content; do
+    [ -n "$unit" ] || continue
+    p=${{unit%%/build/*}}
+    mkdir -p "$t/$unit"/fingerprint "$t/$unit"/out
+    : >"$t/$p"/.cargo-lock
+    echo "$content" >"$t/$unit"/fingerprint/dep-lib-app
+    echo "$content" >"$t/$unit"/out/libapp.rlib
+    touch -t "2100010100$n.30" "$t/$unit"/fingerprint/dep-lib-app "$t/$unit"/out/libapp.rlib
+  done <'{ctl}'/units
 fi
 printf 'ran %s\n' "$*"
 printf 'done %s\n' "$h" >'{events}'
@@ -274,11 +327,27 @@ fi
     }
 
     fn command_os(&self, dir: &Path, args: &[OsString]) -> Result<CargoCommand, CargoError> {
+        self.command_on(dir, args, system())
+    }
+
+    /// A command from a local machine of system `local_system`.
+    fn command_on(
+        &self,
+        dir: &Path,
+        args: &[OsString],
+        local_system: NixSystem,
+    ) -> Result<CargoCommand, CargoError> {
         let repository = Repository::discover_with(dir, isolated_git).expect("discover");
+        let local = LocalContext {
+            cargo_home: self.cargo_home(),
+            state_dir: self.path("state"),
+            system: local_system,
+            target_creation: TargetCreation::Plain,
+        };
         CargoCommand::new(
             repository,
             dir,
-            &self.cargo_home(),
+            &local,
             &host(),
             CLIENT,
             args,
@@ -295,6 +364,10 @@ fi
     /// One `cargo offload <args>` in `dir`: the exit code and the output.
     fn run(&self, dir: &Path, args: &[&str]) -> (Result<u8, CargoError>, String) {
         let command = self.command(dir, args).expect("command");
+        self.run_command(&command)
+    }
+
+    fn run_command(&self, command: &CargoCommand) -> (Result<u8, CargoError>, String) {
         let nix = NixCli::with_program(self.path("lnix").into_os_string());
         let mut output = Vec::new();
         let result = command.run(
@@ -306,6 +379,11 @@ fi
             &mut output,
         );
         (result, String::from_utf8(output).expect("UTF-8 output"))
+    }
+
+    /// The local target of the user worktree.
+    fn local_target(&self) -> PathBuf {
+        self.user().join("target")
     }
 
     fn state(&self) -> NixState {
@@ -326,6 +404,28 @@ fi
         self.path("home/.cache/cargo-offload/ws")
             .join(self.worktree().as_str())
             .join("src")
+    }
+
+    /// The call markers of the worktree in the remote home, sorted.
+    fn remote_calls(&self) -> PathBuf {
+        self.path("home/.cache/cargo-offload/ws")
+            .join(self.worktree().as_str())
+            .join("calls")
+    }
+
+    fn marker_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.remote_calls())
+            .expect("calls")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("UTF-8")
+            })
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     fn log(&self) -> Vec<String> {
@@ -422,6 +522,22 @@ impl RemoteHost for Fixture {
             self.in_remote_store(drv.as_str());
         }
         Ok(())
+    }
+
+    /// A local rsync from the remote home. With the control file
+    /// `transfer-fail`, the source is missing, so rsync fails.
+    fn target_transfer(&self, remote_dir: &str) -> TargetTransfer {
+        let dir = if self.path("ctl/transfer-fail").exists() {
+            "missing"
+        } else {
+            remote_dir
+        };
+        let mut source = self.path("home").join(dir).into_os_string();
+        source.push("/");
+        TargetTransfer {
+            rsync: Command::new("rsync"),
+            source,
+        }
     }
 }
 
@@ -711,16 +827,319 @@ fn invalid_commands_are_refused_before_any_call() {
         .expect_err("toolchain");
     assert!(matches!(error, CargoError::Toolchain(_)), "{error:?}");
 
-    for run in ["run", "r"] {
-        let error = fixture
-            .command(&fixture.user(), &[run, "--release"])
-            .expect_err("run");
-        assert!(matches!(error, CargoError::RunNotYet), "{run}: {error:?}");
-    }
-
     let plain = fixture.path("plain");
     user_repo(&plain, false);
     let error = fixture.command(&plain, &["build"]).expect_err("plain");
     assert!(matches!(error, CargoError::PlainMode), "{error:?}");
     assert!(fixture.log().is_empty(), "no process ran");
+}
+
+const TEST_UNIT: &str = "debug/build/app/aaaaaaaaaaaaaaaa";
+const LIB_UNIT: &str = "debug/build/app/bbbbbbbbbbbbbbbb";
+
+fn fingerprint(target: &Path, unit: &str) -> PathBuf {
+    target.join(unit).join("fingerprint/dep-lib-app")
+}
+
+fn output_of(target: &Path, unit: &str) -> String {
+    fs::read_to_string(target.join(unit).join("out/libapp.rlib")).expect("output")
+}
+
+fn mtime(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .expect("file time")
+}
+
+fn set_mtime(path: &Path, time: SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(time))
+        .expect("set the file time");
+}
+
+/// The timestamp rule of D-039 end to end. The check that stands in for
+/// Cargo: a unit is fresh when its fingerprint is newer than its source.
+#[test]
+fn a_unit_outside_the_command_keeps_its_local_state() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    let source = fixture.app().join("lib.rs");
+    let target = fixture.local_target();
+
+    println!("step: `test` builds the test unit and the library");
+    fixture.control("units", &format!("{TEST_UNIT} test-v1\n{LIB_UNIT} lib-v1"));
+    let before = SystemTime::now();
+    assert_eq!(fixture.run(&fixture.app(), &["test"]).0.expect("call"), 0);
+    let after = SystemTime::now();
+    let t1 = mtime(&fingerprint(&target, TEST_UNIT));
+    assert!(
+        before <= t1 && t1 <= after,
+        "a unit written in this call gets T"
+    );
+    assert_eq!(mtime(&fingerprint(&target, LIB_UNIT)), t1);
+    assert_eq!(output_of(&target, LIB_UNIT), "lib-v1\n");
+
+    println!("step: an edit after the call, and a local rebuild of the test unit");
+    write(&source, "fn edited() {}\n");
+    set_mtime(&source, t1 + Duration::from_nanos(1));
+    write(
+        &target.join(TEST_UNIT).join("out/libapp.rlib"),
+        "local build\n",
+    );
+
+    println!("step: `build` writes only the library");
+    fixture.control("units", &format!("{LIB_UNIT} lib-v2"));
+    assert_eq!(fixture.run(&fixture.app(), &["build"]).0.expect("call"), 0);
+    let edit = mtime(&source);
+    assert_eq!(mtime(&fingerprint(&target, TEST_UNIT)), t1);
+    assert!(
+        mtime(&fingerprint(&target, TEST_UNIT)) < edit,
+        "the test unit is dirty locally, so a local `cargo test` builds it again"
+    );
+    assert_eq!(output_of(&target, TEST_UNIT), "local build\n");
+    assert!(
+        mtime(&fingerprint(&target, LIB_UNIT)) > edit,
+        "the library is fresh locally"
+    );
+    assert_eq!(output_of(&target, LIB_UNIT), "lib-v2\n");
+
+    println!("step: `cargo clean`, then a call that builds nothing");
+    fs::remove_dir_all(&target).expect("clean");
+    set_mtime(&source, UNIX_EPOCH + Duration::from_secs(631_152_000));
+    fixture.control("units", "");
+    assert_eq!(fixture.run(&fixture.app(), &["build"]).0.expect("call"), 0);
+    let remote_target = fixture.remote_src().join("target");
+    for unit in [TEST_UNIT, LIB_UNIT] {
+        let local = mtime(&fingerprint(&target, unit));
+        assert_eq!(local, mtime(&fingerprint(&remote_target, unit)), "{unit}");
+        assert!(local > mtime(&source), "{unit} is fresh locally");
+    }
+}
+
+#[test]
+fn another_remote_system_keeps_the_target_remote() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+    let darwin = NixSystem::parse("aarch64-darwin").expect("system");
+    let command = fixture
+        .command_on(&fixture.user(), &[OsString::from("build")], darwin)
+        .expect("command");
+
+    let (result, output) = fixture.run_command(&command);
+
+    assert_eq!(result.expect("call"), 0);
+    assert_eq!(output, "ran build\n");
+    assert!(
+        fixture.remote_src().join("target").join(LIB_UNIT).is_dir(),
+        "Cargo built remotely"
+    );
+    assert!(!fixture.local_target().exists(), "the target stays remote");
+}
+
+#[test]
+fn a_failed_sync_has_its_own_exit_code_and_a_lost_connection_skips_the_sync() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+
+    println!("step: Cargo fails, then the copy fails");
+    fixture.control("exit", "101");
+    fixture.control("transfer-fail", "");
+    let (result, output) = fixture.run(&fixture.user(), &["build"]);
+    let error = result.expect_err("the sync fails");
+    assert!(
+        matches!(error, CargoError::TargetSync(TargetSyncError::Rsync(_))),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), TargetSyncError::EXIT_CODE);
+    assert_eq!(output, "ran build\n", "the report stays out of the output");
+
+    println!("step: the connection breaks");
+    fs::remove_file(fixture.path("ctl/transfer-fail")).expect("remove control");
+    fixture.control("exit", "255");
+    let (result, _) = fixture.run(&fixture.user(), &["build"]);
+    assert!(matches!(result, Err(CargoError::Connection)), "{result:?}");
+    assert!(
+        !fixture.local_target().join(LIB_UNIT).exists(),
+        "no sync after a lost connection"
+    );
+}
+
+/// A call whose connection breaks after Cargo leaves its marker; the next
+/// call syncs the unit of that call with its T. Markers go only after a
+/// finished sync.
+#[test]
+fn a_unit_of_an_interrupted_call_gets_the_time_of_that_call() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    let target = fixture.local_target();
+
+    println!("step: a synced call builds the library");
+    fixture.control("units", &format!("{LIB_UNIT} lib-v1"));
+    assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
+    let first = fixture.marker_names();
+    assert_eq!(first.len(), 1);
+
+    println!("step: the connection breaks after Cargo rebuilt the library");
+    fixture.control("units", &format!("{LIB_UNIT} lib-v2"));
+    fixture.control("exit", "255");
+    let (result, _) = fixture.run(&fixture.user(), &["build"]);
+    assert!(matches!(result, Err(CargoError::Connection)), "{result:?}");
+    assert_eq!(output_of(&target, LIB_UNIT), "lib-v1\n");
+    let interrupted = fixture.marker_names();
+    assert_eq!(
+        interrupted.len(),
+        1,
+        "the finished sync of the first call pruned it"
+    );
+    assert_ne!(interrupted, first);
+
+    println!("step: a call that builds nothing");
+    fixture.control("units", "");
+    fixture.control("exit", "0");
+    assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
+    assert_eq!(output_of(&target, LIB_UNIT), "lib-v2\n");
+    let call = interrupted[0].parse::<u64>().expect("a call time");
+    assert_eq!(
+        mtime(&fingerprint(&target, LIB_UNIT)),
+        UNIX_EPOCH + Duration::from_nanos(call),
+        "the unit has the T of the interrupted call"
+    );
+    let markers = fixture.marker_names();
+    assert_eq!(markers.len(), 2, "the interrupted call keeps its marker");
+    assert_eq!(markers[0], interrupted[0]);
+
+    println!("step: the next call prunes the markers of the finished sync");
+    assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
+    let after = fixture.marker_names();
+    assert_eq!(after.len(), 1);
+    assert!(!markers.contains(&after[0]));
+}
+
+/// The files of the snapshot that the host confirmed for the worktree, read
+/// from the remote repository.
+fn confirmed_files(fixture: &Fixture) -> String {
+    let confirmed = fixture.confirmed();
+    let commit = confirmed.last().expect("a confirmed snapshot");
+    let repos = fixture.path("home/.cache/cargo-offload/repos");
+    let repo = fs::read_dir(repos)
+        .expect("repositories")
+        .next()
+        .expect("one repository")
+        .expect("entry")
+        .path()
+        .join("repo.git");
+    let output = isolated_git()
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["ls-tree", "-r", "--name-only", commit.as_str()])
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).expect("UTF-8 names")
+}
+
+/// A Cargo workspace in a subfolder: Cargo names `crates/app/target`, which
+/// syncs into the same folder of the worktree (D-040). The snapshot of the
+/// next call leaves it out, although `/target` in `.gitignore` does not
+/// cover it and Cargo wrote no `CACHEDIR.TAG`.
+#[test]
+fn the_target_folder_of_a_subfolder_workspace_syncs_and_stays_out_of_the_snapshot() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    fixture.control("target-dir", "target");
+    fixture.control("units", &format!("{LIB_UNIT} lib-v1"));
+
+    assert_eq!(fixture.run(&fixture.app(), &["build"]).0.expect("call"), 0);
+    let local = fixture.app().join("target");
+    assert_eq!(output_of(&local, LIB_UNIT), "lib-v1\n");
+    assert!(!fixture.local_target().exists());
+
+    println!("step: the next call leaves the synced folder out of its snapshot");
+    write(&fixture.app().join("lib.rs"), "fn edited() {}\n");
+    assert_eq!(fixture.run(&fixture.app(), &["build"]).0.expect("call"), 0);
+    let files = confirmed_files(&fixture);
+    assert!(files.contains("crates/app/lib.rs\n"), "{files}");
+    assert!(!files.contains("crates/app/target"), "{files}");
+}
+
+/// `cargo metadata` names the target folder (D-040): a `CARGO_TARGET_DIR`
+/// in the worktree syncs, one outside it stays on the host and the command
+/// keeps the exit code of Cargo, and a failed `cargo metadata` fails the
+/// sync with its error.
+#[test]
+fn the_target_folder_comes_from_cargo_metadata() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+
+    println!("step: CARGO_TARGET_DIR in the worktree");
+    fixture.control("target-dir", "build/out");
+    assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
+    assert_eq!(
+        output_of(&fixture.user().join("build/out"), LIB_UNIT),
+        "lib-v1\n"
+    );
+
+    println!("step: CARGO_TARGET_DIR outside the worktree");
+    let outside = fixture.path("elsewhere");
+    fixture.control("target-dir", path_str(&outside));
+    fixture.control("exit", "101");
+    let (result, output) = fixture.run(&fixture.user(), &["build"]);
+    assert_eq!(result.expect("call"), 101);
+    assert_eq!(output, "ran build\n");
+    assert!(outside.join(LIB_UNIT).is_dir(), "Cargo built there");
+    assert!(!fixture.local_target().exists(), "nothing synced");
+
+    println!("step: `cargo metadata` fails");
+    fixture.control("metadata-fail", "");
+    let (result, _) = fixture.run(&fixture.user(), &["build"]);
+    let error = result.expect_err("the sync fails");
+    assert!(
+        matches!(
+            &error,
+            CargoError::TargetSync(TargetSyncError::Metadata(text))
+                if text == "error: could not find `Cargo.toml`\n"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), TargetSyncError::EXIT_CODE);
+}
+
+/// The client applies `--target-dir` itself, and `cargo metadata` gets the
+/// arguments that move the target folder or the workspace (D-040).
+#[test]
+fn the_target_folder_follows_the_arguments_of_the_command() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+
+    println!("step: --target-dir from a subfolder, without `cargo metadata`");
+    // The fake build writes where the control file says, as Cargo does
+    // with `--target-dir`; a call of `cargo metadata` would fail.
+    fixture.control("target-dir", "../out");
+    fixture.control("metadata-fail", "");
+    let (result, _) = fixture.run(&fixture.app(), &["build", "--target-dir", "../out"]);
+    assert_eq!(result.expect("call"), 0);
+    let local = fixture.user().join("crates/out");
+    assert_eq!(output_of(&local, LIB_UNIT), "lib-v1\n");
+    assert_eq!(fixture.log_count("metadata"), 0);
+
+    println!("step: the arguments of `cargo metadata`");
+    fs::remove_file(fixture.path("ctl/target-dir")).expect("remove control");
+    fs::remove_file(fixture.path("ctl/metadata-fail")).expect("remove control");
+    let args = [
+        "build",
+        "--config",
+        "a=1",
+        "-Zx",
+        "--manifest-path=Cargo.toml",
+        "--",
+        "--config=b",
+    ];
+    assert_eq!(fixture.run(&fixture.user(), &args).0.expect("call"), 0);
+    let metadata: Vec<String> = fixture
+        .log()
+        .into_iter()
+        .filter(|line| line.starts_with("metadata"))
+        .collect();
+    assert_eq!(
+        metadata,
+        ["metadata --no-deps --format-version 1 --config a=1 -Zx --manifest-path=Cargo.toml"]
+    );
 }

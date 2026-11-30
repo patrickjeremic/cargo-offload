@@ -78,7 +78,7 @@ fn guard_starts_the_build_in_the_background_under_the_env_lock() {
         ),
         "    trap 'kill -s TERM \"${!:-}\" 2>/dev/null || :; wait \"${!:-}\" 2>/dev/null || :; \
          exit 1' USR1\n",
-        "exit_cleanup() {\n  {\nif [ -n \"${nix_job:-}\" ]; then\n  kill -s USR1 \"$nix_job\" \
+        "  fi\n  {\nif [ -n \"${nix_job:-}\" ]; then\n  kill -s USR1 \"$nix_job\" \
          2>/dev/null || :\n  wait \"$nix_job\" 2>/dev/null || :\nfi\n  } 9>&- || :\n}\n",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");

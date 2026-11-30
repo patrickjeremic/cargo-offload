@@ -11,9 +11,10 @@ use std::{
 
 use offload_core::{KeyError, LocalPathError, QuoteError, Repair};
 
+use super::target::TargetSyncError;
 use crate::{
     local_state::LocalStateError,
-    nix::{NixError, ToolchainRefused},
+    nix::{NixError, NixSystem, ToolchainRefused},
     runner::RunError,
     ssh_session::SessionError,
     sync::{confirmed::ConfirmedError, snapshot::SnapshotError},
@@ -39,8 +40,15 @@ pub enum CargoError {
     Confirmed(ConfirmedError),
     /// The project has no `flake.nix`, and plain mode does not exist yet.
     PlainMode,
-    /// `run`, which needs the target sync.
-    RunNotYet,
+    /// `run` with a remote host of another system: the binary would not
+    /// run here (D-006, D-025).
+    RunCrossSystem { local: NixSystem, remote: NixSystem },
+    /// The local `cargo run` did not start.
+    LocalRun(io::Error),
+    /// The random value of the target report cannot be read.
+    Random(io::Error),
+    /// Cargo ran, but its target did not sync into the local target.
+    TargetSync(TargetSyncError),
     /// A `+toolchain` argument in Nix mode.
     Toolchain(ToolchainRefused),
     /// The current folder is not inside the worktree that git reports.
@@ -93,7 +101,8 @@ impl CargoError {
     }
 
     /// The exit code of `cargo offload` for this error: 255 when `ssh`
-    /// failed, as `ssh` itself exits, else 1.
+    /// failed, as `ssh` itself exits; [`TargetSyncError::EXIT_CODE`] when
+    /// the target did not sync; else 1.
     pub fn exit_code(&self) -> u8 {
         const SSH_EXIT: u8 = 255;
         match self {
@@ -103,6 +112,7 @@ impl CargoError {
             {
                 SSH_EXIT
             }
+            Self::TargetSync(_) => TargetSyncError::EXIT_CODE,
             _ => 1,
         }
     }
@@ -123,10 +133,16 @@ impl Display for CargoError {
                  cargo offload supports only Nix mode for now, plain mode with rustup \
                  is not available yet",
             ),
-            Self::RunNotYet => f.write_str(
-                "`cargo offload run` builds remotely and runs locally; it arrives with the \
-                 target sync",
+            Self::RunCrossSystem { local, remote } => write!(
+                f,
+                "`cargo offload run` runs the binary on this machine ({}), but the remote \
+                 host builds for {}; cross-system use is not supported yet",
+                local.as_str(),
+                remote.as_str()
             ),
+            Self::LocalRun(_) => f.write_str("cannot run the local `cargo run`"),
+            Self::Random(_) => f.write_str("cannot read random bytes from /dev/urandom"),
+            Self::TargetSync(error) => error.fmt(f),
             Self::Toolchain(error) => error.fmt(f),
             Self::OutsideWorktree {
                 current_dir,
@@ -191,8 +207,10 @@ impl Error for CargoError {
             Self::Nix(error) => error.source(),
             Self::Run(error) => error.source(),
             Self::LocalPath(error) => error.source(),
+            Self::TargetSync(error) => error.source(),
+            Self::LocalRun(error) | Self::Random(error) => Some(error),
             Self::PlainMode
-            | Self::RunNotYet
+            | Self::RunCrossSystem { .. }
             | Self::OutsideWorktree { .. }
             | Self::FolderNotUtf8(_)
             | Self::NoCargoHome
@@ -250,6 +268,12 @@ impl From<SessionError> for CargoError {
 impl From<NixError> for CargoError {
     fn from(error: NixError) -> Self {
         Self::Nix(error)
+    }
+}
+
+impl From<TargetSyncError> for CargoError {
+    fn from(error: TargetSyncError) -> Self {
+        Self::TargetSync(error)
     }
 }
 

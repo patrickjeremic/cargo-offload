@@ -232,6 +232,41 @@ This file records the decisions of the user, with the reason and the history of 
 - Amendment (2026-11-30, agent, from the intent of the user): `TMPDIR` is a folder for each call from `mktemp -d /var/tmp/cargo-offload.XXXXXXXX`, removed by the exit trap, instead of `~/.cache/cargo-offload/tmp/<worktree key>`. Unix socket paths are limited to 108 bytes, and mbx puts a socket below `TMPDIR`: the old path gave about 145 bytes and broke every mbx build. On `hetzner`, `/var/tmp` is ext4 on disk (`/tmp` is a tmpfs), and the socket path is 84 bytes. The intent of the decision, temporary files on disk and not in memory, stays.
 - Owning architecture section: [Same paths](target-sync.md#same-paths)
 
+**D-039 - Only units built in this call get the time of this call**
+- Status: Accepted
+- Decision: After a sync, only the fingerprint files that remote Cargo wrote in this call get T, the local time of the snapshot. A fingerprint file with unchanged content keeps its local file and its local time. A fingerprint file that is absent locally or has different content gets the remote file time.
+- Alternatives considered: Give each fingerprint file T (the first rule, which had a defect). Give the remote time to all files that this call did not write. Give an old time to all files that this call did not write.
+- Rationale: The first rule made stale units look fresh: `cargo offload test`, then an edit, then `cargo offload build` gave the test units the new T, so a local `cargo test` ran a stale test binary. The user chose the recommended rule.
+- Consequences/constraints: The remote script reports the fingerprint files that Cargo wrote in this call. Remaining gap: after a local `cargo clean`, units outside the current command get the remote build time, so an edit made during that earlier remote build can look fresh.
+- Amendment (2026-11-30, agent, from the intent of the user): The rule applies to whole Cargo units, not to single fingerprint files: a unit folder `build/<pkg>/<hash>/` in the new layout, or all files with that hash in the old layout. A unit that this call did not write and that exists locally is excluded from the transfer, so its local outputs and times stay. The reason: the fingerprint hash does not include the source content, so old remote outputs next to a kept local fingerprint would look fresh. Uplifted files always sync, because local Cargo links them again for fresh units; until the next local Cargo call, an uplifted file can hold the remote output. A local flag for each worktree marks an interrupted sync; the next sync then excludes nothing, which gives the same gap as after `cargo clean`.
+- Amendment (2026-11-30, agent, from the intent of the user): Each unit gets the T of the call that built it, also when that call ended without a sync (Ctrl-C, a lost connection). Each call leaves a marker file on the remote host, named by its T; the client maps each unit to the newest marker that is not newer than the unit. After a completed sync, the client removes the markers up to this call, so their number is bounded by the calls since the last completed sync. This replaces the local flag for an interrupted sync. Before, a unit built in an unsynced call kept its stale local copy, and local Cargo rebuilt it (seen on `hetzner`: `Dirty s10lib … the file crates/s10lib/src/lib.rs has changed`).
+- Owning architecture section: [Timestamps](target-sync.md#timestamps)
+
+**D-040 - Cargo names the target folder that syncs**
+- Status: Accepted
+- Decision: After the build, the remote call runs `cargo metadata --no-deps` in the same environment and reports the target folder. The client syncs that folder when it lies inside the worktree. A target folder outside the worktree does not sync, and the client prints one line about it.
+- Alternatives considered: Sync only `<worktree>/target` and print a message for every other setup.
+- Rationale: A Cargo workspace in a subfolder of the repository, `CARGO_TARGET_DIR`, and `build.target-dir` move the target folder; a fixed `<worktree>/target` would sync nothing without notice. The user chose the recommended option.
+- Consequences/constraints: One more Cargo call on the remote host for each command.
+- Amendment (2026-11-30, agent, from the intent of the user): The metadata call gets the arguments of the command that move the target folder or the workspace: `--manifest-path`, `--config`, and `-Z`. The client applies `--target-dir` itself, because `cargo metadata` has no such option. `doc/` syncs only when a doc unit was written since the last completed sync, so a remote call without docs never replaces newer local docs.
+- Owning architecture section: [Target sync](target-sync.md#goal)
+
+**D-041 - An optional progress view, turned on by a switch**
+- Status: Superseded by D-042
+- Decision: `cargo offload --tui` shows a full-screen terminal view with the phase, the progress and speed of the upload and of the target sync, and a window with the live Cargo output. Without the switch, the output stays plain. The view comes as its own slice after `gc`, `doctor`, and `skill`, and before the cutover.
+- Alternatives considered: Turn the view on automatically when the output is a terminal, with `--no-tui`. Build it right after the target sync, or after version 1.
+- Rationale: User: "i think automatic would be nice but i agree it can be brittle if the agent uses a pseudo terminal for bash commands." Agent tools often run commands in a pseudo terminal, so a terminal check cannot tell a person from an agent. At the chosen time, all phases that the view shows exist.
+- Consequences/constraints: For a near-automatic use in a personal shell, the README shows a shell abbreviation that adds `--tui`; agent shells do not load it. The refresh rate and the size of the output window are limits that need the user's agreement.
+- Owning architecture section: [Command surface](architecture.md#command-surface)
+
+**D-042 - `cargo offload tui` shows all calls of this machine**
+- Status: Accepted
+- Decision: Every call publishes its state (project, host, command, phase, bytes and speed of the upload and of the target sync, and the latest Cargo output) to a file in `$XDG_RUNTIME_DIR/cargo-offload/`. The command `cargo offload tui` shows all running calls of this machine in a full-screen view, with the live Cargo output of the selected call. No call has a `--tui` switch; each call keeps its plain output. The view comes as its own slice after `gc`, `doctor`, and `skill`, and before the cutover.
+- Alternatives considered: The `--tui` switch for one call (D-041). The dashboard and the switch together.
+- Rationale: The user proposed "a 'cargo offload tui' command that shows a tui for the entire system … Showing all builds in flight" and chose it as the only view. Agents keep their plain output, and the user sees the builds of all agents in one place.
+- Consequences/constraints: Version 1 shows the calls of this machine only; a view of all calls on a remote host is a follow-up. The refresh rate, the number of output lines that a call keeps, and the time that a finished call stays visible are limits that need the user's agreement.
+- Owning architecture section: [Command surface](architecture.md#command-surface)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**

@@ -11,7 +11,9 @@
 //!   values, and [`BOOTSTRAP_COMMAND`] starts it under any login shell.
 //! - [`SamePaths`] lets the remote Cargo see the local paths.
 //! - [`Status`] parses the status line of the remote script.
-//! - [`SshOptions`] gives the `ssh` arguments of each call kind.
+//! - [`SshOptions`] gives the `ssh` arguments of each call kind, and
+//!   [`RSYNC_SHELL`] runs rsync over them.
+//! - [`TargetReport`] and [`copy_rules`] drive the target sync.
 //! - [`limits`] holds the agreed time limits of the transport.
 
 pub mod limits;
@@ -31,7 +33,15 @@ pub use remote_script::{
     TerminalStyle,
 };
 pub use shell_word::{QuoteError, ShellWord};
-pub use ssh_options::{ControlDir, ControlDirError, ControlDirProblem, SshCall, SshOptions};
+pub use ssh_options::{
+    ControlDir, ControlDirError, ControlDirProblem, RSYNC_SHELL, RSYNC_SHELL_HOST,
+    RSYNC_SHELL_OPTIONS, SshCall, SshOptions,
+};
 pub use status::{Repair, Status, StatusError};
-pub use sync::{CommitId, CommitIdError, SourceSync, SyncPlan};
+pub use sync::{
+    CallMarker, CallTime, CargoTarget, CommitId, CommitIdError, DocFolder, MARKER_NONCE_LEN,
+    ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan, TargetArgs,
+    TargetReport, TargetReportError, TargetReportStep, TargetUnit, WrittenUnit, copy_rules,
+    unit_call_times,
+};
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};

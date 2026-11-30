@@ -2,7 +2,12 @@
 //! remote host asks for, and the recovery of the snapshot after `git gc`
 //! removed an object of the snapshot state.
 
-use offload_core::{CommitId, Repair, StoreDerivation, SyncPlan};
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use offload_core::{CallTime, CommitId, Repair, StoreDerivation, SyncPlan};
 
 use super::{CargoCommand, CargoError, RemoteHost};
 use crate::sync::snapshot::SnapshotError;
@@ -11,6 +16,11 @@ use crate::sync::snapshot::SnapshotError;
 pub(super) struct PreparedSync {
     pub(super) plan: SyncPlan,
     pub(super) pack: Option<Vec<u8>>,
+    /// The local time right before the snapshot read the work tree: T of
+    /// the timestamp rule (D-039), and the name of the call marker. A file
+    /// changed after it has a newer time, so local Cargo builds its unit
+    /// again.
+    pub(super) call: CallTime,
 }
 
 impl CargoCommand {
@@ -49,7 +59,8 @@ impl CargoCommand {
     }
 
     /// Takes the snapshot and builds its pack against the confirmed
-    /// snapshots.
+    /// snapshots. The snapshot leaves out the target folder that the last
+    /// target report named (D-040).
     ///
     /// When git fails because the user's `git gc` removed an object that
     /// the tool index or a confirmed snapshot names, the tool index and the
@@ -57,7 +68,8 @@ impl CargoCommand {
     /// follow. A second failure is an error.
     pub(super) fn prepare_sync(&self) -> Result<PreparedSync, CargoError> {
         let assumed = self.confirmed.load()?;
-        let error = match self.snapshot_and_pack(assumed.clone()) {
+        let known_targets = self.local_target.known_folders()?;
+        let error = match self.snapshot_and_pack(assumed.clone(), &known_targets) {
             Ok(prepared) => return Ok(prepared),
             Err(error) => error,
         };
@@ -70,14 +82,23 @@ impl CargoCommand {
         );
         self.repository.reset_index()?;
         self.confirmed.forget_all()?;
-        self.snapshot_and_pack(Vec::new())
+        self.snapshot_and_pack(Vec::new(), &known_targets)
             .map_err(CargoError::SnapshotAfterReset)
     }
 
-    fn snapshot_and_pack(&self, assumed: Vec<CommitId>) -> Result<PreparedSync, SnapshotError> {
-        let plan = SyncPlan::new(self.repository.snapshot()?, assumed);
+    fn snapshot_and_pack(
+        &self,
+        assumed: Vec<CommitId>,
+        known_targets: &[PathBuf],
+    ) -> Result<PreparedSync, SnapshotError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let call = CallTime::from_nanos(nanos);
+        let plan = SyncPlan::new(self.repository.snapshot(known_targets)?, assumed);
         let pack = self.repository.pack(&plan)?;
-        Ok(PreparedSync { plan, pack })
+        Ok(PreparedSync { plan, pack, call })
     }
 }
 

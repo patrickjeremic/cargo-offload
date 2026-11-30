@@ -28,8 +28,9 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, NamespaceRefusal, PathMethod, RemoteScript, SamePaths,
-    ScriptCommand, ShellWord, Status, WorktreeKey,
+    BOOTSTRAP_COMMAND, CallTime, CargoTarget, ClientId, NamespaceRefusal, PathMethod, ProfileDir,
+    RemoteScript, ReportMarker, SamePaths, ScriptBuilder, ScriptCommand, ShellWord, Status,
+    TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -195,6 +196,10 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
     /// A script that runs `command` in `crates/app` of the worktree
     /// `local/project`, with the local `CARGO_HOME` `cargo_home`.
     fn script(&self, cargo_home: &Path, command: &str) -> RemoteScript {
+        self.builder(cargo_home, command).build()
+    }
+
+    fn builder(&self, cargo_home: &Path, command: &str) -> ScriptBuilder {
         let home_word = |rel: &str| ShellWord::home_path(rel).expect("home path");
         let paths = SamePaths::new(
             cargo_home,
@@ -213,10 +218,15 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
                 .arg(word(command)),
         )
         .same_paths(paths)
-        .build()
     }
 
     fn start(&self, script: &RemoteScript) -> Call {
+        self.start_prefix(&script.stdin_prefix())
+    }
+
+    /// Starts a script from its standard input `prefix`, in the framing of
+    /// [`RemoteScript::stdin_prefix`].
+    fn start_prefix(&self, prefix: &[u8]) -> Call {
         let path = format!(
             "{}:{}",
             path_str(&self.path("bin")),
@@ -237,9 +247,7 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
             .spawn()
             .expect("sh runs");
         let mut stdin = child.stdin.take().expect("piped");
-        stdin
-            .write_all(&script.stdin_prefix())
-            .expect("write script");
+        stdin.write_all(prefix).expect("write script");
         let stdout = BufReader::new(child.stdout.take().expect("piped"));
         Call {
             child,
@@ -252,10 +260,45 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
     /// and the exit status. Standard input stays open, as the client keeps
     /// it, so the watcher does not stop the command.
     fn run(&self, script: &RemoteScript) -> (Status, String, ExitStatus) {
-        let mut call = self.start(script);
+        self.run_prefix(&script.stdin_prefix())
+    }
+
+    fn run_prefix(&self, prefix: &[u8]) -> (Status, String, ExitStatus) {
+        let mut call = self.start_prefix(prefix);
         let status = call.status();
         let (rest, exit) = call.finish();
         (status, rest, exit)
+    }
+
+    /// Runs `script` as [`Host::run`] does, with the namespace setup
+    /// mirroring the folder `mirror` in place of `/`.
+    fn run_mirroring(&self, script: &RemoteScript, mirror: &Path) -> (Status, String, ExitStatus) {
+        let product = "\nmirror=/\n";
+        assert_eq!(
+            script.as_str().matches(product).count(),
+            1,
+            "the setup mirrors `/`"
+        );
+        let text = script
+            .as_str()
+            .replace(product, &format!("\nmirror={}\n", mirror.display()));
+        self.run_prefix(format!("{}\n{text}", text.len()).as_bytes())
+    }
+
+    /// Checks the end of a run of [`PRINT`] in the namespace: the command
+    /// ran in the local work folder with the local `CARGO_HOME`.
+    fn assert_printed_in_namespace(
+        &self,
+        cargo_home: &Path,
+        (status, rest, exit): (Status, String, ExitStatus),
+    ) {
+        assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
+        let local_dir = self.path("local/project/crates/app");
+        assert_eq!(
+            rest,
+            format!("{}\n{}\n", local_dir.display(), cargo_home.display())
+        );
+        assert_eq!(exit.code(), Some(0));
     }
 
     fn log(&self) -> Vec<String> {
@@ -452,14 +495,7 @@ fn the_namespace_creates_entries_only_in_its_own_mounts() {
     let host = Host::new();
     fs::write(host.path("host/real"), "").expect("host entry");
     let cargo_home = host.path("host/missing/.cargo");
-    let (status, rest, exit) = host.run(&host.script(&cargo_home, PRINT));
-    assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
-    let local_dir = host.path("local/project/crates/app");
-    assert_eq!(
-        rest,
-        format!("{}\n{}\n", local_dir.display(), cargo_home.display())
-    );
-    assert_eq!(exit.code(), Some(0));
+    host.assert_printed_in_namespace(&cargo_home, host.run(&host.script(&cargo_home, PRINT)));
 
     let log = host.log();
     let mounts = assert_creations_in_own_mounts(&log);
@@ -527,6 +563,34 @@ fn a_cover_of_the_remote_home_binds_each_home_entry_back() {
     assert!(!home.join("missing").exists(), "the real home is unchanged");
 }
 
+/// Inside a namespace of this tool, `/` holds `.cargo-offload-upper`. A
+/// nested setup creates its own mount point of that name before the binds,
+/// so the binds skip the entry of the outer namespace. The setup mirrors a
+/// test folder that holds the entry in place of `/`.
+#[test]
+fn a_nested_setup_creates_its_upper_mount_point_before_the_binds() {
+    let host = Host::new();
+    let mirror = host.path("mirror");
+    for entry in [".cargo-offload-upper", "usr"] {
+        fs::create_dir_all(mirror.join(entry)).expect("mirror entry");
+    }
+    let cargo_home = host.path("host/missing/.cargo");
+    let script = host.script(&cargo_home, PRINT);
+    host.assert_printed_in_namespace(&cargo_home, host.run_mirroring(&script, &mirror));
+
+    let log = host.log();
+    assert_creations_in_own_mounts(&log);
+    let bind = |entry: &str| {
+        format!(
+            "mount --rbind {} {}/{entry}",
+            mirror.join(entry).display(),
+            host.new_root()
+        )
+    };
+    assert!(log.contains(&bind("usr")), "{log:#?}");
+    assert!(!log.contains(&bind(".cargo-offload-upper")), "{log:#?}");
+}
+
 /// In the namespace, `TMPDIR` is a folder of the call from `mktemp` in
 /// `/var/tmp`; the exit trap removes it after the call.
 #[test]
@@ -580,4 +644,50 @@ fn closing_stdin_stops_a_command_in_the_namespace() {
     let (rest, exit) = call.finish();
     assert_eq!(rest, "");
     assert_eq!(exit.signal(), Some(SIGTERM), "{exit}");
+}
+
+/// In the namespace, Cargo names its target folder below the local
+/// worktree. The report gives it relative to the worktree and lists the
+/// same folder below the remote work tree (D-040).
+#[test]
+fn the_report_maps_the_target_folder_of_the_namespace_to_the_remote_work_tree() {
+    let host = Host::new();
+    let named = host.path("local/project/target");
+    executable(
+        &host.path("bin/cargo"),
+        &format!(
+            "[ \"$1\" = metadata ] || exit 64\n\
+             printf '%s\\n' '{{\"resolve\":null,\"target_directory\":\"{}\"}}'\n",
+            named.display()
+        ),
+    );
+    let profile = host.remote_src().join("target/debug");
+    fs::create_dir_all(&profile).expect("profile folder");
+    fs::write(profile.join(".cargo-lock"), "").expect("lock file");
+    let marker = ReportMarker::new([0x11; 16]);
+    let tree = ShellWord::home_path(&format!("{}/src", host.workspace())).expect("home path");
+    let script = host
+        .builder(&host.path("host/.cargo"), "echo built")
+        .target_report(TargetReportStep::new(
+            marker.clone(),
+            tree,
+            CallTime::from_nanos(1),
+            None,
+            TargetArgs::default(),
+        ))
+        .build();
+
+    let (status, rest, exit) = host.run(&script);
+
+    assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
+    assert_eq!(exit.code(), Some(0));
+    let marker = String::from_utf8(marker.as_bytes().to_vec()).expect("an ASCII marker");
+    let (before, report) = rest.split_once(&marker).expect("a report");
+    assert_eq!(before, "built\n");
+    let report = TargetReport::parse(report.as_bytes()).expect("a valid report");
+    assert_eq!(report.target(), &CargoTarget::Worktree("target".to_owned()));
+    assert_eq!(
+        report.profiles(),
+        [ProfileDir::parse("debug").expect("profile")]
+    );
 }

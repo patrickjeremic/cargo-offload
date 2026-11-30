@@ -5,7 +5,10 @@
 use std::{
     collections::BTreeMap,
     fs::{self, Metadata},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, symlink},
+        process::CommandExt,
+    },
     thread,
 };
 
@@ -136,7 +139,7 @@ fn snapshot_leaves_the_user_repository_unchanged() {
     let before = user_state(&dir);
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot().expect("snapshot");
+    let snapshot = repo.snapshot(&[]).expect("snapshot");
 
     assert_eq!(
         user_state(&dir),
@@ -153,7 +156,7 @@ fn snapshot_leaves_the_user_repository_unchanged() {
         "unstaged 2\n"
     );
     assert_eq!(
-        repo.snapshot().expect("second snapshot"),
+        repo.snapshot(&[]).expect("second snapshot"),
         snapshot,
         "an unchanged tree gives the same snapshot"
     );
@@ -170,7 +173,7 @@ fn snapshot_takes_the_content_and_not_the_lfs_pointer() {
     write(&dir, "data.bin", "content\n");
 
     let repo = open(&dir);
-    let snapshot = repo.snapshot().expect("snapshot");
+    let snapshot = repo.snapshot(&[]).expect("snapshot");
     assert_eq!(snapshot_file(&repo, &snapshot, "data.bin"), "content\n");
 }
 
@@ -232,7 +235,7 @@ impl Remote {
     /// snapshot after `ready`. Returns the bytes of the pack that applied.
     fn sync(&self, repo: &Repository) -> Option<usize> {
         let confirmed = repo.confirmed(&host());
-        let snapshot = repo.snapshot().expect("snapshot");
+        let snapshot = repo.snapshot(&[]).expect("snapshot");
         let plan = SyncPlan::new(snapshot.clone(), confirmed.load().expect("load"));
         let (outcome, pack) = match self.call(repo, &plan) {
             (RunOutcome::Repair(Repair::StaleTree), _) => {
@@ -250,7 +253,11 @@ impl Remote {
 
 fn assert_finished(outcome: RunOutcome) {
     match outcome {
-        RunOutcome::Finished { exit, paths: None } => assert!(exit.success(), "{exit}"),
+        RunOutcome::Finished {
+            exit,
+            paths: None,
+            report: None,
+        } => assert!(exit.success(), "{exit}"),
         other => panic!("unexpected outcome {other:?}"),
     }
 }
@@ -310,7 +317,7 @@ fn missing_base_gives_stale_tree_then_a_full_pack_succeeds() {
     let confirmed = repo.confirmed(&host());
     let assumed = confirmed.load().expect("load");
     assert_eq!(assumed.len(), 1);
-    let snapshot = repo.snapshot().expect("snapshot");
+    let snapshot = repo.snapshot(&[]).expect("snapshot");
     println!("step: call with the lost base");
     let (outcome, _) = remote.call(&repo, &SyncPlan::new(snapshot.clone(), assumed));
     assert!(matches!(outcome, RunOutcome::Repair(Repair::StaleTree)));
@@ -374,7 +381,7 @@ fn first_sync_of_a_second_worktree_sends_only_the_difference() {
     );
     write(linked.worktree(), "a.txt", &edited);
     let confirmed = linked.confirmed(&host()).load().expect("load");
-    let snapshot = linked.snapshot().expect("snapshot");
+    let snapshot = linked.snapshot(&[]).expect("snapshot");
     let plan = SyncPlan::new(snapshot.clone(), confirmed);
     let full_of_linked = linked
         .pack(&SyncPlan::new(snapshot, []))
@@ -425,4 +432,113 @@ fn two_worktrees_sync_at_the_same_time() {
     }
     let confirmed = main.confirmed(&host()).load().expect("load");
     assert_eq!(confirmed.len(), 2, "both worktrees kept their entry");
+}
+
+/// Writes `CACHEDIR.TAG` into `folder` as Cargo does: the signature, then
+/// comment lines.
+fn cargo_tag(folder: &Path) {
+    fs::create_dir_all(folder).expect("target folder");
+    let mut tag = CACHE_TAG_SIGNATURE.to_vec();
+    tag.extend_from_slice(b"\n# This file is a cache directory tag created by cargo.\n");
+    fs::write(folder.join(CACHE_TAG), tag).expect("write tag");
+}
+
+/// A user repository in `temp` with one committed `Cargo.toml`; no file
+/// ignores a target folder.
+fn target_repo(temp: &TempDir) -> PathBuf {
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("Cargo.toml", "[workspace]\n")]);
+    dir
+}
+
+/// Rule 1: a folder with Cargo's tag stays out, at the top and in a
+/// subfolder workspace; a `CACHEDIR.TAG` without the signature marks none.
+#[test]
+fn a_folder_with_the_cache_tag_stays_out_of_the_snapshot() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = target_repo(&temp);
+    cargo_tag(&dir.join("target"));
+    write(&dir.join("target"), "app", "binary");
+    cargo_tag(&dir.join("tools/cli/target"));
+    write(&dir.join("tools/cli/target"), "out", "output");
+    fs::create_dir_all(dir.join("fixtures")).expect("fixtures");
+    write(&dir.join("fixtures"), CACHE_TAG, "not a cache tag\n");
+
+    let repo = open(&dir);
+    let snapshot = repo.snapshot(&[]).expect("snapshot");
+
+    assert_eq!(
+        snapshot_files(&repo, &snapshot),
+        "Cargo.toml\nfixtures/CACHEDIR.TAG\n"
+    );
+}
+
+/// Rule 2: a link to a folder with the tag or with a profile folder stays
+/// out, as mbx keeps `target`; a link to another folder stays in.
+#[test]
+fn a_link_to_a_target_folder_stays_out_of_the_snapshot() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = target_repo(&temp);
+    let tagged = temp.path().join("mbx/tagged");
+    cargo_tag(&tagged);
+    let profile = temp.path().join("mbx/untagged/check/debug");
+    fs::create_dir_all(&profile).expect("profile folder");
+    write(&profile, ".cargo-lock", "");
+    let plain = temp.path().join("plain");
+    fs::create_dir_all(&plain).expect("plain folder");
+    fs::create_dir_all(dir.join("a")).expect("folder");
+    symlink(&tagged, dir.join("a/target")).expect("link");
+    symlink(temp.path().join("mbx/untagged"), dir.join("target")).expect("link");
+    symlink(&plain, dir.join("notes")).expect("link");
+
+    let repo = open(&dir);
+    let snapshot = repo.snapshot(&[]).expect("snapshot");
+
+    assert_eq!(snapshot_files(&repo, &snapshot), "Cargo.toml\nnotes\n");
+}
+
+/// Rules 3 and 4: the folders that the client knows, the folder of the
+/// last report and the empty link that mbx names, stay out without a tag;
+/// the files of a target folder that an earlier snapshot took leave the
+/// tool index.
+#[test]
+fn known_target_folders_stay_out_of_the_snapshot() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = target_repo(&temp);
+    fs::create_dir_all(dir.join("out/debug")).expect("folder");
+    write(&dir.join("out/debug"), "app", "binary");
+    let empty = temp.path().join("mbx/empty");
+    fs::create_dir_all(&empty).expect("mbx folder");
+    fs::create_dir_all(dir.join("sub")).expect("folder");
+    symlink(&empty, dir.join("sub/target")).expect("link");
+    let repo = open(&dir);
+    assert_eq!(
+        snapshot_files(&repo, &repo.snapshot(&[]).expect("snapshot")),
+        "Cargo.toml\nout/debug/app\nsub/target\n",
+        "unknown and untagged, both look like sources"
+    );
+
+    println!("step: a report named `out`, and mbx names `sub/target`");
+    let known = [PathBuf::from("out"), PathBuf::from("sub/target")];
+    let snapshot = repo.snapshot(&known).expect("snapshot");
+    assert_eq!(snapshot_files(&repo, &snapshot), "Cargo.toml\n");
+}
+
+/// An untracked source folder without a tag and without a profile folder
+/// goes into the snapshot.
+#[test]
+fn an_untracked_source_folder_goes_into_the_snapshot() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = target_repo(&temp);
+    fs::create_dir_all(dir.join("crates/new/src")).expect("folder");
+    write(&dir.join("crates/new/src"), "lib.rs", "pub fn f() {}\n");
+    write(&dir.join("crates/new"), "Cargo.toml", "[package]\n");
+
+    let repo = open(&dir);
+    let snapshot = repo.snapshot(&[]).expect("snapshot");
+
+    assert_eq!(
+        snapshot_files(&repo, &snapshot),
+        "Cargo.toml\ncrates/new/Cargo.toml\ncrates/new/src/lib.rs\n"
+    );
 }

@@ -1,0 +1,609 @@
+//! The target sync on the client (`docs/target-sync.md`): the copy of the
+//! remote target folder that Cargo names (D-040) into the local worktree
+//! after a Cargo call, under the build locks of local Cargo, with the
+//! timestamp rule of D-039.
+
+use std::{
+    error::Error,
+    ffi::OsString,
+    fmt::{self, Display, Formatter},
+    fs::{self, File, OpenOptions},
+    io::{self, ErrorKind, Write},
+    path::{Component, Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use offload_core::{
+    CallTime, CargoTarget, ProfileDir, RemoteRsync, TargetReport, TargetReportError, TargetUnit,
+    WorktreeKey, WrittenUnit, copy_rules,
+};
+use rustix::{
+    fs::{FlockOperation, flock},
+    io::Errno,
+};
+
+use crate::{
+    local_state::{read_state_file, write_state_file},
+    sync::snapshot::{CACHE_TAG, CACHE_TAG_SIGNATURE, is_tagged},
+};
+
+/// The lock files of a profile folder, in the order in which Cargo 1.100
+/// takes them, with the mode Cargo takes each in. Observed with `strace`
+/// on `cargo build`: `.cargo-build-lock` exclusive, `.cargo-lock` shared,
+/// `.cargo-artifact-lock` exclusive. Cargo before the build-dir layout
+/// takes only `.cargo-lock`, exclusive, which the shared lock excludes as
+/// well. The same order makes a local Cargo that waits for the copy never
+/// hold a lock that the copy waits for.
+const CARGO_LOCKS: [(&str, LockMode); 3] = [
+    (".cargo-build-lock", LockMode::Exclusive),
+    (".cargo-lock", LockMode::Shared),
+    (".cargo-artifact-lock", LockMode::Exclusive),
+];
+
+/// Folder of the sync records in the local state folder: one file for each
+/// worktree, with the local time of the last call whose sync finished. The
+/// next call removes the remote call markers up to it (D-039).
+const RECORD_DIR: &str = "target-sync";
+
+/// Folder of the folder records in the local state folder: one file for
+/// each worktree, with the target folder that the last target report named
+/// in the worktree, relative to it. The snapshot leaves it out (D-040).
+const FOLDER_RECORD_DIR: &str = "target-folder";
+
+#[derive(Clone, Copy, Debug)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+impl LockMode {
+    const fn operations(self) -> (FlockOperation, FlockOperation) {
+        match self {
+            Self::Shared => (
+                FlockOperation::NonBlockingLockShared,
+                FlockOperation::LockShared,
+            ),
+            Self::Exclusive => (
+                FlockOperation::NonBlockingLockExclusive,
+                FlockOperation::LockExclusive,
+            ),
+        }
+    }
+}
+
+/// How the client creates a missing local target folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetCreation {
+    /// mbx runs the Cargo of this call: it sets `MBX_TARGET_DIR` for the
+    /// subcommands that its Cargo starts, to `target` of the workspace of
+    /// the call. For the folder `target` of a Cargo workspace, the client
+    /// creates it empty and lets `mbx adopt` move it under mbx management.
+    Mbx {
+        /// The value of `MBX_TARGET_DIR`.
+        target_dir: PathBuf,
+    },
+    /// A plain folder.
+    Plain,
+}
+
+impl TargetCreation {
+    /// The creation that the environment of this process asks for, from
+    /// the value of `MBX_TARGET_DIR`.
+    pub fn from_mbx_target_dir(value: Option<OsString>) -> Self {
+        match value {
+            Some(target_dir) => Self::Mbx {
+                target_dir: PathBuf::from(target_dir),
+            },
+            None => Self::Plain,
+        }
+    }
+}
+
+/// Where the target of a call ended up after its report.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TargetSync {
+    /// The target folder in the worktree holds the remote state now.
+    Copied,
+    /// Cargo's target folder lies outside the worktree, at this path, so
+    /// nothing synced (D-040).
+    Outside(PathBuf),
+}
+
+/// The local side of the target sync of one worktree.
+#[derive(Clone, Debug)]
+pub struct LocalTarget {
+    worktree: PathBuf,
+    /// The sync record of the worktree.
+    record: PathBuf,
+    /// The folder record of the worktree.
+    folder_record: PathBuf,
+    creation: TargetCreation,
+}
+
+impl LocalTarget {
+    /// The target of `worktree`, with its records in `state_dir`.
+    pub fn new(
+        worktree: &Path,
+        key: &WorktreeKey,
+        state_dir: &Path,
+        creation: TargetCreation,
+    ) -> Self {
+        Self {
+            worktree: worktree.to_path_buf(),
+            record: state_dir.join(RECORD_DIR).join(key.as_str()),
+            folder_record: state_dir.join(FOLDER_RECORD_DIR).join(key.as_str()),
+            creation,
+        }
+    }
+
+    /// The local time of the last call whose sync finished, if any. A
+    /// record that holds no call time counts as none: the next call then
+    /// removes no marker.
+    pub fn synced_through(&self) -> Result<Option<CallTime>, TargetSyncError> {
+        let text = read_state_file(&self.record).map_err(TargetSyncError::record(
+            "read the sync record",
+            &self.record,
+        ))?;
+        Ok(text.as_deref().and_then(CallTime::parse))
+    }
+
+    /// The folders in the worktree, relative to it, that the client knows
+    /// as target folders, so the snapshot leaves them out: the folder that
+    /// the last target report named (D-040), and the target folder that
+    /// mbx names for the workspace of this call, which can still be an
+    /// empty link without a tag. A record that holds no relative path of
+    /// plain names counts as none.
+    pub fn known_folders(&self) -> Result<Vec<PathBuf>, TargetSyncError> {
+        let text = read_state_file(&self.folder_record).map_err(TargetSyncError::record(
+            "read the folder record",
+            &self.folder_record,
+        ))?;
+        let mbx = match &self.creation {
+            TargetCreation::Mbx { target_dir } => target_dir
+                .strip_prefix(&self.worktree)
+                .ok()
+                .map(Path::to_path_buf),
+            TargetCreation::Plain => None,
+        };
+        let plain_names = |folder: &PathBuf| {
+            folder.components().next().is_some()
+                && folder
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        };
+        Ok(text
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(mbx)
+            .filter(plain_names)
+            .collect())
+    }
+
+    /// Records that the sync of the call at `call` finished.
+    fn record_synced(&self, call: CallTime) -> Result<(), TargetSyncError> {
+        write_state_file(&self.record, &call.to_string()).map_err(TargetSyncError::record(
+            "write the sync record",
+            &self.record,
+        ))
+    }
+
+    /// Records `folder`, relative to the worktree, as the target folder of
+    /// the last report.
+    fn record_folder(&self, folder: &str) -> Result<(), TargetSyncError> {
+        if read_state_file(&self.folder_record)
+            .ok()
+            .flatten()
+            .is_some_and(|recorded| recorded == folder)
+        {
+            return Ok(());
+        }
+        write_state_file(&self.folder_record, folder).map_err(TargetSyncError::record(
+            "write the folder record",
+            &self.folder_record,
+        ))
+    }
+
+    /// Creates the target folder `dir` when it is missing: with mbx, as
+    /// the folder `target` of a Cargo workspace, through `mbx adopt`; else
+    /// as a plain folder. Then it writes a `CACHEDIR.TAG` into it when it
+    /// has none, as Cargo does into a folder that it creates: mbx creates
+    /// its folders without one, and the snapshot finds a target folder by
+    /// its tag.
+    fn ensure(&self, dir: &Path) -> Result<(), TargetSyncError> {
+        let io_error = |action| {
+            let path = dir.to_path_buf();
+            move |source| TargetSyncError::Io {
+                action,
+                path,
+                source,
+            }
+        };
+        match fs::metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => return tag(dir),
+            Ok(_) => {
+                return Err(io_error("use the target folder")(io::Error::new(
+                    ErrorKind::NotADirectory,
+                    "not a folder",
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("read the target folder")(error)),
+        }
+        let shown = dir.strip_prefix(&self.worktree).unwrap_or(dir).display();
+        // mbx adopts the folder `target` of a Cargo checkout.
+        let workspace = dir
+            .parent()
+            .filter(|parent| dir.ends_with("target") && parent.join("Cargo.toml").is_file());
+        match (&self.creation, workspace) {
+            (TargetCreation::Mbx { .. }, Some(workspace)) => {
+                fs::create_dir(dir).map_err(io_error("create the target folder"))?;
+                let status = Command::new("mbx")
+                    .arg("adopt")
+                    .arg(workspace)
+                    .current_dir(workspace)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .status()
+                    .map_err(TargetSyncError::MbxSpawn)?;
+                if !status.success() {
+                    return Err(TargetSyncError::MbxAdopt(status));
+                }
+                eprintln!("cargo-offload: created {shown}/ under mbx management (`mbx adopt`)");
+            }
+            (TargetCreation::Mbx { .. }, None) | (TargetCreation::Plain, _) => {
+                fs::create_dir_all(dir).map_err(io_error("create the target folder"))?;
+                eprintln!("cargo-offload: created {shown}/ as a plain folder");
+            }
+        }
+        tag(dir)
+    }
+}
+
+/// Writes a `CACHEDIR.TAG` with the signature into the target folder `dir`
+/// when it holds none.
+fn tag(dir: &Path) -> Result<(), TargetSyncError> {
+    if is_tagged(dir) {
+        return Ok(());
+    }
+    let mut text = CACHE_TAG_SIGNATURE.to_vec();
+    text.extend_from_slice(
+        b"\n# This file is a cache directory tag created by cargo-offload for a Cargo \
+          target folder.\n# For information about cache directory tags see \
+          https://bford.info/cachedir/\n",
+    );
+    let path = dir.join(CACHE_TAG);
+    fs::write(&path, text).map_err(|source| TargetSyncError::Io {
+        action: "write the cache tag",
+        path,
+        source,
+    })
+}
+
+/// A transfer of the remote target: rsync with its transport, and the
+/// source argument of the remote target folder.
+pub struct TargetTransfer {
+    pub rsync: Command,
+    pub source: OsString,
+}
+
+/// Copies the remote target folder into the local target folder, as
+/// `report` describes them, and sets the fingerprints of each unit that
+/// remote Cargo wrote since the last finished sync to the local time of its
+/// call (D-039). `call` is the local time of this call; the record keeps it
+/// when the sync finished. `transfer` gives the transfer of the target
+/// folder, relative to the work tree.
+///
+/// - The target folder is the one that `cargo metadata` named (D-040). A
+///   folder outside the worktree does not sync; the call then counts as
+///   synced, because it built nothing in the worktree. A failed `cargo
+///   metadata` fails the sync.
+/// - The client holds the Cargo locks of each local profile folder of the
+///   copy, so local Cargo and the copy never overlap. `on_wait` hears of
+///   each lock that another process holds, before the wait.
+/// - A unit that no reported call wrote and that exists locally stays as
+///   it is, with its files and times.
+/// - A unit that no reported call wrote and that does not exist locally
+///   arrives with the remote times.
+/// - `doc/` syncs only when a reported call wrote a doc unit; otherwise the
+///   local `doc/` stays as it is.
+pub fn sync_target(
+    report: &TargetReport,
+    local: &LocalTarget,
+    call: CallTime,
+    transfer: impl FnOnce(&str) -> TargetTransfer,
+    on_wait: impl FnMut(&Path),
+) -> Result<TargetSync, TargetSyncError> {
+    let folder = match report.target() {
+        CargoTarget::Worktree(folder) => folder,
+        CargoTarget::Outside(path) => {
+            local.record_synced(call)?;
+            return Ok(TargetSync::Outside(local.worktree.join(path)));
+        }
+        CargoTarget::Unknown(error) => return Err(TargetSyncError::Metadata(error.clone())),
+    };
+    local.record_folder(folder)?;
+    if report.rsync() == RemoteRsync::Missing {
+        return Err(TargetSyncError::RemoteRsyncMissing);
+    }
+    let profiles = report.profiles();
+    if profiles.is_empty() {
+        local.record_synced(call)?;
+        return Ok(TargetSync::Copied);
+    }
+    let dir = local.worktree.join(folder);
+    local.ensure(&dir)?;
+    let locks = ProfileLocks::acquire(&dir, profiles, on_wait)?;
+    let kept = kept_units(&dir, profiles, report.written())?;
+    copy(
+        transfer(folder),
+        &dir,
+        &copy_rules(profiles, &kept, report.docs()),
+    )?;
+    for written in report.written() {
+        set_fingerprint_times(
+            &dir.join(written.unit().fingerprint_dir()),
+            UNIX_EPOCH + Duration::from_nanos(written.call().as_nanos()),
+        )?;
+    }
+    local.record_synced(call)?;
+    drop(locks);
+    Ok(TargetSync::Copied)
+}
+
+/// The local units of `profiles` that no reported call wrote.
+fn kept_units(
+    target: &Path,
+    profiles: &[ProfileDir],
+    written: &[WrittenUnit],
+) -> Result<Vec<TargetUnit>, TargetSyncError> {
+    let mut kept = Vec::new();
+    for profile in profiles {
+        let build = format!("{profile}/build");
+        for package in child_names(&target.join(&build))? {
+            let folder = format!("{build}/{package}");
+            for hash in child_names(&target.join(&folder))? {
+                kept.extend(TargetUnit::parse(&format!("{folder}/{hash}")));
+            }
+        }
+        let fingerprints = format!("{profile}/.fingerprint");
+        for unit in child_names(&target.join(&fingerprints))? {
+            kept.extend(TargetUnit::parse(&format!("{fingerprints}/{unit}")));
+        }
+    }
+    kept.retain(|unit| !written.iter().any(|written| written.unit() == unit));
+    Ok(kept)
+}
+
+/// The UTF-8 names in `dir`; none when it does not exist. A name that is
+/// not UTF-8 is no unit name of Cargo.
+fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(TargetSyncError::Io {
+                action: "read the local target",
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| TargetSyncError::Io {
+            action: "read the local target",
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Runs the transfer: `rsync -a -H -z` with the filter `rules` on standard
+/// input, from the remote target into `target`.
+fn copy(transfer: TargetTransfer, target: &Path, rules: &str) -> Result<(), TargetSyncError> {
+    let TargetTransfer { mut rsync, source } = transfer;
+    let mut destination = target.as_os_str().to_owned();
+    destination.push("/");
+    let mut child = rsync
+        .args(["-a", "-H", "-z", "--filter=. -"])
+        .arg(source)
+        .arg(destination)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(TargetSyncError::RsyncSpawn)?;
+    let written = child
+        .stdin
+        .take()
+        .expect("stdin is piped above")
+        .write_all(rules.as_bytes());
+    let status = child.wait().map_err(TargetSyncError::RsyncSpawn)?;
+    if !status.success() {
+        return Err(TargetSyncError::Rsync(status));
+    }
+    // rsync reads all rules before it starts, so a write error with a
+    // successful rsync cannot happen; report it anyway.
+    written.map_err(TargetSyncError::RsyncSpawn)
+}
+
+/// Sets the modification time of each file in the fingerprint folder `dir`
+/// to `time`.
+fn set_fingerprint_times(dir: &Path, time: SystemTime) -> Result<(), TargetSyncError> {
+    let io_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| TargetSyncError::Io {
+            action: "set the time of a fingerprint",
+            path,
+            source,
+        }
+    };
+    for entry in fs::read_dir(dir).map_err(io_error(dir))? {
+        let path = entry.map_err(io_error(dir))?.path();
+        if path.is_file() {
+            File::open(&path)
+                .and_then(|file| file.set_modified(time))
+                .map_err(io_error(&path))?;
+        }
+    }
+    Ok(())
+}
+
+/// The Cargo locks of the local profile folders of one copy. Dropping it
+/// closes the files, which releases the locks.
+#[must_use = "the locks hold only while this value lives"]
+pub struct ProfileLocks {
+    _files: Vec<File>,
+}
+
+impl ProfileLocks {
+    /// Takes the locks of each profile folder in `target`, in the order of
+    /// `profiles` sorted, and in Cargo's order within a folder. It creates
+    /// a missing folder and lock file, as Cargo does.
+    pub fn acquire(
+        target: &Path,
+        profiles: &[ProfileDir],
+        mut on_wait: impl FnMut(&Path),
+    ) -> Result<Self, TargetSyncError> {
+        let mut sorted: Vec<&ProfileDir> = profiles.iter().collect();
+        sorted.sort();
+        let mut files = Vec::with_capacity(sorted.len() * CARGO_LOCKS.len());
+        for profile in sorted {
+            let dir = target.join(profile.as_str());
+            fs::create_dir_all(&dir).map_err(|source| TargetSyncError::Io {
+                action: "create a profile folder",
+                path: dir.clone(),
+                source,
+            })?;
+            for (name, mode) in CARGO_LOCKS {
+                files.push(lock(&dir.join(name), mode, &mut on_wait)?);
+            }
+        }
+        Ok(Self { _files: files })
+    }
+}
+
+/// Opens or creates the lock file `path` and locks it in `mode`. When
+/// another process holds it, `on_wait` hears of it before the wait.
+fn lock(
+    path: &Path,
+    mode: LockMode,
+    on_wait: &mut impl FnMut(&Path),
+) -> Result<File, TargetSyncError> {
+    let lock_error = |source| TargetSyncError::Lock {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(lock_error)?;
+    let (try_lock, wait_lock) = mode.operations();
+    match flock(&file, try_lock) {
+        Ok(()) => return Ok(file),
+        Err(Errno::WOULDBLOCK) => {}
+        Err(error) => return Err(lock_error(error.into())),
+    }
+    on_wait(path);
+    flock(&file, wait_lock).map_err(|error| lock_error(error.into()))?;
+    Ok(file)
+}
+
+/// A target sync that failed. The command then exits with
+/// [`TargetSyncError::EXIT_CODE`].
+#[derive(Debug)]
+pub enum TargetSyncError {
+    /// The call ended without a complete target report.
+    Report(TargetReportError),
+    /// The call ended without a target report.
+    NoReport,
+    /// `cargo metadata` on the remote host named no target folder; its
+    /// output, which holds the error.
+    Metadata(String),
+    /// The remote host has no rsync.
+    RemoteRsyncMissing,
+    /// A file system step failed.
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// A lock file cannot be opened or locked.
+    Lock { path: PathBuf, source: io::Error },
+    /// `mbx` did not start.
+    MbxSpawn(io::Error),
+    /// `mbx adopt` failed.
+    MbxAdopt(ExitStatus),
+    /// rsync did not start, or the client could not talk to it.
+    RsyncSpawn(io::Error),
+    /// rsync failed; it printed the reason on standard error.
+    Rsync(ExitStatus),
+}
+
+impl TargetSyncError {
+    /// The exit code of `cargo offload` after a failed target sync. It
+    /// differs from Cargo's 101 and from `ssh`'s 255, and from the codes of
+    /// cargo-nextest; 74 is `EX_IOERR` of `sysexits.h`.
+    pub const EXIT_CODE: u8 = 74;
+
+    fn record(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Self {
+        let path = path.to_path_buf();
+        move |source| Self::Io {
+            action,
+            path,
+            source,
+        }
+    }
+}
+
+impl Display for TargetSyncError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("the target did not sync: ")?;
+        match self {
+            Self::Report(error) => error.fmt(f),
+            Self::NoReport => f.write_str("the remote call ended without a target report"),
+            Self::Metadata(output) => write!(
+                f,
+                "`cargo metadata` on the remote host named no target folder:\n{}",
+                output.trim_end()
+            ),
+            Self::RemoteRsyncMissing => {
+                f.write_str("the remote host has no rsync; install rsync on the remote host")
+            }
+            Self::Io { action, path, .. } => write!(f, "cannot {action} at {}", path.display()),
+            Self::Lock { path, .. } => write!(f, "cannot lock {}", path.display()),
+            Self::MbxSpawn(_) => f.write_str("cannot run `mbx adopt`"),
+            Self::MbxAdopt(status) => write!(f, "`mbx adopt` failed ({status})"),
+            Self::RsyncSpawn(error) if error.kind() == ErrorKind::NotFound => {
+                f.write_str("rsync is not installed on this machine")
+            }
+            Self::RsyncSpawn(_) => f.write_str("cannot run rsync"),
+            Self::Rsync(status) => write!(f, "rsync failed ({status})"),
+        }
+    }
+}
+
+impl Error for TargetSyncError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Report(error) => Some(error),
+            Self::Io { source, .. } | Self::Lock { source, .. } => Some(source),
+            Self::MbxSpawn(error) | Self::RsyncSpawn(error) => Some(error),
+            Self::NoReport
+            | Self::Metadata(_)
+            | Self::RemoteRsyncMissing
+            | Self::MbxAdopt(_)
+            | Self::Rsync(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "target_tests.rs"]
+mod tests;

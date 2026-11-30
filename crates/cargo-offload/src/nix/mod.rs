@@ -6,6 +6,7 @@
 //! from [`offload_core::NixSteps`].
 
 use std::{
+    env,
     error::Error,
     ffi::OsString,
     fmt::{self, Display, Formatter},
@@ -155,7 +156,11 @@ impl NixCli {
             .arg("--to")
             .arg(format!("ssh-ng://{}", host.as_str()))
             .arg(drv.as_str())
-            .env("NIX_SSHOPTS", nix_ssh_opts(ssh, host))
+            // Nix puts the host first and these words after it, so the
+            // value holds no `--`, which would turn the words after it
+            // into the remote command. Nix splits the value at white space
+            // and ignores quotes.
+            .env("NIX_SSHOPTS", ssh.joined_options(SshCall::Transfer))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()
@@ -172,28 +177,6 @@ impl NixCli {
         }
         Ok(())
     }
-}
-
-/// The value of `NIX_SSHOPTS`: the options of a transfer call, without the
-/// `--` and the host. Nix puts the host first and these words after it, so
-/// a `--` would turn the words after it into the remote command. Nix splits
-/// the value at white space and ignores quotes; [`ControlDir`] holds no
-/// white space.
-///
-/// [`ControlDir`]: offload_core::ControlDir
-fn nix_ssh_opts(ssh: &SshOptions, host: &Host) -> String {
-    let mut args = ssh.args(SshCall::Transfer, host.as_str());
-    let tail = args.split_off(args.len() - 2);
-    debug_assert_eq!(
-        tail,
-        ["--", host.as_str()],
-        "SshOptions::args ends with `--` and the host (D-030)"
-    );
-    debug_assert!(
-        args.iter().all(|arg| !arg.contains(char::is_whitespace)),
-        "ControlDir holds no white space and the other options are fixed words"
-    );
-    args.join(" ")
 }
 
 /// The `ssh` command that asks the remote host for its Nix system. It is a
@@ -222,6 +205,18 @@ impl NixSystem {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
         valid.then(|| Self(text.to_owned()))
+    }
+
+    /// The system of this binary, as Nix names it: `<arch>-<os>`, with
+    /// `darwin` for macOS. The client runs where it was built for, so this
+    /// is the local system.
+    pub fn local() -> Self {
+        let os = match env::consts::OS {
+            "macos" => "darwin",
+            other => other,
+        };
+        Self::parse(&format!("{}-{os}", env::consts::ARCH))
+            .expect("Rust names architectures and systems with ASCII letters, digits, and `_`")
     }
 
     /// The name.

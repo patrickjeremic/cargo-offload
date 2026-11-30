@@ -28,10 +28,16 @@ const MAP_USER_EXIT: u8 = 81;
 ///
 /// It builds a new root on a `tmpfs` at `<ws>/root`, a folder of the
 /// workspace, so it needs no temporary folder on the host. The root holds
-/// a recursive bind of each top-level entry of `/` and a copy of each
-/// top-level link. A local path whose deepest existing folder is `/` gets
-/// its missing folders in the root `tmpfs` before the binds, which skip the
-/// names it created.
+/// a recursive bind of each top-level entry of `$mirror` and a copy of each
+/// top-level link. `$mirror` is `/`; a test sets another folder, one that
+/// holds `.cargo-offload-upper` as described next. A local path whose
+/// deepest existing folder is `/` gets its missing folders in the root
+/// `tmpfs` before the binds, and so does the mount point
+/// `.cargo-offload-upper` of the upper `tmpfs`; the binds skip the names
+/// that exist. Inside a namespace of this tool, `/` itself holds
+/// `.cargo-offload-upper`, so a nested setup, for example a test of this
+/// tool on the remote host, would otherwise bind it and then fail to
+/// create its own.
 ///
 /// Any other deepest existing folder gets one overlay (`cover`): the real
 /// folder is the lower layer, and the upper and work folders lie in a
@@ -103,9 +109,12 @@ fi
 if [ "$dt" = / ]; then
   mkdir -p -- "$root$lt"
 fi
-for entry in /* /.[!.]* /..?*; do
+upper=$root/.cargo-offload-upper
+mkdir -- "$upper"
+mount -t tmpfs -o mode=0700 cargo-offload "$upper"
+for entry in "${mirror%/}"/* "${mirror%/}"/.[!.]* "${mirror%/}"/..?*; do
   if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then continue; fi
-  target=$root$entry
+  target=$root/${entry##*/}
   if [ -e "$target" ] || [ -L "$target" ]; then continue; fi
   if [ -L "$entry" ]; then
     ln -s -- "$(readlink "$entry")" "$target"
@@ -117,9 +126,6 @@ for entry in /* /.[!.]* /..?*; do
     mount --rbind "$entry" "$target"
   fi
 done
-upper=$root/.cargo-offload-upper
-mkdir -- "$upper"
-mount -t tmpfs -o mode=0700 cargo-offload "$upper"
 n=0
 c1=
 c2=
@@ -196,6 +202,9 @@ enum Attempt {
         setup: ShellWord,
         /// The tool crate folder `<root>/cargo-home`.
         tool_home: ShellWord,
+        /// The local worktree, where Cargo in the namespace sees the work
+        /// tree.
+        worktree: ShellWord,
     },
     /// The two local paths lie inside each other, so one bind would hide
     /// or write into the other.
@@ -258,7 +267,7 @@ impl SamePaths {
                 .replace("MAP_USER_EXIT", &MAP_USER_EXIT.to_string());
             let setup = format!(
                 "set -eu\nws=$1 uid=$2 gid=$3 mode=$4\nshift 4\nlc={lc}\nlt={lt}\ndir={dir}\n\
-                 home={tool_home}\ntree={tree}\nroot=$ws/root\n{steps}",
+                 home={tool_home}\ntree={tree}\nroot=$ws/root\nmirror=/\n{steps}",
                 lc = quote(&cargo_home),
                 lt = quote(&worktree),
                 dir = quote(&dir),
@@ -266,6 +275,7 @@ impl SamePaths {
             Attempt::Namespace {
                 setup: quote(&setup),
                 tool_home,
+                worktree: quote(&worktree),
             }
         };
         Ok(Self {
@@ -285,6 +295,15 @@ impl SamePaths {
         }
     }
 
+    /// The path at which Cargo sees the work tree when the script selects
+    /// the namespace: the local worktree.
+    pub(crate) const fn namespace_worktree(&self) -> Option<&ShellWord> {
+        match &self.attempt {
+            Attempt::Namespace { worktree, .. } => Some(worktree),
+            Attempt::Nested => None,
+        }
+    }
+
     /// The method selection, as a brace group in the script shell after
     /// the after-pack steps: it sets `paths_method` and `paths_reason`. Its
     /// standard output goes to `/dev/null` and its children close
@@ -294,7 +313,9 @@ impl SamePaths {
         text.push_str("{\npaths_uid=$(id -u)\npaths_gid=$(id -g)\n");
         push_assign(text, "paths_method", PathMethod::UNMIRRORED);
         match &self.attempt {
-            Attempt::Namespace { setup, tool_home } => {
+            Attempt::Namespace {
+                setup, tool_home, ..
+            } => {
                 text.push_str(&format!(
                     "mkdir -p -- \"$ws/root\" {tool_home}\npaths_setup={setup}\n"
                 ));

@@ -17,7 +17,10 @@ The tool owns one multiplexed connection for each host:
 
 Every `ssh` call ends its options with `--` before the host, and the client rejects a host that is empty or starts with `-` (D-030).
 
-rsync and `nix copy` reuse the same connection.
+rsync and `nix copy` reuse the same connection, as transfer calls without agent forwarding.
+
+- `nix copy` takes the options in `NIX_SSHOPTS` and puts the host itself before them, so these options have no `--`.
+- rsync runs `ssh` through a fixed remote shell (`rsync -e`): `sh -c` with `ssh $CARGO_OFFLOAD_SSH_OPTIONS -- "$CARGO_OFFLOAD_SSH_HOST" "$@"`. The client sets both variables for the rsync process. rsync sees only the fixed host `offload`, which the shell drops. A real host would not work there: rsync splits a `user@` from the host and passes `-l user` after the words of `-e`, which would land after the `--`, and rsync cannot parse an `ssh://` destination. The options hold no white space, because the control folder holds none (see [Agent forwarding](#agent-forwarding) and `docs/environment.md`).
 
 The SSH server limits the sessions on one connection (`MaxSessions`, 10 by default). Each command uses at most two sessions at a time. Beyond the limit, `ssh` opens an extra connection by itself (D-023):
 
@@ -44,15 +47,17 @@ The script runs these steps in this order:
 6. Path method: select how Cargo sees the local paths, by an attempt in a throwaway namespace. See [Same paths](target-sync.md#same-paths). Its standard output goes to `/dev/null`.
 7. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
 8. `ready`: reset the heartbeat count and print the status line `ready` with the path method.
-9. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method.
-10. Watcher: stop the call at end of standard input.
-11. Watchdog: stop the call when the heartbeat stops (D-027).
+9. Call marker: with a target report, remove the call markers up to the last finished sync, then create the marker of this call, `$ws/calls/<T>`, as a new file (see [Timestamps](target-sync.md#timestamps)), and open descriptor 4 on `$ws/metadata`.
+10. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method. With a target report, a wrapper `sh` runs the command with descriptor 4 closed, then `cargo metadata --no-deps --format-version 1` with both outputs on descriptor 4, and exits with the exit code of the command (D-040).
+11. Watcher: stop the call at end of standard input.
+12. Watchdog: stop the call when the heartbeat stops (D-027).
+13. Target report: after the command exits, print the [target report](#target-report), then exit with the exit code of the command.
 
 - The guards, the after-pack steps, and the path method selection run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
 - The script makes the workspace path absolute right after it creates the folder, with `ws=$(CDPATH= cd -- "$ws" && pwd -P)`. The lock file and the heartbeat file then stay the same files after the change to the work folder. The client can therefore pass the workspace relative to the home folder. On `hetzner` on 2026-11-27, a relative workspace without this rule stopped each call before `ready` with `heartbeats: No such file or directory`.
 - Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9. The dev shell build job also closes descriptor 9, so the workspace lock never waits for a build of another call.
 - The guards and the after-pack steps can write phase lines that start with `cargo-offload: ` to standard error. Standard output carries only the status line before `ready`.
-- The script builder owns the only `EXIT` trap. A step can carry a cleanup; the trap runs the cleanups of all steps in the reverse order of their steps, each once and with descriptor 9 closed, and then exits with the exit code of the script exit. The trap is set before the first step, so a cleanup checks the state that its step left. A failing cleanup does not stop the others. Subshells reset the trap, so the watcher, the watchdog, and background jobs never run it.
+- The script builder owns the only `EXIT` trap. A step can carry a cleanup; the trap runs the cleanups of all steps in the reverse order of their steps, each once and with descriptor 9 closed, and then exits with the exit code of the script exit. The trap is set before the first step, so a cleanup checks the state that its step left. A failing cleanup does not stop the others. Subshells reset the trap, but not at once: bash catches the terminating signals while an `EXIT` trap is set, and a subshell keeps that handler from its fork until it resets it, so a signal in between runs the trap in the subshell. The script sends such signals right after the starts of the watcher and the watchdog when the command ends at once; a test on `hetzner` saw the cleanups run twice. The trap therefore runs the cleanups only in the script shell: `sh -c 'echo "$PPID"'`, started with `exec` from a command substitution, prints the process ID of the shell that runs the trap, and the cleanups run only when it is `$$`.
 - In Nix mode, the cleanup of the guard stops the dev shell build job and its running child and waits for them, when the script ends before the job ends, for example at the end of standard input during the pack read. No process of the call outlives the script. The wait in the after-pack step clears the job, so the cleanup then does nothing.
 - A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
 - The watcher and the watchdog stop the prefix and the command together, also in the mount namespace.
@@ -150,6 +155,30 @@ After `ready`, the exit code of the SSH call is the exit code of Cargo. Cargo te
 - The client records the confirmed snapshot after `ready`, whatever the exit code of Cargo, and never before.
 - `ssh` exits with 255 when the connection fails or breaks, and when the remote command ends by a signal, as after a stop by the watchdog. The client reports exit code 255 as a connection error and exits with 255. A Cargo exit code of 255 looks the same to the client. The client accepts this ambiguity: Cargo reports build and test failures with 101 and practically never exits with 255.
 - To stop a running call, for example when the dev shell changed (D-021), the client closes the standard input of the call and kills the local `ssh`. The remote standard input then reaches end of file, and the watcher stops Cargo (see [Terminal](#terminal)).
+
+## Target report
+
+The script of a Cargo call appends the state of the remote target folder to standard output after Cargo exits, whatever its exit code (D-011, D-039, D-040). The client reads it to sync the target without another round trip (see [Target sync](target-sync.md#commands-that-sync)).
+
+The report starts with a marker line: an ASCII record separator (byte 0x1e), `cargo-offload target `, 16 random bytes of the client for this command in hexadecimal, and a newline. The random value keeps output of Cargo that copies the fixed text, for example a test of this tool, from looking like a report. The lines after it:
+
+| Line | Meaning |
+|---|---|
+| `rsync yes`, `rsync no` | Whether the remote host has rsync |
+| `target <folder>` | The target folder that `--target-dir` or `cargo metadata` named, relative to the work tree as Cargo sees it, unresolved (see [Target folder](target-sync.md#target-folder)) |
+| `target-outside <path>` | The target folder that `--target-dir` or `cargo metadata` named, outside the work tree |
+| `metadata-error <line>` | Without a folder: one line of the output of `cargo metadata`, which holds its error |
+| `call <T> <time>` | A call marker: the local time T of its call, and its remote file time from `find -printf '%T@'` |
+| `profile <folder>` | A profile folder of the remote target folder: a folder one or two levels below it that holds `.cargo-lock` |
+| `unit <folder> <time>` | A fingerprint file newer than the oldest call marker, as its unit folder (`<profile>/build/<package>/<hash>` or `<profile>/.fingerprint/<name>-<hash>`) and its remote file time. A unit has one line for each such file. |
+| `doc <folder> <time>` | As `unit`, for a fingerprint file whose name starts with `doc-`, which marks a doc unit (see [What syncs](target-sync.md#what-syncs)) |
+| `end` | The report is complete |
+
+- The client passes the output of Cargo through as before and holds back only bytes at the end of a chunk that can be the start of the marker. Everything from the marker on stays out of the output.
+- A Cargo call that finished without a complete report fails the sync. A call that ends with `ssh` exit code 255 is a lost connection, and the client does not read the report.
+- `find -newer` and the mapping compare remote file times only, so the remote clock does not matter.
+- The script takes the folder from the `target_directory` right after `"resolve":null`, the key that Cargo writes before it at the top level, so a key of the same name in user metadata cannot match. A folder in the work tree whose path holds a `\` or a `"`, which the JSON escapes, fails the sync. With `--target-dir`, the script takes the folder of that option and runs no `cargo metadata`.
+- The markers and the listing run in the script shell, outside the namespace, so both use the same folders of the remote host. Only `cargo metadata` runs in the environment of the command.
 
 ## Terminal
 
@@ -251,8 +280,10 @@ Steady state, with an open connection:
 
 | Command | SSH calls | Data |
 |---|---|---|
-| Every Cargo command | 2 | Call 1: up the pack, down the Cargo output and the exit code. Call 2: the target sync of [Target sync](target-sync.md), rsync with delta transfer. |
+| Every Cargo command | 2 | Call 1: up the pack, down the Cargo output, the exit code, and the [target report](#target-report) with the target folder of `cargo metadata`. Call 2: the target sync of [Target sync](target-sync.md), rsync with delta transfer, over the shared connection. A command whose remote target folder has no profile folder or lies outside the worktree makes no call 2. |
 | `run` | 2 | As above for `cargo build`. Then `cargo run` runs locally and needs no call. |
+
+The second call starts only after the first one ended; it needs the report of the first call to know the target folder, its profile folders, the units of the call, and whether the host has rsync. A lost connection ends the command after call 1.
 
 Measured on `hetzner` on 2026-11-27, ping 13.5 ms: one call over the shared connection takes about 68 ms. A target sync without changes of a 37-unit project takes about 290 ms with the timestamp rule of [Timestamps](target-sync.md#timestamps).
 

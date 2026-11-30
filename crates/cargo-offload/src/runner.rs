@@ -13,6 +13,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Read, Write},
+    mem,
     num::NonZeroU16,
     panic,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
@@ -24,7 +25,7 @@ use std::{
 };
 
 use offload_core::{
-    PathMethod, RemoteScript, Repair, Status, StatusError, TerminalStyle,
+    PathMethod, RemoteScript, Repair, ReportMarker, Status, StatusError, TerminalStyle,
     limits::HEARTBEAT_INTERVAL,
 };
 use rustix::process::{Pid, Signal, kill_process};
@@ -35,10 +36,13 @@ pub enum RunOutcome {
     /// The script printed `ready` and ran the command. `exit` is the exit
     /// status of the transport: for `ssh`, the exit code of Cargo. `paths`
     /// is the path method that `ready` reported, if the script mirrors the
-    /// local paths.
+    /// local paths. `report` holds the bytes after the
+    /// [report marker](RemoteScript::report_marker), when the script has
+    /// one and the marker came; they did not reach the output.
     Finished {
         exit: ExitStatus,
         paths: Option<PathMethod>,
+        report: Option<Vec<u8>>,
     },
     /// The script needs a repair before the command can run.
     Repair(Repair),
@@ -210,7 +214,7 @@ pub fn run(
         // `drive` owns `feed_tx` and drops it when it returns; `detach`
         // drops the clone of the stop. The feeder then sees the end of the
         // channel, which stops the heartbeat, also on an error.
-        let driven = drive(&mut child, stdout, output, feed_tx);
+        let driven = drive(&mut child, stdout, output, script.report_marker(), feed_tx);
         let stopped = attached.detach();
         let fed = feeder
             .join()
@@ -223,7 +227,11 @@ pub fn run(
         let driven = driven?;
         let exit = child.wait().map_err(RunError::Wait)?;
         let outcome = match driven {
-            Driven::Ran(paths) => RunOutcome::Finished { exit, paths },
+            Driven::Ran { paths, report } => RunOutcome::Finished {
+                exit,
+                paths,
+                report,
+            },
             Driven::Repair(repair) => RunOutcome::Repair(repair),
             Driven::NoStatus(source) => return Err(RunError::Status { source, exit }),
         };
@@ -274,8 +282,12 @@ fn feed(
 /// How far the script came, as standard output shows it.
 enum Driven {
     /// `ready` with its path method, then the command ran until its
-    /// standard output ended.
-    Ran(Option<PathMethod>),
+    /// standard output ended. `report` is the target report after the
+    /// marker, if it came.
+    Ran {
+        paths: Option<PathMethod>,
+        report: Option<Vec<u8>>,
+    },
     /// A repair status line.
     Repair(Repair),
     /// No status line.
@@ -288,6 +300,7 @@ fn drive(
     child: &mut Child,
     stdout: ChildStdout,
     output: &mut impl Write,
+    marker: Option<&ReportMarker>,
     feed: Sender<Feed>,
 ) -> Result<Driven, RunError> {
     let mut stdout = BufReader::new(stdout);
@@ -312,20 +325,112 @@ fn drive(
     // The feeder is gone only after a write error, which `run` reports.
     let _ = feed.send(Feed::Ready);
 
+    let mut split = ReportSplit::new(marker.map(ReportMarker::as_bytes));
     loop {
         let chunk = stdout.fill_buf().map_err(RunError::ReadOutput)?;
         if chunk.is_empty() {
             break;
         }
         // Flush each chunk: progress lines end with `\r`, not `\n`.
-        output
-            .write_all(chunk)
+        split
+            .push(chunk, output)
             .and_then(|()| output.flush())
             .map_err(RunError::WriteOutput)?;
         let len = chunk.len();
         stdout.consume(len);
     }
-    Ok(Driven::Ran(paths))
+    let report = split
+        .finish(output)
+        .and_then(|report| output.flush().map(|()| report))
+        .map_err(RunError::WriteOutput)?;
+    Ok(Driven::Ran { paths, report })
+}
+
+/// Passes the output of the command through and keeps the target report
+/// that follows the marker out of it.
+///
+/// The bytes at the end of a chunk that can be the start of the marker
+/// wait for the next chunk. The marker starts with an ASCII record
+/// separator, which Cargo does not print, so in practice nothing waits.
+struct ReportSplit<'a> {
+    marker: Option<&'a [u8]>,
+    state: SplitState,
+}
+
+enum SplitState {
+    /// Before the marker: the bytes that can start it.
+    Output { pending: Vec<u8> },
+    /// After the marker: the report so far.
+    Report(Vec<u8>),
+}
+
+impl<'a> ReportSplit<'a> {
+    fn new(marker: Option<&'a [u8]>) -> Self {
+        debug_assert!(
+            marker.is_none_or(|marker| !marker.is_empty()),
+            "ReportMarker starts with a fixed text"
+        );
+        Self {
+            marker,
+            state: SplitState::Output {
+                pending: Vec::new(),
+            },
+        }
+    }
+
+    /// Writes the output part of `chunk` to `output`.
+    fn push(&mut self, chunk: &[u8], output: &mut impl Write) -> io::Result<()> {
+        let Some(marker) = self.marker else {
+            return output.write_all(chunk);
+        };
+        let pending = match &mut self.state {
+            SplitState::Report(report) => {
+                report.extend_from_slice(chunk);
+                return Ok(());
+            }
+            SplitState::Output { pending } => pending,
+        };
+        // Only bytes that can start the marker wait, so `pending` is
+        // shorter than the marker and the common chunk is not copied.
+        let joined;
+        let bytes = if pending.is_empty() {
+            chunk
+        } else {
+            pending.extend_from_slice(chunk);
+            joined = mem::take(pending);
+            &joined
+        };
+        for (start, _) in bytes
+            .iter()
+            .enumerate()
+            .filter(|&(_, &byte)| byte == marker[0])
+        {
+            let rest = &bytes[start..];
+            if rest.starts_with(marker) {
+                output.write_all(&bytes[..start])?;
+                self.state = SplitState::Report(rest[marker.len()..].to_vec());
+                return Ok(());
+            }
+            if marker.starts_with(rest) {
+                output.write_all(&bytes[..start])?;
+                *pending = rest.to_vec();
+                return Ok(());
+            }
+        }
+        output.write_all(bytes)
+    }
+
+    /// Writes the bytes that waited, and returns the report, if the marker
+    /// came.
+    fn finish(self, output: &mut impl Write) -> io::Result<Option<Vec<u8>>> {
+        match self.state {
+            SplitState::Output { pending } => {
+                output.write_all(&pending)?;
+                Ok(None)
+            }
+            SplitState::Report(report) => Ok(Some(report)),
+        }
+    }
 }
 
 /// A call that failed outside the remote command.

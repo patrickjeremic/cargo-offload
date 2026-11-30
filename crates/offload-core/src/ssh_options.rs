@@ -159,6 +159,29 @@ impl SshOptions {
     /// with `-` can never become an option (D-030).
     #[must_use]
     pub fn args(&self, call: SshCall, host: &str) -> Vec<String> {
+        let mut args = self.options(call);
+        args.push("--".to_owned());
+        args.push(host.to_owned());
+        args
+    }
+
+    /// The options of one call as one text, joined by spaces, without the
+    /// `--` and the host: the value of `NIX_SSHOPTS` and of
+    /// [`RSYNC_SHELL_OPTIONS`]. The words hold no white space, because
+    /// [`ControlDir`] holds none and the other options are fixed words.
+    #[must_use]
+    pub fn joined_options(&self, call: SshCall) -> String {
+        let options = self.options(call);
+        debug_assert!(
+            options
+                .iter()
+                .all(|option| !option.contains(char::is_whitespace)),
+            "ControlDir holds no white space and the other options are fixed words"
+        );
+        options.join(" ")
+    }
+
+    fn options(&self, call: SshCall) -> Vec<String> {
         let mut args = Vec::new();
         for option in [
             "ControlMaster=auto".to_owned(),
@@ -178,11 +201,30 @@ impl SshOptions {
             SshCall::CheckMaster => &["-O", "check"],
         };
         args.extend(call_args.iter().map(|&arg| arg.to_owned()));
-        args.push("--".to_owned());
-        args.push(host.to_owned());
         args
     }
 }
+
+/// The variable of [`RSYNC_SHELL`] that holds the `ssh` options, from
+/// [`SshOptions::joined_options`].
+pub const RSYNC_SHELL_OPTIONS: &str = "CARGO_OFFLOAD_SSH_OPTIONS";
+
+/// The variable of [`RSYNC_SHELL`] that holds the host.
+pub const RSYNC_SHELL_HOST: &str = "CARGO_OFFLOAD_SSH_HOST";
+
+/// The remote shell of rsync (`rsync -e`): `ssh` with the options of
+/// [`RSYNC_SHELL_OPTIONS`], `--`, and the host of [`RSYNC_SHELL_HOST`]
+/// (D-030).
+///
+/// rsync appends its own host and the remote command. rsync would split a
+/// `user@` from the host and pass `-l user` after the words of this
+/// command, which would land after the `--`, and it cannot parse an
+/// `ssh://` destination. The client therefore gives rsync a fixed host
+/// without `@` and `:`, which `sh` receives as `$0` and drops, and passes
+/// the real host in the variable. rsync splits this command at spaces and
+/// keeps the text inside single quotes as one word. The options split at
+/// spaces; `set -f` keeps a `*` or `?` of the control path literal.
+pub const RSYNC_SHELL: &str = r#"sh -c 'IFS=" "; set -f; exec ssh $CARGO_OFFLOAD_SSH_OPTIONS -- "$CARGO_OFFLOAD_SSH_HOST" "$@"'"#;
 
 #[cfg(test)]
 #[path = "ssh_options_tests.rs"]

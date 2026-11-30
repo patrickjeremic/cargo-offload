@@ -11,6 +11,7 @@ use crate::{
     SamePaths, ShellWord,
     limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
     status::{Repair, Status},
+    sync::{ReportMarker, TargetReportStep},
 };
 
 /// The command line of every remote script call.
@@ -63,6 +64,11 @@ impl ScriptCommand {
     pub fn args(mut self, args: impl IntoIterator<Item = ShellWord>) -> Self {
         self.0.extend(args);
         self
+    }
+
+    /// The program and its arguments.
+    pub(crate) fn words(&self) -> &[ShellWord] {
+        &self.0
     }
 
     pub(crate) fn push_to(&self, text: &mut String) {
@@ -297,13 +303,26 @@ pub(crate) fn push_command_line(
 /// order, each in a brace group with descriptor 9 closed whose failure is
 /// ignored, and a trap that keeps the exit code of the script exit. `exit`
 /// inside an `EXIT` trap ends the shell at once (POSIX), so the trap runs
-/// once. Subshells reset the trap, so the watcher, the watchdog, and the
-/// background jobs of steps do not run it.
+/// once.
+///
+/// Subshells reset the trap, but not at once: bash catches the terminating
+/// signals while an `EXIT` trap is set, and a subshell keeps that handler
+/// from its fork until it resets it. A signal in between runs the `EXIT`
+/// trap of the script in the subshell, as when the script stops the
+/// watchdog with `SIGUSR1` right after its start. The function therefore
+/// runs the cleanups only in the script shell itself, the process whose ID
+/// is `$$`: `sh -c 'echo "$PPID"'`, started with `exec` from a command
+/// substitution, prints the ID of the process that runs the trap. When
+/// that `sh` cannot run, the cleanups run.
 fn push_exit_trap(text: &mut String, cleanups: &[&ScriptCleanup]) {
     if cleanups.is_empty() {
         return;
     }
-    text.push_str("exit_cleanup() {\n");
+    text.push_str(
+        "exit_cleanup() {\n  \
+         if exit_pid=$(exec sh -c 'echo \"$PPID\"') && [ \"$exit_pid\" != \"$$\" ]; then\n    \
+         return 0\n  fi\n",
+    );
     for cleanup in cleanups.iter().rev() {
         text.push_str("  {\n");
         text.push_str(&cleanup.0);
@@ -441,6 +460,7 @@ pub struct ScriptBuilder {
     same_paths: Option<SamePaths>,
     terminal: TerminalStyle,
     watchdog_tick: ScriptCommand,
+    target_report: Option<TargetReportStep>,
 }
 
 impl ScriptBuilder {
@@ -498,6 +518,15 @@ impl ScriptBuilder {
     /// `sleep 15` (D-027). Tests drive the ticks themselves.
     pub fn watchdog_tick(mut self, tick: ScriptCommand) -> Self {
         self.watchdog_tick = tick;
+        self
+    }
+
+    /// Appends the target report of `step` to standard output after the
+    /// command exits, whatever its exit code (`docs/transport.md`, section
+    /// "Target report"). The client strips it from the output of the
+    /// command.
+    pub fn target_report(mut self, step: TargetReportStep) -> Self {
+        self.target_report = Some(step);
         self
     }
 
@@ -560,17 +589,21 @@ impl ScriptBuilder {
         // Run the command with its watcher and watchdog, and exit with its
         // exit code. The script waits for the watchdog, which waits for its
         // tick, so no process outlives the call.
+        let command = match &self.target_report {
+            Some(report) => {
+                report.push_call_start(&mut text);
+                report.command(&self.command)
+            }
+            None => self.command.clone(),
+        };
         text.push_str("exec 3<&0\n");
         let redirects = " </dev/null 9>&-";
         match &self.same_paths {
-            Some(paths) => paths.push_launch(
-                &mut text,
-                self.command_prefix.as_ref(),
-                &self.command,
-                redirects,
-            ),
+            Some(paths) => {
+                paths.push_launch(&mut text, self.command_prefix.as_ref(), &command, redirects);
+            }
             None => {
-                push_command_line(&mut text, self.command_prefix.as_ref(), None, &self.command);
+                push_command_line(&mut text, self.command_prefix.as_ref(), None, &command);
                 text.push_str(redirects);
                 text.push_str(" &\n");
             }
@@ -580,11 +613,20 @@ impl ScriptBuilder {
         self.push_watchdog(&mut text);
         text.push_str(
             "exec 3<&-\nset +e\nwait \"$c\"\nrc=$?\n\
-             kill \"$w\" 2>/dev/null\nkill -s USR1 \"$d\" 2>/dev/null\nwait \"$d\"\nexit \"$rc\"\n",
+             kill \"$w\" 2>/dev/null\nkill -s USR1 \"$d\" 2>/dev/null\nwait \"$d\"\n",
         );
+        if let Some(report) = &self.target_report {
+            let namespace_worktree = self
+                .same_paths
+                .as_ref()
+                .and_then(SamePaths::namespace_worktree);
+            report.push_report(&mut text, namespace_worktree);
+        }
+        text.push_str("exit \"$rc\"\n");
         RemoteScript {
             text,
             reads_pack: self.pack_reader.is_some(),
+            report_marker: self.target_report.map(|report| report.marker().clone()),
         }
     }
 
@@ -636,6 +678,7 @@ impl ScriptBuilder {
 pub struct RemoteScript {
     text: String,
     reads_pack: bool,
+    report_marker: Option<ReportMarker>,
 }
 
 impl RemoteScript {
@@ -668,6 +711,7 @@ impl RemoteScript {
             terminal: TerminalStyle::Plain,
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
+            target_report: None,
         }
     }
 
@@ -684,6 +728,13 @@ impl RemoteScript {
     #[must_use]
     pub const fn reads_pack(&self) -> bool {
         self.reads_pack
+    }
+
+    /// The marker of the target report, when the script prints one.
+    #[inline]
+    #[must_use]
+    pub const fn report_marker(&self) -> Option<&ReportMarker> {
+        self.report_marker.as_ref()
     }
 
     /// The start of standard input for [`BOOTSTRAP_COMMAND`]: the script

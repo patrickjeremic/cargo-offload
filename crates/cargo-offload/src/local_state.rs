@@ -75,11 +75,14 @@ pub fn prepare_control_dir(path: &Path, uid: u32) -> Result<ControlDir, LocalSta
 /// Reads the client ID from `state_dir`, or creates it on the first run
 /// from 16 bytes of `/dev/urandom`.
 pub fn load_or_create_client_id(state_dir: &Path) -> Result<ClientId, LocalStateError> {
-    load_or_create_with(state_dir, || {
-        let mut bytes = [0; ClientId::LEN];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        Ok(bytes)
-    })
+    load_or_create_with(state_dir, random_bytes)
+}
+
+/// `N` bytes of `/dev/urandom`.
+pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Two first runs can race. Each writes its candidate to its own temporary

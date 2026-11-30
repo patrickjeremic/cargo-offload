@@ -1,42 +1,49 @@
 //! One Cargo command on the remote host in Nix mode: the snapshot and its
 //! pack, the dev shell derivation with the parallel check of D-021, the
-//! same paths of D-026, the remote call with its repairs, and the exit code
-//! of Cargo.
+//! same paths of D-026, the remote call with its repairs, the exit code of
+//! Cargo, and the target sync into the local `target/` (D-015).
 //!
-//! See `docs/architecture.md`, section "Execution model", and the status
-//! lines in `docs/transport.md`, section "Status line".
+//! See `docs/architecture.md`, section "Execution model", the status lines
+//! in `docs/transport.md`, section "Status line", and
+//! `docs/target-sync.md`.
 
 mod dev_shell;
 mod error;
+mod local_run;
 mod paths;
 mod remote;
 mod repair;
+mod target;
 
 use std::{
     env,
     ffi::OsString,
     io::{self, Write},
+    os::unix::process::ExitStatusExt,
     panic,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
 };
 
 use offload_core::{
-    ClientId, NixSteps, RemoteScript, RepositoryKey, SamePaths, ScriptCommand, ScriptStep,
-    ShellWord, SourceSync, StoreDerivation, SyncPlan, TerminalStyle, WorktreeKey,
+    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, RemoteScript, ReportMarker, RepositoryKey,
+    SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync, StoreDerivation, SyncPlan,
+    TargetArgs, TargetReport, TargetReportStep, TerminalStyle, WorktreeKey,
 };
 
 use self::{
     dev_shell::{DevShell, Settled},
     error::cargo_exit,
+    local_run::LocalRun,
     paths::local_cargo_home,
     remote::SshRemote,
     repair::Repairs,
+    target::{LocalTarget, TargetSync, TargetSyncError, sync_target},
 };
-pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost};
+pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost, target::TargetCreation};
 use crate::{
     cli::Host,
-    local_state::{load_or_create_client_id, state_dir},
+    local_state::{load_or_create_client_id, random_bytes, state_dir},
     nix::{EnvMode, Flake, NixCli, NixState, NixSystem, system_query},
     runner::{self, RunOutcome, local_terminal_style},
     ssh_session::SshSession,
@@ -48,42 +55,92 @@ use crate::{
 const REMOTE_ROOT: &str = ".cache/cargo-offload";
 
 /// Runs `cargo <args>` on `host` in the folder that matches the current
-/// folder, and returns the exit code of Cargo.
+/// folder, syncs the target, and returns the exit code of Cargo. For `run`
+/// and its alias `r`, it builds remotely and returns the exit code of the
+/// local `cargo run` (D-007).
 pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     let current_dir = env::current_dir().map_err(CargoError::CurrentDir)?;
-    let cargo_home = local_cargo_home(env::var_os("CARGO_HOME"), env::var_os("HOME"), &current_dir)
-        .ok_or(CargoError::NoCargoHome)?;
+    let local = LocalContext {
+        cargo_home: local_cargo_home(env::var_os("CARGO_HOME"), env::var_os("HOME"), &current_dir)
+            .ok_or(CargoError::NoCargoHome)?,
+        state_dir: state_dir(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))?,
+        system: NixSystem::local(),
+        target_creation: TargetCreation::from_mbx_target_dir(env::var_os("MBX_TARGET_DIR")),
+    };
+
+    let local_run = LocalRun::split(args);
+    let remote_args = local_run.as_ref().map(LocalRun::remote_args);
     let repository = Repository::discover(&current_dir)?;
-    let state_dir = state_dir(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))?;
-    let client = load_or_create_client_id(&state_dir)?;
+    let client = load_or_create_client_id(&local.state_dir)?;
     let command = CargoCommand::new(
         repository,
         &current_dir,
-        &cargo_home,
+        &local,
         &host,
         client,
-        args,
+        remote_args.as_deref().unwrap_or(args),
         local_terminal_style(),
     )?;
+
     let session = SshSession::open(host)?;
-    let path_methods = PathMethods::new(&state_dir);
-    let nix_state = NixState::new(state_dir);
+    let path_methods = PathMethods::new(&local.state_dir);
+    let nix_state = NixState::new(local.state_dir.clone());
     let system = nix_state.remote_system(session.host(), || {
         system_query(session.options(), session.host())
     })?;
+    if local_run.is_some() && system != local.system {
+        return Err(CargoError::RunCrossSystem {
+            local: local.system,
+            remote: system,
+        });
+    }
+
     let nix = NixCli::default();
     let remote = SshRemote {
         session: &session,
         nix: &nix,
     };
-    command.run(
+    let code = command.run(
         &remote,
         &nix,
         &nix_state,
         &path_methods,
         &system,
         &mut io::stdout().lock(),
-    )
+    )?;
+
+    match local_run {
+        Some(local_run) if code == 0 => run_locally(&local_run),
+        Some(_) | None => Ok(code),
+    }
+}
+
+/// Runs `cargo run` locally and returns its exit code, or 128 plus the
+/// signal that ended it, as a shell reports it.
+fn run_locally(local_run: &LocalRun) -> Result<u8, CargoError> {
+    let status = local_run.command().status().map_err(CargoError::LocalRun)?;
+    let code = match (status.code(), status.signal()) {
+        (Some(code), _) => code,
+        (None, Some(signal)) => 128 + signal,
+        (None, None) => {
+            debug_assert!(false, "a process on Unix ends with a code or a signal");
+            1
+        }
+    };
+    Ok(u8::try_from(code).unwrap_or(u8::MAX))
+}
+
+/// The facts of the local machine that a command uses.
+#[derive(Clone, Debug)]
+pub struct LocalContext {
+    /// The local `CARGO_HOME`, which remote Cargo sees (D-026).
+    pub cargo_home: PathBuf,
+    /// The local state folder.
+    pub state_dir: PathBuf,
+    /// The Nix system of this machine.
+    pub system: NixSystem,
+    /// How a missing local `target/` is created.
+    pub target_creation: TargetCreation,
 }
 
 /// A Cargo command, resolved from the local worktree.
@@ -103,35 +160,48 @@ pub struct CargoCommand {
     /// The local `CARGO_HOME` and worktree for the remote Cargo (D-026).
     same_paths: SamePaths,
     cargo: ScriptCommand,
+    /// The arguments of `cargo` that decide its target folder (D-040).
+    target_args: TargetArgs,
     terminal: TerminalStyle,
+    /// `ws/<worktree key>/src`, the remote work tree, relative to the
+    /// remote home. The target folder that Cargo names syncs from below it
+    /// (D-040).
+    remote_tree: String,
+    local_target: LocalTarget,
+    local_system: NixSystem,
+}
+
+/// Where the target of a call goes.
+enum TargetPlan {
+    /// The remote target syncs into the local target, after a report with
+    /// `marker`. The remote script removes the call markers up to
+    /// `synced_through`, the last call whose sync finished.
+    Sync {
+        marker: ReportMarker,
+        synced_through: Option<CallTime>,
+    },
+    /// The remote host has another system, so the target stays there
+    /// (D-025).
+    StaysRemote,
 }
 
 impl CargoCommand {
     /// The command `cargo <args>` from `current_dir`, inside the worktree
     /// of `repository`, for `host`. Remote Cargo sees the local
-    /// `cargo_home` and the local worktree path where the host allows it.
+    /// `CARGO_HOME` and the local worktree path where the host allows it.
     ///
     /// The project must have a `flake.nix` at the top of the worktree
     /// (D-003); plain mode does not exist yet. Every argument goes into the
-    /// remote script quoted, so it must be valid UTF-8. `run` is refused:
-    /// it builds remotely and runs locally (D-007), which needs the target
-    /// sync, and a remote run is a follow-up (D-008).
+    /// remote script quoted, so it must be valid UTF-8.
     pub fn new(
         repository: Repository,
         current_dir: &Path,
-        cargo_home: &Path,
+        local: &LocalContext,
         host: &Host,
         client: ClientId,
         args: &[OsString],
         terminal: TerminalStyle,
     ) -> Result<Self, CargoError> {
-        // `r` is the built-in alias of `run`.
-        if args
-            .first()
-            .is_some_and(|subcommand| subcommand == "run" || subcommand == "r")
-        {
-            return Err(CargoError::RunNotYet);
-        }
         let mode = EnvMode::detect(repository.worktree())?;
         let EnvMode::Nix(flake) = &mode else {
             return Err(CargoError::PlainMode);
@@ -153,13 +223,14 @@ impl CargoCommand {
         let sync = SourceSync::new(REMOTE_ROOT, &repository_key, &worktree)
             .expect("REMOTE_ROOT holds no NUL byte");
         let same_paths = SamePaths::new(
-            cargo_home,
+            &local.cargo_home,
             repository.worktree(),
             relative,
             REMOTE_ROOT,
             &worktree,
         )?;
-        let mut work_dir = format!("{REMOTE_ROOT}/ws/{}/src", worktree.as_str());
+        let remote_tree = format!("{REMOTE_ROOT}/ws/{}/src", worktree.as_str());
+        let mut work_dir = remote_tree.clone();
         if !relative.is_empty() {
             work_dir.push('/');
             work_dir.push_str(relative);
@@ -167,7 +238,7 @@ impl CargoCommand {
         let work_dir = ShellWord::home_path(&work_dir)
             .expect("a relative path under REMOTE_ROOT, and paths hold no NUL byte");
 
-        let args = args
+        let words = args
             .iter()
             .map(|arg| {
                 ShellWord::quote_os(arg).map_err(|source| CargoError::Argument {
@@ -176,24 +247,39 @@ impl CargoCommand {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let target_args = TargetArgs::parse(
+            relative,
+            args.iter()
+                .map(|arg| arg.to_str().expect("each argument quoted above is UTF-8")),
+        )
+        .expect("each argument quoted above, and the folder path, hold no NUL byte");
         Ok(Self {
             confirmed: repository.confirmed(host),
             host: host.clone(),
+            local_target: LocalTarget::new(
+                repository.worktree(),
+                &worktree,
+                &local.state_dir,
+                local.target_creation.clone(),
+            ),
             repository,
             flake,
             worktree,
             sync,
             work_dir,
             same_paths,
-            cargo: ScriptCommand::new(fixed_word("cargo")).args(args),
+            cargo: ScriptCommand::new(fixed_word("cargo")).args(words),
+            target_args,
             terminal,
+            remote_tree,
+            local_system: local.system.clone(),
         })
     }
 
     /// Runs the command on `remote` with the dev shell of `system`, copies
-    /// the output of Cargo to `output`, and returns the exit code of Cargo.
-    /// It records the path method that the host reported in `methods`, and
-    /// prints its warning when it has one.
+    /// the output of Cargo to `output`, syncs the target, and returns the
+    /// exit code of Cargo. It records the path method that the host
+    /// reported in `methods`, and prints its warning when it has one.
     ///
     /// The calls repair `stale tree` and `stale env` once each. A call ends
     /// at most once with a restart for a changed dev shell, because the
@@ -207,6 +293,15 @@ impl CargoCommand {
         system: &NixSystem,
         output: &mut impl Write,
     ) -> Result<u8, CargoError> {
+        let target = if *system == self.local_system {
+            let nonce = random_bytes::<MARKER_NONCE_LEN>().map_err(CargoError::Random)?;
+            TargetPlan::Sync {
+                marker: ReportMarker::new(nonce),
+                synced_through: self.local_target.synced_through()?,
+            }
+        } else {
+            TargetPlan::StaysRemote
+        };
         // The snapshot runs while the dev shell is evaluated or looked up.
         let (mut sync, mut dev_shell) = thread::scope(|scope| {
             let sync = scope.spawn(|| self.prepare_sync());
@@ -218,7 +313,7 @@ impl CargoCommand {
         })?;
         let mut repairs = Repairs::default();
         loop {
-            let script = self.script(&sync.plan, dev_shell.drv());
+            let script = self.script(&sync.plan, dev_shell.drv(), &target, sync.call);
             let outcome = runner::run(
                 remote.script_command(),
                 &script,
@@ -239,7 +334,11 @@ impl CargoCommand {
                 continue;
             }
             match outcome {
-                RunOutcome::Finished { exit, paths } => {
+                RunOutcome::Finished {
+                    exit,
+                    paths,
+                    report,
+                } => {
                     // `ready` came, so the remote repository holds the
                     // snapshot, whatever the exit code of Cargo.
                     self.confirmed
@@ -251,7 +350,10 @@ impl CargoCommand {
                     if let Some(warning) = methods.record(&self.host, method)? {
                         eprintln!("{warning}");
                     }
-                    return cargo_exit(exit);
+                    // A lost connection ends here, before the sync.
+                    let code = cargo_exit(exit)?;
+                    self.finish_target(remote, &target, system, report, sync.call)?;
+                    return Ok(code);
                 }
                 RunOutcome::Repair(repair) => {
                     repairs.record(repair)?;
@@ -268,9 +370,64 @@ impl CargoCommand {
         }
     }
 
-    /// The script of one call: the sync of `plan`, the dev shell of `drv`,
-    /// and Cargo in the work folder.
-    fn script(&self, plan: &SyncPlan, drv: &StoreDerivation) -> RemoteScript {
+    /// Syncs the remote target folder into the local worktree after Cargo
+    /// exited (`docs/target-sync.md`), or says that it stays remote.
+    fn finish_target(
+        &self,
+        remote: &impl RemoteHost,
+        target: &TargetPlan,
+        system: &NixSystem,
+        report: Option<Vec<u8>>,
+        call: CallTime,
+    ) -> Result<(), CargoError> {
+        let host = self.host.as_str();
+        match target {
+            TargetPlan::StaysRemote => {
+                eprintln!(
+                    "cargo-offload: {host} builds for {}, this machine is {}: the target stays \
+                     on {host}",
+                    system.as_str(),
+                    self.local_system.as_str()
+                );
+                Ok(())
+            }
+            TargetPlan::Sync { .. } => {
+                let report = report.ok_or(TargetSyncError::NoReport)?;
+                let report = TargetReport::parse(&report).map_err(TargetSyncError::Report)?;
+                let synced = sync_target(
+                    &report,
+                    &self.local_target,
+                    call,
+                    |folder| remote.target_transfer(&format!("{}/{folder}", self.remote_tree)),
+                    |lock| {
+                        eprintln!(
+                            "cargo-offload: waiting for the local Cargo lock {}",
+                            lock.display()
+                        );
+                    },
+                )?;
+                if let TargetSync::Outside(path) = synced {
+                    eprintln!(
+                        "cargo-offload: the target folder {} lies outside the worktree, so it \
+                         stays on {host}",
+                        path.display()
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The script of one call at local time `call`: the sync of `plan`, the
+    /// dev shell of `drv`, Cargo in the work folder, and the target report
+    /// of `target`.
+    fn script(
+        &self,
+        plan: &SyncPlan,
+        drv: &StoreDerivation,
+        target: &TargetPlan,
+        call: CallTime,
+    ) -> RemoteScript {
         let nix = NixSteps::new(REMOTE_ROOT, &self.worktree, drv)
             .expect("REMOTE_ROOT is a fixed relative path");
         // A local folder that holds no tracked file is not in the snapshot.
@@ -284,15 +441,30 @@ impl CargoCommand {
             self.work_dir.clone(),
             self.cargo.clone(),
         );
-        self.sync
+        let builder = self
+            .sync
             .apply_to(builder, plan)
             .guard(nix.guard())
             .after_pack(nix.realise())
             .after_pack(ScriptStep::command(make_work_dir))
             .command_prefix(nix.command_prefix())
             .same_paths(self.same_paths.clone())
-            .terminal(self.terminal)
-            .build()
+            .terminal(self.terminal);
+        match target {
+            TargetPlan::Sync {
+                marker,
+                synced_through,
+            } => builder.target_report(TargetReportStep::new(
+                marker.clone(),
+                ShellWord::home_path(&self.remote_tree)
+                    .expect("a relative path under REMOTE_ROOT holds no NUL byte"),
+                call,
+                *synced_through,
+                self.target_args.clone(),
+            )),
+            TargetPlan::StaysRemote => builder,
+        }
+        .build()
     }
 }
 

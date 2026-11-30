@@ -29,13 +29,20 @@ For each snapshot, the tool runs git with these variables:
 | `GIT_OBJECT_DIRECTORY` | `<common git dir>/cargo-offload/objects` |
 | `GIT_ALTERNATE_OBJECT_DIRECTORIES` | the object folder of the user repository |
 
-Then it runs `git add -A`, `git write-tree`, and `git commit-tree`.
+Then it runs `git ls-files`, `git add -A` without the Cargo target folders, `git write-tree`, and `git commit-tree`.
 
 - The index persists between calls. git hashes only the files with changed file status, so the cost is close to `git status`.
 - New objects go to the folder of the tool. The refs, the index, and the object store of the user stay unchanged.
-- The client runs only git commands that write no ref: `add`, `write-tree`, `commit-tree`, `pack-objects`, and read-only commands. `GIT_OBJECT_DIRECTORY` redirects objects only. A command such as `update-ref` or `commit` still writes into the refs of the user repository. The client keeps snapshot IDs in its own state file.
+- The client runs only git commands that write no ref: `add`, `rm --cached`, `write-tree`, `commit-tree`, `pack-objects`, and read-only commands. `GIT_OBJECT_DIRECTORY` redirects objects only. A command such as `update-ref` or `commit` still writes into the refs of the user repository. The client keeps snapshot IDs in its own state file.
 - The client sets the git variables for each child process only, never in its own environment.
 - The snapshot reads the files on disk. Staged and unstaged changes, staged renames, unstaged deletions, and untracked files that git does not ignore are all part of it. The staging area of the user stays unchanged.
+- The snapshot never holds a Cargo target folder, ignored or not, because the remote checkout would then replace the remote target folder with the local one. `git ls-files -t -s --cached --others --exclude-standard` lists the files, and the client leaves out (D-040):
+  1. each folder whose `CACHEDIR.TAG` starts with the signature of the Cache Directory Tagging Specification. Cargo writes it into a target folder that Cargo itself creates, and the target sync writes it into every local target folder (see [Local target folder](target-sync.md#local-target-folder));
+  2. each symbolic link to a folder with such a tag or with a profile folder (a folder one or two levels below it that holds `.cargo-lock`). mbx keeps `target` as a link to a folder that mbx creates, so Cargo writes no tag into it;
+  3. the folder that the last target report named in the worktree, which the client records for each worktree in `target-folder/<worktree key>` of its state folder;
+  4. the folder of `MBX_TARGET_DIR` when it lies in the worktree: mbx sets it for the workspace of the call, whose `target` link can still point to an empty folder.
+
+  `git add` gets the folders with an untracked file as `:(top,exclude,literal)` pathspecs, so it never hashes them; an ignored folder needs none, and git refuses a pathspec that names an ignored path. When the tool index holds a file of one, `git rm -r --cached` removes it. An untracked folder without a tag and without a profile folder is a source folder and goes into the snapshot.
 - The snapshot turns the Git LFS filter off, so the remote host receives the file content and not the LFS pointers.
 - `GIT_ALTERNATE_OBJECT_DIRECTORIES` separates its entries with `:`. A path with `:` goes in C-style double quotes, which git removes.
 - `git commit-tree` runs with `--no-gpg-sign`, the fixed author and committer `cargo-offload`, and the fixed time `@0 +0000`. The snapshot ID then depends only on the tree. An unchanged tree gives the same snapshot, and the identity of the user never reaches the remote host.

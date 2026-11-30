@@ -57,13 +57,15 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both accept the forms of `ssh`, so `~/.ssh/config` host aliases work.
 
 - Cargo runs in the remote work tree, in the same folder relative to the worktree as the current local folder. A local folder that holds no tracked file is created in the remote work tree.
-- When `ssh` exits with 255, the connection failed or broke, or the remote watchdog stopped the call. The tool then reports a connection error and exits with 255.
+- When `ssh` exits with 255, the connection failed or broke, or the remote watchdog stopped the call. The tool then reports a connection error and exits with 255, and does not sync the target.
+- When the target sync fails, the tool prints the error after the output of Cargo and exits with 74 (see [Exit code](target-sync.md#exit-code)).
 
 What works now, during the rewrite:
 
-- `cargo offload <cargo subcommand> [args]` in Nix mode: the source sync, the dev shell with the parallel check of D-021, the repairs, the output, and the exit code of Cargo. The target sync does not exist yet, so local Cargo does not see the remote build.
+- `cargo offload <cargo subcommand> [args]` in Nix mode: the source sync, the dev shell with the parallel check of D-021, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, so local Cargo continues from the remote build.
+- `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
 - A project without `flake.nix` stops with an error, because plain mode does not exist yet.
-- `run` (and its alias `r`), `gc`, and `doctor` stop with an error. `run` needs the target sync, because it builds remotely and runs locally (D-007).
+- `gc` and `doctor` stop with an error.
 
 ## Remote requirements
 

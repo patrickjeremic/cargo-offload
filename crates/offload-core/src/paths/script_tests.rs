@@ -126,7 +126,7 @@ fn selection_tries_the_namespace_then_the_direct_path() {
 fn the_exit_trap_removes_the_namespace_tmpdir() {
     let text = script(same_paths("/home/me/.cargo", "/home/me/project").expect("valid"));
     assert!(text.contains(
-        "exit_cleanup() {\n  {\nif [ -n \"${paths_tmp:-}\" ]; then\n  rm -rf -- \"$paths_tmp\"\n\
+        "  fi\n  {\nif [ -n \"${paths_tmp:-}\" ]; then\n  rm -rf -- \"$paths_tmp\"\n\
          fi\n  } 9>&- || :\n}\n"
     ));
     let text = script(same_paths("/home/me/project/.cargo", "/home/me/project").expect("valid"));
@@ -181,7 +181,7 @@ fn the_setup_creates_entries_only_under_the_new_root() {
         );
     }
     for definition in [
-        "\n  target=$root$entry\n",
+        "\n  target=$root/${entry##*/}\n",
         "\nupper=$root/.cargo-offload-upper\n",
         "\n  layer=$upper/$n\n",
     ] {

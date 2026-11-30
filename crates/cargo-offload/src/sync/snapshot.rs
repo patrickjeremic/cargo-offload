@@ -10,8 +10,8 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
-    fs,
-    io::{self, ErrorKind, Write},
+    fs::{self, File},
+    io::{self, ErrorKind, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -50,6 +50,23 @@ const LFS_OFF: [&str; 8] = [
     "-c",
     "filter.lfs.required=false",
 ];
+
+/// The file that marks a cache folder after the Cache Directory Tagging
+/// Specification (<https://bford.info/cachedir/>). Cargo writes it into a
+/// target folder that Cargo itself creates, and the target sync writes it
+/// into every local target folder.
+pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
+
+/// The first bytes of a `CACHEDIR.TAG` after the specification;
+/// `tar --exclude-caches` checks the same bytes. Check with
+/// `head -c 43 target/CACHEDIR.TAG` of a folder that Cargo created.
+pub(crate) const CACHE_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The lock file that Cargo creates in every profile folder of a target.
+const PROFILE_LOCK: &str = ".cargo-lock";
+
+/// The start of the stage of a symbolic link in `git ls-files -s`: its mode.
+const SYMLINK_STAGE: &[u8] = b"120000 ";
 
 /// The git folders of one worktree.
 #[derive(Debug)]
@@ -136,7 +153,14 @@ impl Repository {
     /// staged and unstaged changes, and untracked files that git does not
     /// ignore. The refs, the index, and the object folder of the user stay
     /// unchanged.
-    pub fn snapshot(&self) -> Result<CommitId, SnapshotError> {
+    ///
+    /// The snapshot never holds a Cargo target folder, ignored or not, so
+    /// the remote work tree never gets one from it (the rules are at
+    /// `target_folders`). `git add` skips them, so they cost no
+    /// hashing, and a file of them in the tool index leaves it.
+    /// `known_targets` are the folders, relative to the worktree, that the
+    /// client knows as target folders (D-040).
+    pub fn snapshot(&self, known_targets: &[PathBuf]) -> Result<CommitId, SnapshotError> {
         for dir in [self.tool_objects(), self.git_dir.join(TOOL_DIR)] {
             fs::create_dir_all(&dir).map_err(|source| SnapshotError::Io {
                 action: "create the snapshot folder",
@@ -144,9 +168,52 @@ impl Repository {
                 source,
             })?;
         }
+        let mut list = self.tool_git();
+        list.args([
+            "ls-files",
+            "-z",
+            "-t",
+            "-s",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ]);
+        let listing = run(Step::ListFiles, list, None)?;
+        let listed = listed_files(&listing)?;
+        let folders = self.target_folders(&listed, known_targets);
+        // A folder with an untracked file is no ignored folder, and only
+        // such a folder needs an exclusion: `git add` refuses a pathspec
+        // that names an ignored path, also an excluding one.
+        let holding = |indexed: bool| -> Vec<&PathBuf> {
+            folders
+                .iter()
+                .filter(|folder| {
+                    listed
+                        .iter()
+                        .any(|file| file.indexed() == indexed && file.path().starts_with(folder))
+                })
+                .collect()
+        };
+
         let mut add = self.tool_git();
-        add.args(LFS_OFF).args(["add", "-A"]);
+        add.args(LFS_OFF).args(["add", "-A", "--", "."]).args(
+            holding(false)
+                .into_iter()
+                .map(|folder| pathspec(":(top,exclude,literal)", folder)),
+        );
         run(Step::Add, add, None)?;
+        let indexed = holding(true);
+        if !indexed.is_empty() {
+            let mut unstage = self.tool_git();
+            unstage
+                .args(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--"])
+                .args(
+                    indexed
+                        .into_iter()
+                        .map(|folder| pathspec(":(top,literal)", folder)),
+                );
+            run(Step::Unstage, unstage, None)?;
+        }
 
         let mut write_tree = self.tool_git();
         write_tree.arg("write-tree");
@@ -230,7 +297,12 @@ impl Repository {
         };
         let reads_objects = match step {
             Step::WriteTree | Step::Helper | Step::Pack => true,
-            Step::Discover | Step::Add | Step::CommitTree | Step::FindMissing => false,
+            Step::Discover
+            | Step::ListFiles
+            | Step::Add
+            | Step::Unstage
+            | Step::CommitTree
+            | Step::FindMissing => false,
         };
         if !reads_objects || status.code() != Some(GIT_FATAL) {
             return Ok(false);
@@ -266,6 +338,48 @@ impl Repository {
         }
     }
 
+    /// The Cargo target folders of the working tree that the snapshot
+    /// leaves out, relative to the worktree, from the files of `listed`:
+    ///
+    /// 1. Each folder of a `CACHEDIR.TAG` with the signature.
+    /// 2. Each symbolic link to a folder with such a tag or with a profile
+    ///    folder. mbx keeps `target` as a link to a folder of its own,
+    ///    which Cargo does not tag, because Cargo tags only a folder that
+    ///    it creates.
+    /// 3. and 4. `known_targets`: the folder that the last target report
+    ///    named (D-040), and the target folder that mbx names for the
+    ///    workspace of the call, which can still be an empty link.
+    ///
+    /// Only the files outside the found folders that can be links are
+    /// checked on disk: the untracked ones and the links of the index.
+    fn target_folders(&self, listed: &[ListedFile<'_>], known_targets: &[PathBuf]) -> Vec<PathBuf> {
+        let mut folders = known_targets.to_vec();
+        for file in listed {
+            let Some(folder) = file.path().parent() else {
+                continue;
+            };
+            let tag = file.path().file_name() == Some(OsStr::new(CACHE_TAG));
+            if tag && !folder.as_os_str().is_empty() && is_tagged(&self.worktree.join(folder)) {
+                folders.push(folder.to_path_buf());
+            }
+        }
+        for file in listed {
+            let path = file.path();
+            if !file.can_be_link() || folders.iter().any(|folder| path.starts_with(folder)) {
+                continue;
+            }
+            let full = self.worktree.join(path);
+            let link =
+                fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.file_type().is_symlink());
+            if link && (is_tagged(&full) || holds_profile(&full)) {
+                folders.push(path.to_path_buf());
+            }
+        }
+        folders.sort();
+        folders.dedup();
+        folders
+    }
+
     fn tool_objects(&self) -> PathBuf {
         self.common_git_dir.join(TOOL_DIR).join("objects")
     }
@@ -288,6 +402,107 @@ impl Repository {
             );
         command
     }
+}
+
+/// Whether the folder `dir` holds a `CACHEDIR.TAG` with the signature.
+pub(crate) fn is_tagged(dir: &Path) -> bool {
+    let mut head = [0; CACHE_TAG_SIGNATURE.len()];
+    File::open(dir.join(CACHE_TAG))
+        .and_then(|mut tag| tag.read_exact(&mut head))
+        .is_ok_and(|()| &head == CACHE_TAG_SIGNATURE)
+}
+
+/// Whether the folder `dir` holds a profile folder one or two levels below
+/// it: a folder with Cargo's `.cargo-lock`, as `target/debug/` and
+/// `target/check/debug/`.
+fn holds_profile(dir: &Path) -> bool {
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir).map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            },
+        )
+    };
+    folders(dir).iter().any(|child| {
+        child.join(PROFILE_LOCK).is_file()
+            || folders(child)
+                .iter()
+                .any(|grandchild| grandchild.join(PROFILE_LOCK).is_file())
+    })
+}
+
+/// One file of `git ls-files -z -t -s --cached --others`.
+struct ListedFile<'a> {
+    path: &'a Path,
+    kind: Listed,
+}
+
+#[derive(Clone, Copy)]
+enum Listed {
+    /// In the tool index; `link` when its mode is a symbolic link.
+    Indexed { link: bool },
+    /// Neither in the tool index nor ignored, so its mode is unknown.
+    Untracked,
+}
+
+impl<'a> ListedFile<'a> {
+    fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    const fn indexed(&self) -> bool {
+        matches!(self.kind, Listed::Indexed { .. })
+    }
+
+    const fn can_be_link(&self) -> bool {
+        match self.kind {
+            Listed::Indexed { link } => link,
+            Listed::Untracked => true,
+        }
+    }
+}
+
+/// The records of `git ls-files -z -t -s`: `? <path>` for an untracked
+/// file, else a tag, a space, `<mode> <object> <stage>`, a tab, and the
+/// path.
+fn listed_files(listing: &[u8]) -> Result<Vec<ListedFile<'_>>, SnapshotError> {
+    let path = |bytes| Path::new(OsStr::from_bytes(bytes));
+    listing
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| match record {
+            [b'?', b' ', file @ ..] => Ok(ListedFile {
+                path: path(file),
+                kind: Listed::Untracked,
+            }),
+            [_, b' ', rest @ ..] => {
+                let tab = rest
+                    .iter()
+                    .position(|&byte| byte == b'\t')
+                    .ok_or(SnapshotError::Output(Step::ListFiles))?;
+                Ok(ListedFile {
+                    path: path(&rest[tab + 1..]),
+                    kind: Listed::Indexed {
+                        link: rest.starts_with(SYMLINK_STAGE),
+                    },
+                })
+            }
+            _ => Err(SnapshotError::Output(Step::ListFiles)),
+        })
+        .collect()
+}
+
+/// `folder` behind the pathspec `magic`. `literal` keeps git from reading
+/// a wildcard in it.
+fn pathspec(magic: &str, folder: &Path) -> OsString {
+    let mut spec = OsString::from(magic);
+    spec.push(folder);
+    spec
 }
 
 /// One entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES`. The list separates
@@ -359,7 +574,9 @@ fn object_id(step: Step, output: &[u8]) -> Result<CommitId, SnapshotError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Discover,
+    ListFiles,
     Add,
+    Unstage,
     WriteTree,
     CommitTree,
     Helper,
@@ -371,7 +588,9 @@ impl Step {
     const fn action(self) -> &'static str {
         match self {
             Self::Discover => "find the git folders (git rev-parse)",
+            Self::ListFiles => "list the files of the working tree (git ls-files)",
             Self::Add => "hash the working tree (git add -A)",
+            Self::Unstage => "drop the target folders from the snapshot index (git rm --cached)",
             Self::WriteTree => "write the snapshot tree (git write-tree)",
             Self::CommitTree => "write the snapshot commit (git commit-tree)",
             Self::Helper => "write the delta base commit (git commit-tree)",

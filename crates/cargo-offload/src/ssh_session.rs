@@ -9,7 +9,9 @@ use std::{
     process::{Command, ExitStatus, Stdio},
 };
 
-use offload_core::{BOOTSTRAP_COMMAND, SshCall, SshOptions};
+use offload_core::{
+    BOOTSTRAP_COMMAND, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, SshCall, SshOptions,
+};
 
 use crate::{
     cli::Host,
@@ -83,6 +85,27 @@ impl SshSession {
     pub fn script_command(&self) -> Command {
         let mut command = self.ssh(SshCall::Cargo);
         command.arg(BOOTSTRAP_COMMAND);
+        command
+    }
+
+    /// The host name that rsync sees in a remote path, for example
+    /// `offload:dir/`. [`RSYNC_SHELL`] drops it and connects to the real
+    /// host, so it holds no `@` and no `:`.
+    pub const RSYNC_HOST: &str = "offload";
+
+    /// `rsync` over the shared connection, as a transfer call without agent
+    /// forwarding (D-010). The caller adds the options and the paths; a
+    /// remote path starts with [`Self::RSYNC_HOST`].
+    pub fn rsync_command(&self) -> Command {
+        let mut command = Command::new("rsync");
+        command
+            .arg("-e")
+            .arg(RSYNC_SHELL)
+            .env(
+                RSYNC_SHELL_OPTIONS,
+                self.options.joined_options(SshCall::Transfer),
+            )
+            .env(RSYNC_SHELL_HOST, self.host.as_str());
         command
     }
 

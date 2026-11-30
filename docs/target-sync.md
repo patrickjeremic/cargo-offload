@@ -2,7 +2,9 @@
 
 ## Goal
 
-A remote build counts as a local build (D-015). After each remote Cargo command, the local `target/` holds the same state as the remote `target/`. Local Cargo, rust-analyzer, and debuggers then continue without a rebuild.
+A remote build counts as a local build (D-015). After each remote Cargo command, the local target folder holds the same state as the remote one. Local Cargo, rust-analyzer, and debuggers then continue without a rebuild.
+
+The target folder is the one that Cargo names, not a fixed `target/` (D-040): see [Target folder](#target-folder).
 
 The tool keeps no separate artifact folder.
 
@@ -52,7 +54,7 @@ Without method 1, a dev shell with mbx needs an mbx-managed local `target/`, bec
 The namespace needs no root and writes nothing outside the tool folders (D-038):
 
 1. `unshare --map-root-user --mount` creates the namespace. Its mounts stay private to it.
-2. A `tmpfs` on `ws/<worktree key>/root`, a folder of the workspace, becomes the new root. The script binds each top-level entry of `/` into it recursively and copies the top-level symbolic links, for example `/bin`. A local path whose deepest existing folder is `/` gets its missing folders in this `tmpfs` before the binds.
+2. A `tmpfs` on `ws/<worktree key>/root`, a folder of the workspace, becomes the new root. The script binds each top-level entry of `/` into it recursively and copies the top-level symbolic links, for example `/bin`. A local path whose deepest existing folder is `/` gets its missing folders in this `tmpfs` before the binds, and so does the mount point `.cargo-offload-upper` of the second `tmpfs` of step 3; the binds skip the names that exist. Inside a namespace of the tool, `/` holds `.cargo-offload-upper` itself, so a nested setup, as in the tests of this project when they run through the tool, would otherwise bind it and then fail to create its own (it fell back with the reason `mount`). The setup names the folder it binds from in the variable `mirror`, which is `/`; a local test sets a folder that holds `.cargo-offload-upper` and checks this order.
 3. For each local path, the script finds the deepest folder that exists on the host. A part that is a symbolic link or a file ends the attempt (`host-path`), because a later step would follow it out of the new root. Unless that folder is `/` or the path itself, the script covers it in the new root with one overlay: the real folder is the lower layer, and the upper and work folders lie in a second `tmpfs` of the setup. One mount covers a folder of any size; on `hetzner`, `/tmp` held 128,187 entries, more than `fs.mount-max` (100,000), so one bind for each entry did not work. The missing folders of the local paths go into the upper layer. The script then binds back the mounts below the folder, from the mount table before its own mounts, and the remote home when it lies below the folder, so writes there reach the disk. When the folder is the remote home itself, it binds back each entry of the home instead; only new files directly in the home stay in the upper layer, in memory. A shallower cover comes first. The real filesystem never changes. An overlay needs Linux 5.11 or later in a user namespace; otherwise the attempt fails with `mount`.
 4. The script binds the tool crate folder and the remote work tree at the local paths. `pivot_root . .` then switches to the new root and puts the old root on top of it, and `umount -l .` removes the old root. The old root needs no folder. A lazy unmount hides the upper `tmpfs`; the overlays keep it.
 5. `unshare --user --map-user=<uid> --map-group=<gid>` returns to the real user ID for Cargo.
@@ -84,11 +86,19 @@ Fallback tests on `hetzner` on 2026-11-27:
 
 ## Commands that sync
 
-Every Cargo command that writes the target syncs it back after Cargo exits, also when Cargo fails. Partial results of a failed build are valid units.
+Every Cargo command syncs the target back after Cargo exits, also when Cargo fails. Partial results of a failed build are valid units.
 
 `test` and `nextest` run on the remote host (D-016). Their test binaries sync back like all other units, so a local `cargo test` afterwards does not rebuild.
 
-The sync is a second SSH call after the Cargo call. Its cost on `hetzner` on 2026-11-27, with a ping round trip of 13.5 ms:
+The sync is a second SSH call after the Cargo call:
+
+- After Cargo exits, the script of the Cargo call runs `cargo metadata` and appends a target report to its standard output (see [Target report](transport.md#target-report)). The report names the target folder of Cargo, its profile folders, the units that Cargo wrote in this call, which of them are doc units, and whether the host has rsync.
+- When the remote target folder has no profile folder, for example after `cargo offload metadata` in a new worktree, the client makes no second call.
+- When the target folder lies outside the worktree, the client makes no second call either (see [Target folder](#target-folder)).
+- A host without rsync gives a clear error. The client does not try rsync then.
+- After a lost connection (`ssh` exit code 255), the client does not sync. After a repair (`stale tree`, `stale env`), the call runs again and syncs once at its end.
+
+Its cost on `hetzner` on 2026-11-27, with a ping round trip of 13.5 ms:
 
 | Step | Time |
 |---|---|
@@ -96,16 +106,61 @@ The sync is a second SSH call after the Cargo call. Its cost on `hetzner` on 202
 | One call over the shared connection | 67 to 69 ms (8 runs) |
 | rsync without changes, 2,001 files | 202 ms (3 runs) |
 
+### Exit code
+
+When the sync succeeds, `cargo offload` exits with the exit code of Cargo. When the sync fails, it prints the error after the output of Cargo and exits with 74, whatever the exit code of Cargo was. 74 is `EX_IOERR` of `sysexits.h`. It differs from Cargo's 101, from the 255 of `ssh`, and from the exit codes of cargo-nextest. The output of Cargo shows its own result. A failed `cargo metadata` is a failed sync: the error names it and prints its output.
+
+## Target folder
+
+Cargo decides where its target folder lies: `target/` of the workspace root, which can be a subfolder of the repository, `CARGO_TARGET_DIR`, `build.target-dir`, or the options `--target-dir`, `--manifest-path`, and `--config` of the command. The tool asks Cargo instead of assuming `<worktree>/target` (D-040):
+
+- After the Cargo command, in the same call, the remote script runs `cargo metadata --no-deps --format-version 1` in the same environment as the command: the same namespace, the same dev shell, and the same folder. A wrapper `sh` runs both, and `cargo metadata` writes to a descriptor that only the wrapper holds, so its output never reaches the output of Cargo. The command keeps its exit code.
+- `cargo metadata` gets the arguments of the command before its first `--` that move the target folder or the workspace: each `--manifest-path`, `--config`, and `-Z`, in the two-word form and in the joined form (`--config=k=v`, `-Zflag`), in their order. `offload-core` reads them in one place, `TargetArgs`.
+- `cargo metadata` has no `--target-dir`, so the client applies that option itself (the last one counts): a relative folder counts from the folder of the call, as Cargo resolves it. The script then runs no `cargo metadata` and reports the folder of the option, mapped to the work tree as below; an absolute folder counts as Cargo sees it.
+- The script takes `target_directory` from that output and maps it to the work tree. In the namespace, Cargo sees the work tree at the local worktree path, so the folder path is the local path itself. Without the namespace, Cargo sees the remote work tree, and the folder counts relative to it. Either way, the report names the folder relative to the worktree, and the script lists the same folder below the remote work tree.
+- The client resolves `.` and `..` of that relative path by their names, as Cargo writes them unresolved. A folder in the worktree syncs into the same folder of the local worktree.
+- A folder outside the worktree does not sync. The client prints one line on standard error that names the folder and says that it stays on the host, and it exits with the exit code of Cargo. The call counts as synced, so the next call prunes its marker (see [Timestamps](#timestamps)): it built nothing in the worktree.
+- When `cargo metadata` names no folder, the report carries its output, and the sync fails with exit code 74.
+- The client records the folder of the last report for each worktree (`target-folder/<worktree key>` in its state folder). The snapshot of the next call leaves out every target folder of the worktree, ignored or not, so a checkout on the remote host never replaces a remote target folder. It finds them by four rules (see [Snapshot](sync.md#snapshot)): a folder with Cargo's `CACHEDIR.TAG`; a symbolic link to a folder with that tag or with a profile folder, as mbx keeps `target`; the recorded folder; and the folder of `MBX_TARGET_DIR` in the worktree, which mbx sets for the workspace of the call. An untracked folder without a tag and without a profile folder stays a source folder.
+
+Cost: one more Cargo call on the remote host for each command without `--target-dir`, `cargo metadata --no-deps`, which reads no dependency.
+
 ## What syncs
 
-The client copies each profile folder that the command can write, with rsync delta transfer, compression, and `-H`, into the local `target/` through the shared SSH connection.
+The client copies the profile folders of the remote target folder with one rsync call, `rsync -a -H -z`, into the local target folder, through the shared SSH connection. The remote target folder is the folder that Cargo named, below `ws/<worktree key>/src/`. rsync follows a symbolic link at the top of both target folders, so an mbx-managed target works on both sides.
 
-- A profile folder is `target/<profile>/` or `target/<triple>/<profile>/`. With mbx, the check lane `target/check/<profile>/` is also a profile folder.
-- Synced: `.fingerprint/`, `build/`, `deps/`, `examples/`, the uplifted files in the profile root, and with mbx `.mbx-launcher-root` and `.mbx-build-script-shims/`. See [Which target paths must sync](#which-target-paths-must-sync).
-- Excluded: `incremental/`, `.cargo-lock`, `.rustc_info.json`, and `CACHEDIR.TAG`.
-- `-H` keeps the hard link between an uplifted binary and its copy in `deps/`. The binary then travels once.
-- When mbx manages the local `target/`, it is a symbolic link into the mbx cache. rsync writes through the link.
-- The client holds the Cargo build lock of the local profile folder during the copy. A local Cargo command and the copy therefore never overlap.
+- A profile folder is a folder one or two levels below the target that holds Cargo's `.cargo-lock`: `target/<profile>/`, `target/<triple>/<profile>/`, and the mbx check lane `target/check/<profile>/`.
+- Synced in each profile folder: `.fingerprint/`, `build/`, `deps/`, `examples/`, `.mbx-launcher-root`, `.mbx-build-script-shims/`, and the files in the profile root that are not hidden: the uplifted outputs.
+- Synced at the top of the target folder: `CACHEDIR.TAG` when the remote target folder has one, and `doc/` without its hidden files, the output of `cargo doc`, but only when a call since the last finished sync wrote a doc unit (D-040). Otherwise the local `doc/` stays untouched, so a remote call without docs never replaces newer local pages. When it syncs, `doc/` syncs whole, like the uplifted files, because its pages belong to crates and not to units.
+- A doc unit is a unit whose fingerprint folder holds a file whose name starts with `doc-`: Cargo names the fingerprint files of a unit `<flavor><kind>-<target>`, with the flavor `doc-` for `cargo doc` (`CompilationFiles::fingerprint_file_path`), in both layouts: `debug/.fingerprint/<name>-<hash>/doc-lib-<name>` with Cargo 1.97 and `debug/build/<name>/<hash>/fingerprint/doc-lib-<name>` with Cargo 1.100. The units belong to calls by the same mapping as all units (see [Timestamps](#timestamps)), so a doc unit of an interrupted call still brings `doc/` with the next sync.
+- Not synced: `incremental/`, the other folders, and the hidden files of the profile root, among them Cargo's lock files `.cargo-lock`, `.cargo-build-lock`, and `.cargo-artifact-lock`. Outside the profile folders, `doc/`, and `CACHEDIR.TAG` nothing syncs, for example `.rustc_info.json` and `tmp/`.
+- The client passes the filter rules on the standard input of rsync (`--filter='. -'`). The rules exclude everything outside the list, so rsync never touches it.
+- The copy deletes no local file. A unit that the remote target lost stays locally.
+- `-H` keeps the hard link between an uplifted binary and its output. The binary then travels once.
+- When mbx manages the local target folder, it is a symbolic link into the mbx cache. rsync writes through the link.
+
+Cargo 1.100 writes a new layout: each unit has one folder `build/<package>/<hash>/` with `fingerprint/`, `out/`, and `run/`, and the profile folder has no `.fingerprint/` and no `deps/`. Older Cargo writes the fingerprint of a unit to `.fingerprint/<name>-<hash>/` and its outputs to files named `*-<hash>` in `deps/`, `build/`, and `examples/`. The client handles both layouts.
+
+### Build locks
+
+The client holds the Cargo locks of each local profile folder of the copy, from before rsync starts until the times are set. A local Cargo command and the copy therefore never overlap. The client takes the same locks as Cargo 1.100, in the same order and mode, observed with `strace` on `cargo build`:
+
+1. `.cargo-build-lock`, exclusive.
+2. `.cargo-lock`, shared. Older Cargo takes only this lock, exclusive, which the shared lock excludes as well.
+3. `.cargo-artifact-lock`, exclusive. `cargo check` does not take it.
+
+The client takes the profile folders in sorted order and creates a missing folder and lock file, as Cargo does. With the same order, a local Cargo that waits for the copy never holds a lock that the copy waits for. When another process holds a lock, the client prints one line that names the lock and waits.
+
+### Local target folder
+
+When the local target folder does not exist, the client creates it before the copy:
+
+- When mbx runs the Cargo of this call, mbx sets `MBX_TARGET_DIR` for the subcommands that its Cargo starts, `cargo offload` among them. When the folder is `target/` of a Cargo workspace (its parent holds `Cargo.toml`), the client creates it empty and runs `mbx adopt` on the workspace, which moves it into the mbx cache and leaves the link. The checkout stays under mbx management.
+- Otherwise, the client creates a plain folder.
+
+In practice, the mbx wrapper of Cargo creates the managed link before it starts `cargo offload`, so the first case occurs only when that link is gone.
+
+Before the copy, the client writes a `CACHEDIR.TAG` with the signature of the Cache Directory Tagging Specification into the local target folder when it has none. Cargo writes the tag only into a target folder that Cargo itself creates; mbx creates its folders first, so neither a remote nor a local mbx target folder has one. With the tag, the snapshot recognizes every folder that the tool syncs into, also after the record names another folder.
 
 ## Content shared across worktrees
 
@@ -130,28 +185,47 @@ Parallel syncs of different worktrees update the index under a lock.
 
 ## Timestamps
 
-Cargo compares the time of each workspace source with the time of the files in `.fingerprint/`. It does not compare with the output files. The client therefore uses this rule:
+Cargo compares the time of each workspace source with the time of the dep-info file in the fingerprint folder of its unit. It does not compare with the output files. Each unit therefore gets T of the call that built it: the local time right before the snapshot of that call (D-039).
 
-1. rsync keeps the remote file times on transfer. Its quick check then skips unchanged files.
-2. After the transfer, the client sets the time of each file in `.fingerprint/` to T, the local time of the snapshot.
+1. Call markers: before Cargo starts, the remote script creates an empty file `ws/<worktree key>/calls/<T>`, named by the T of the call that the client sends. Its remote file time is the remote start of the call.
+2. Report: after Cargo exits, the report lists every marker with its file time, and every fingerprint file newer than the oldest marker, as its unit folder and its file time (see [Target report](transport.md#target-report)).
+3. Mapping: the client gives each reported unit the T of the newest marker whose file time is not after the newest fingerprint file of the unit (`unit_call_times` in `offload-core`). These units sync whole, and the client then sets the time of each file in their fingerprint folders to their T.
+4. A unit older than all markers that exists locally stays as it is: its fingerprint, its outputs, and their times. The client excludes it from the copy.
+5. A unit older than all markers that does not exist locally syncs whole with the remote times.
+6. Pruning: after a finished sync (the copy and the time step), the client records the T of the call in `target-sync/<worktree key>` in the local state folder. The next call removes the markers up to that T before it creates its own. A failed or interrupted sync records nothing, so its markers stay and the next sync gives those units their own T. A call whose target folder lies outside the worktree records its T as well, because nothing of it syncs. The marker count is the number of calls since the last finished sync; it is no tunable limit.
 
 - A local edit before the snapshot is part of the remote build. Its source is older than T, so Cargo keeps the unit.
 - A local edit after the snapshot is newer than T. Cargo rebuilds that unit, which is correct.
-- The remote clock does not matter.
-- The `.fingerprint/` files are small, and their count grows with the units, not with the bytes. Measured cost: see [Sync cost of each timestamp rule](#sync-cost-of-each-timestamp-rule), rule D.
+- The remote clock does not matter for the mapping: markers and units are compared on the remote clock, and only T reaches the local files.
+- The rule works on whole units. With single fingerprint files, a unit that local Cargo rebuilt after an edit would keep its local fingerprint while the copy replaced its outputs with the older remote outputs, and local Cargo would report `Fresh` with stale outputs.
+
+Why not every fingerprint file gets T: `cargo offload test`, then an edit, then `cargo offload build`. The build does not write the test units. If they got the T of the build, which is newer than the edit, a local `cargo test` would report `Fresh` and run a stale test binary. With the rule, the test units keep the T of the test call, which is older than the edit, so local Cargo builds them again.
+
+rsync cannot keep the time of an unchanged file that it compares, because `-t` also sets the time of an up-to-date file. The client therefore excludes the kept units from the copy instead.
+
+A call whose sync never happened, for example after Ctrl-C or a lost connection, keeps its marker. The next sync maps the units of that call to its T, so local Cargo neither rebuilds them nor treats them as built by a later call.
+
+Remaining gaps:
+
+- A unit older than all markers that does not exist locally, for example after a local `cargo clean`, or a unit that the old tool built once without a sync, arrives with the remote build time. A local edit made exactly during that earlier remote build can then look fresh.
+- The uplifted files in the profile root always sync, because local Cargo links them again for fresh units. After a local rebuild of a unit outside the current command, the uplifted file (for example `target/debug/foo`) holds the remote output until the next local Cargo call; running that file directly, without Cargo, runs the older build.
+- When `doc/` syncs, it syncs whole. After a local `cargo doc` of an edit to one crate, a remote `cargo doc` of another crate brings back the older remote pages of the first crate, while its doc unit keeps its local fingerprint, so a local `cargo doc` reports it fresh and keeps the older pages until the crate changes again. Cargo 1.100 rebuilds a doc unit whose pages are missing, so a missing `doc/` is never reported fresh.
 
 ## Cross-system use
 
 Version 1 supports a Linux client with a Linux host. Cross-system use is a deferred follow-up (D-025).
 
+When the Nix system of the remote host differs from the system of the client, the client does not sync. After the output of Cargo, it prints one line that the target stays on the remote host. The script of such a call has no target report.
+
 Gate before cross-system support ships: test on a macOS client whether a synced `target/<triple>/` stays `Fresh`. Cargo puts the `host:` line of `rustc -vV` into each fingerprint, so a macOS client probably rebuilds it [inference]. If so, cross-system calls copy only the final artifacts into `target/<triple>/<profile>/`.
 
 ## Local run
 
-`cargo offload run [args] [-- program args]` runs `cargo build` with the same arguments on the remote host and syncs the target. It then runs `cargo run` with the same arguments locally. Local Cargo finds every unit fresh and starts the program.
+`cargo offload run [args] [-- program args]` and its alias `r` split the arguments at the first `--`. The client runs `cargo build <args>` on the remote host and syncs the target. When the build succeeds, it runs `cargo run <args> -- <program args>` locally, with `cargo` from `PATH`, and exits with its exit code. Without a `--`, the local command has none either. Local Cargo finds every unit fresh and starts the program.
 
+- When the remote build fails, the client syncs and exits with the exit code of Cargo. It does not run the program.
 - In Nix mode, the local dev shell provides the store paths that the binary uses, because both sides use the same `flake.lock`.
-- When the local system differs from the remote system, `run` stops with a clear error (D-006).
+- When the local system differs from the remote system, `run` stops with a clear error before the remote call (D-006).
 
 ## Spike results (Slice 1)
 

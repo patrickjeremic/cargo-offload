@@ -89,7 +89,7 @@ Target workflow: agent-orchestration
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout. The snapshot takes the raw file content with no git attributes applied, so no clean filter (for example git-crypt) and no line-ending conversion changes what the remote host builds.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
-  Depends on: Slice 10
+  Depends on: Slice 10c
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
 - [x] Slice 6 (Track B): Nix mode
@@ -103,7 +103,7 @@ Target workflow: agent-orchestration
   Goal: Run Cargo through rustup when the project has no flake.
   Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`. Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup download timeouts are agreed with the user before they go into code.
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
-  Depends on: Slice 10
+  Depends on: Slice 10c
   Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
 - [x] Slice 8: End-to-end Cargo command (join gate)
@@ -127,12 +127,19 @@ Target workflow: agent-orchestration
   Depends on: Slice 8b
   Parallel: no - extends the end-to-end command.
 
-- [ ] Slice 10: Target sync and local run
+- [x] Slice 10: Target sync and local run
   Goal: Local Cargo treats the remote build as its own, as described in `docs/target-sync.md` (D-015).
   Acceptance: After every remote Cargo command, also a failed one, the client syncs the remote target state into the local `target/` with rsync delta, compression, and `-H`, under the local Cargo build lock, with the path set and the timestamp rule of `docs/target-sync.md`. `cargo offload run` runs `cargo build` remotely, syncs, and runs `cargo run` locally with the same arguments. The exit codes of Cargo and of the program pass through.
   Verification: A manual run against `hetzner`: after `cargo offload build`, a local `cargo build -v` reports only `Fresh` units; after a local edit, only the edited crate and its dependents rebuild; `cargo offload run` starts the program without a local compile.
   Depends on: Slice 9
   Parallel: no - depends on the same paths.
+
+- [ ] Slice 10c: Local `Fresh` in real projects
+  Goal: After a sync, local Cargo keeps the units of real projects, not only of a small scratch project.
+  Acceptance: Three causes of local rebuilds, found by the acceptance run of the target sync, are fixed or decided with the user. (1) For a path package, Cargo puts the newest source file time into the fingerprint of doc units and of build-script runs without `rerun-if` lines (`Precalculated`); after a sync this is the remote checkout time, so local Cargo reports `the precalculated components changed`. (2) mbx on the remote host moves build-script output folders into `~/.cache/mbx/out-dirs/` under the remote home; local Cargo reports `the file /home/ko1N/.cache/mbx/out-dirs/…/private.rs is missing` (serde_core, rustversion, thiserror, ref-cast in dlint). (3) `CPATH` of the dev shell differs between the remote host and the client, so units that track it rebuild (tree-sitter crates in dlint); find the cause first.
+  Verification: The dlint repository: `cargo offload build --release -p dlint`, then a local `cargo build --release -p dlint -v` reports only `Fresh`. A scratch project with a `build.rs` without `rerun-if` lines and `cargo doc` stays `Fresh` locally.
+  Depends on: Slice 10
+  Parallel: no - changes the sync and the target sync that the next slices extend.
 
 - [ ] Slice 11: Shared target content across worktrees
   Goal: A second worktree of the same repository downloads only the target content that no local worktree has (D-019).
@@ -148,11 +155,18 @@ Target workflow: agent-orchestration
   Depends on: Slice 11
   Parallel: no - small slice at the end of the chain.
 
+- [ ] Slice 12b: Dashboard (`cargo offload tui`)
+  Goal: A full-screen terminal view of all running calls of this machine (D-042).
+  Acceptance: Every call publishes its state to a file in `$XDG_RUNTIME_DIR/cargo-offload/`: project, host, command, phase (snapshot, dev shell, upload, build, target sync), bytes and speed of the source upload and of the target sync, and the latest Cargo output. The call removes its file at the end; the dashboard ignores the files of dead processes. `cargo offload tui` lists the running calls with their state, progress bars, and speeds, shows a summary line with the total upload and download speed of all calls, and shows the live Cargo output of the selected call. The layout and the keys follow `mbx tui`, so that both tools feel the same; study it before the design. `cargo offload tui` with no terminal prints one line and exits non-zero. The plain output, exit codes, and Ctrl-C of each call are unchanged. `tui` is a reserved name like `gc`, `doctor`, and `skill`. The README describes the dashboard. The refresh rate, the number of output lines that a call keeps, and the time that a finished call stays visible are limits: ask the user before this slice adds them.
+  Verification: Unit tests of the published state and of the view state from a recorded event sequence (no terminal). A test that two calls publish two files and that a dead call's file is ignored. A manual run with two parallel calls against the test host, with a capture shown to the user before the commit.
+  Depends on: Slice 12
+  Parallel: no - touches the output path of every command.
+
 - [ ] Slice 13: Cutover
   Goal: Replace the old tool.
   Acceptance: The old root package and `src/` are removed. The root `Cargo.toml` is a virtual workspace. The flake package builds `cargo-offload` and wraps it with `git`, `rsync`, and `openssh`. The README describes the new tool, its remote requirements, and its commands.
   Verification: `nix build`; `nix develop -c cargo nextest run --workspace`.
-  Depends on: Slice 12
+  Depends on: Slice 12b
   Parallel: no - removes the old code.
 
 - [ ] Slice 14: Closeout and cleanup
@@ -169,7 +183,7 @@ Target workflow: agent-orchestration
 - The fish start-up on `hetzner` replaces the forwarded agent, so remote Cargo uses the keys of the host (D-022).
 - An extra SSH connection beyond 10 sessions can ask for a smartcard PIN or a touch (D-023).
 - One of six `cargo offload clippy` runs without changes on `hetzner` took 5.6 s instead of about 0.5 s; the local evaluation took 0.14 s. Watch for it during the target sync slice, with timing points around the call if it recurs.
-- The first call of a `/home` worktree in namespace mode took 130 s on `hetzner`, and Cargo reported 3 min 11 s for a project with one dependency. Measure it in the target sync slice with timing points (crate download into the tool crate folder, dev shell entry, build) before the target sync adds its own time.
+- The first call of a `/home` worktree in namespace mode took 130 s on `hetzner`. Cause found in the target sync slice: mbx on `hetzner` has one machine-wide scheduler, and the compile waited behind the builds of other projects.
 - The `tmpfs` root with `pivot_root` was tested for one path outside `/home` without a mirrored `CARGO_HOME`. Slice 9 tests the full layout.
 
 ## Handoff Notes
@@ -191,3 +205,4 @@ Target workflow: agent-orchestration
 - A first path method that uses `profile.trim-paths` when a project turns it on and Cargo removes absolute paths from fingerprints (rust-lang/cargo#17556).
 - An include list for ignored files that a build needs.
 - Opt-in push of the local dev shell closure for fast upload links (D-035).
+- The dashboard for all calls on a remote host, also from other machines, through the workspace heartbeats (D-042).

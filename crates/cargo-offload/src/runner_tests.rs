@@ -62,7 +62,11 @@ impl Fixture {
 
 fn finished_code(outcome: RunOutcome) -> Option<i32> {
     match outcome {
-        RunOutcome::Finished { exit, paths: None } => exit.code(),
+        RunOutcome::Finished {
+            exit,
+            paths: None,
+            report: None,
+        } => exit.code(),
         other => panic!("unexpected outcome {other:?}"),
     }
 }
@@ -292,4 +296,36 @@ fn stop_before_the_call_stops_the_call_at_once() {
 
     let outcome = run(local_bootstrap(), &script, None, &mut output, &stop).expect("run");
     assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
+}
+
+/// The output holds a lone record separator and a cut copy of the marker,
+/// as a test of this tool can print. Every chunk size gives the same
+/// output and the same report.
+#[test]
+fn the_report_after_the_marker_stays_out_of_the_output() {
+    let marker = ReportMarker::new([7; offload_core::MARKER_NONCE_LEN]);
+    let output_part = [
+        b"line one\n\x1e lone separator\n".as_slice(),
+        &marker.as_bytes()[..10],
+        b" cut marker\nlast line without newline",
+    ]
+    .concat();
+    let report = b"rsync yes\nend\n";
+    let stream = [output_part.as_slice(), marker.as_bytes(), report].concat();
+    for size in 1..=stream.len() {
+        let mut split = ReportSplit::new(Some(marker.as_bytes()));
+        let mut output = Vec::new();
+        for chunk in stream.chunks(size) {
+            split.push(chunk, &mut output).expect("write");
+        }
+        let got = split.finish(&mut output).expect("write");
+        assert_eq!(output, output_part, "chunk size {size}");
+        assert_eq!(got.as_deref(), Some(report.as_slice()), "chunk size {size}");
+    }
+
+    let mut split = ReportSplit::new(Some(marker.as_bytes()));
+    let mut output = Vec::new();
+    split.push(&output_part, &mut output).expect("write");
+    assert_eq!(split.finish(&mut output).expect("write"), None);
+    assert_eq!(output, output_part, "without the marker all output passes");
 }
