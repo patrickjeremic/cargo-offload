@@ -1,4 +1,6 @@
-use offload_core::dashboard::{CallProcess, Finished, Phase, ProcessStart, Transfer, UnixMillis};
+use offload_core::dashboard::{
+    BuildProgress, CallProcess, Finished, Phase, ProcessStart, Transfer, UnixMillis,
+};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 
 use super::*;
@@ -22,6 +24,7 @@ fn call(pid: u32, project: &str, phase: Phase, output: &[&str]) -> CallState {
         first_line: 0,
         compiled: 0,
         checked: 0,
+        progress: None,
         finished: None,
     }
 }
@@ -133,7 +136,8 @@ fn running_calls_show_as_blocks_and_finished_calls_as_lines() {
             "─ output · alpha  build --release ",
             "1–1 of 1",
             "PgUp/PgDn scroll",
-            "call 1/4",
+            "Home newest",
+            "call 1/4 · auto",
         ],
     );
     for frame in ['╭', '╮', '│', '┌'] {
@@ -165,6 +169,32 @@ fn a_check_call_counts_checked_crates_and_both_kinds_show_together() {
         &["9 crates checked", "4 crates compiled · 58 checked"],
     );
     assert!(!screen.contains("9 crates compiled"), "{screen}");
+}
+
+/// The card shows Cargo's live progress line with its colors, without the
+/// erase sequence, and the `n/total` of the bar as the count.
+#[test]
+fn a_build_shows_its_live_progress_line_and_the_unit_count() {
+    let mut build = call(
+        1,
+        "alpha",
+        Phase::Build,
+        &[
+            "\u{1b}[1m\u{1b}[92m   Compiling\u{1b}[0m dep_a v0.1.0",
+            "\u{1b}[1m\u{1b}[96m    Building\u{1b}[0m [================>            ] 3/5: \
+             dep_a                                           ",
+        ],
+    );
+    build.compiled = 2;
+    build.progress = Some(BuildProgress { done: 3, total: 5 });
+    let buffer = render(&app_with(vec![build]), 120, 30);
+    let screen = text(&buffer);
+    assert_on_screen(
+        &screen,
+        &["Building [================>            ] 3/5: dep_a", "3/5"],
+    );
+    assert!(!screen.contains("crates compiled"), "{screen}");
+    assert_eq!(style_of(&buffer, "Building [").fg, Some(Color::LightCyan));
 }
 
 #[test]

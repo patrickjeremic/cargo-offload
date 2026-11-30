@@ -171,14 +171,16 @@ fn output(frame: &mut Frame, areas: &Areas, call: &CallState, view: OutputView) 
     frame.render_widget(Paragraph::new(lines), areas.output);
 }
 
-/// The status bar: the keys on the left, the selected call on the right,
-/// as the mode line of kvim.
+/// The status bar: the keys on the left, the selected call and whether the
+/// selection follows the newest call (`auto`) or the user pinned it on
+/// the right, as the mode line of kvim.
 fn status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let bar = Style::new().fg(theme::TEXT_DIM).bg(theme::SURFACE);
     frame.render_widget(Paragraph::new("").style(bar), area);
     let keys = [
         ("q", "quit"),
         ("↑↓", "select"),
+        ("Home", "newest"),
         ("PgUp/PgDn", "scroll"),
         ("End", "follow"),
     ];
@@ -192,9 +194,10 @@ fn status_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
     if let Some(index) = app.selected_index() {
+        let mode = if app.is_pinned() { "pinned" } else { "auto" };
         frame.render_widget(
             Paragraph::new(Line::styled(
-                format!("call {}/{} ", index + 1, app.calls().len()),
+                format!("call {}/{} · {mode} ", index + 1, app.calls().len()),
                 Style::new().fg(theme::MUTED),
             ))
             .right_aligned(),

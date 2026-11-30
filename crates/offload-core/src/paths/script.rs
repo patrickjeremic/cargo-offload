@@ -9,7 +9,7 @@ use std::{
 
 use super::{NamespaceRefusal, PathMethod};
 use crate::{
-    QuoteError, ScriptCleanup, ScriptCommand, ShellWord, Status, WorktreeKey,
+    ProgressWidth, QuoteError, ScriptCleanup, ScriptCommand, ShellWord, Status, WorktreeKey,
     transport::push_command_line,
 };
 
@@ -383,16 +383,18 @@ fi
     }
 
     /// Starts `prefix` and `command` as the asynchronous list of the
-    /// script, in the selected method; `redirects` follow the command.
+    /// script, in the selected method, with a progress bar `progress`
+    /// wide; `redirects` follow the command.
     pub(crate) fn push_launch(
         &self,
         text: &mut String,
         prefix: Option<&ScriptCommand>,
+        progress: ProgressWidth,
         command: &ScriptCommand,
         redirects: &str,
     ) {
         let push_command = |text: &mut String, env: Option<&ShellWord>| {
-            push_command_line(text, prefix, env, command);
+            push_command_line(text, prefix, progress, env, command);
             text.push_str(redirects);
             text.push_str(" & ;;\n");
         };

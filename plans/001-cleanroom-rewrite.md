@@ -183,7 +183,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 12b
   Parallel: no - changes the dashboard that the next slices publish to.
 
-- [ ] Slice 12d: Colored and live output
+- [x] Slice 12d: Colored and live output
   Goal: The dashboard shows Cargo's colors and its live progress bar for every call, also for calls of agents (D-052 amendment).
   Acceptance: Remote Cargo always runs with colors and its progress bar (`CARGO_TERM_COLOR=always`, `CARGO_TERM_PROGRESS_WHEN=always`, a progress width taken from the local terminal or a fixed display width without one). The dashboard copy keeps the colors and replaces the progress line in place; the crate count uses Cargo's `n/total` when the progress line gives it. When the local stdout or stderr is a terminal, the call passes the bytes through unchanged. When it is not a terminal, the client removes color codes and progress lines, so the plain output equals the output of Cargo without colors and progress. The exit code and Ctrl-C do not change.
   Verification: Tests of the removal with recorded colored Cargo and rustc output, including a progress line, a warning, and an error: the result equals the plain output of the same build. A capture of the dashboard with colored output and a moving progress line, shown to the user before the commit.

@@ -212,49 +212,32 @@ impl ScriptCleanup {
     }
 }
 
-/// How remote Cargo writes for the local terminal (`docs/transport.md`,
-/// section "Terminal"). The call has no TTY, so Cargo cannot see the local
-/// terminal itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TerminalStyle {
-    /// The local standard error is no terminal. Cargo keeps its defaults.
-    #[default]
-    Plain,
-    /// The local standard error is a terminal of unknown width:
-    /// `CARGO_TERM_COLOR=always` only. Cargo needs a width for a progress
-    /// bar without a TTY.
-    Color,
-    /// The local standard error is a terminal `width` columns wide:
-    /// color, and a progress bar of that width.
-    ColorAndProgress {
-        /// Terminal width in columns.
-        width: NonZeroU16,
-    },
-}
+/// The width of Cargo's progress bar in columns (`docs/transport.md`,
+/// section "Terminal"). The call has no TTY, so remote Cargo cannot see the
+/// local terminal; the client passes the width of the local standard error
+/// when it is a terminal, else [`Self::WITHOUT_TERMINAL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressWidth(NonZeroU16);
 
-impl TerminalStyle {
-    fn push_exports(self, text: &mut String) {
-        let (color, progress_width) = match self {
-            Self::Plain => return,
-            Self::Color => ("always", None),
-            Self::ColorAndProgress { width } => ("always", Some(width)),
-        };
-        push_export(text, "CARGO_TERM_COLOR", color);
-        if let Some(width) = progress_width {
-            push_export(text, "CARGO_TERM_PROGRESS_WHEN", "always");
-            push_export(text, "CARGO_TERM_PROGRESS_WIDTH", &width.to_string());
-        }
+impl ProgressWidth {
+    /// The width without a local terminal, for the dashboard (D-052). It is
+    /// a display width, not a limit: Cargo draws its bar in the same 50
+    /// columns at any width of 50 or more, and fills the rest with the
+    /// names of the units that build; 100 columns fit a card of the
+    /// dashboard on a common terminal.
+    pub const WITHOUT_TERMINAL: Self = Self(NonZeroU16::new(100).expect("100 is not zero"));
+
+    /// A progress bar `columns` wide.
+    #[inline]
+    pub const fn new(columns: NonZeroU16) -> Self {
+        Self(columns)
     }
-}
 
-/// `name` is a fixed variable name of this module, not a caller value.
-fn push_export(text: &mut String, name: &str, value: &str) {
-    debug_assert!(
-        name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
-        "export names are fixed literals of this module"
-    );
-    let value = ShellWord::quote(value).expect("terminal values hold no NUL byte");
-    push_line(text, &["export ", name, "=", value.as_str()]);
+    /// The setting `CARGO_TERM_PROGRESS_WIDTH=<columns>` as one word.
+    fn setting(self) -> ShellWord {
+        ShellWord::quote(&format!("CARGO_TERM_PROGRESS_WIDTH={}", self.0))
+            .expect("a number holds no NUL byte")
+    }
 }
 
 fn push_line(text: &mut String, parts: &[&str]) {
@@ -279,8 +262,8 @@ fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
     }
 }
 
-/// The mbx settings of the command, after the dev shell, so a dev shell
-/// cannot turn them back on. mbx keeps its compile cache and its scheduler.
+/// The settings of the command, after the dev shell, so a dev shell
+/// cannot change them. mbx keeps its compile cache and its scheduler.
 ///
 /// - `MBX_SHARE_OUT_DIR=0`: rustc reads `OUT_DIR` in the target, which
 ///   syncs, not in the mbx cache of the remote home (D-044). The variable
@@ -290,13 +273,23 @@ fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
 ///   plain folder of the tool workspace that the collection of mbx never
 ///   removes (D-045). An existing managed link would still lead into the
 ///   managed target; [`SourceSync`](crate::SourceSync) removes it.
-const COMMAND_ENV: [&str; 2] = ["'MBX_SHARE_OUT_DIR=0'", "'MBX_TARGET_VIEWS=0'"];
+/// - `CARGO_TERM_COLOR=always` and `CARGO_TERM_PROGRESS_WHEN=always`, with
+///   the [`ProgressWidth`] after them: Cargo always writes its colors and
+///   its progress bar, for the dashboard; the client removes them for a
+///   local stream that is no terminal (D-052).
+const COMMAND_ENV: [&str; 4] = [
+    "'MBX_SHARE_OUT_DIR=0'",
+    "'MBX_TARGET_VIEWS=0'",
+    "'CARGO_TERM_COLOR=always'",
+    "'CARGO_TERM_PROGRESS_WHEN=always'",
+];
 
-/// The words of the command: `prefix`, then `env` with [`COMMAND_ENV`] and
-/// `assignment`, then `command`.
+/// The words of the command: `prefix`, then `env` with [`COMMAND_ENV`],
+/// `progress`, and `assignment`, then `command`.
 pub(crate) fn push_command_line(
     text: &mut String,
     prefix: Option<&ScriptCommand>,
+    progress: ProgressWidth,
     assignment: Option<&ShellWord>,
     command: &ScriptCommand,
 ) {
@@ -309,6 +302,8 @@ pub(crate) fn push_command_line(
         text.push_str(setting);
         text.push(' ');
     }
+    text.push_str(progress.setting().as_str());
+    text.push(' ');
     if let Some(assignment) = assignment {
         text.push_str(assignment.as_str());
         text.push(' ');
@@ -475,7 +470,7 @@ pub struct ScriptBuilder {
     after_pack: Vec<ScriptStep>,
     command_prefix: Option<ScriptCommand>,
     same_paths: Option<SamePaths>,
-    terminal: TerminalStyle,
+    progress: ProgressWidth,
     watchdog_tick: ScriptCommand,
     target_report: Option<TargetReportStep>,
 }
@@ -525,9 +520,10 @@ impl ScriptBuilder {
         self
     }
 
-    /// Sets the terminal environment of the command.
-    pub const fn terminal(mut self, terminal: TerminalStyle) -> Self {
-        self.terminal = terminal;
+    /// Sets the width of Cargo's progress bar. The default is
+    /// [`ProgressWidth::WITHOUT_TERMINAL`].
+    pub const fn progress_width(mut self, progress: ProgressWidth) -> Self {
+        self.progress = progress;
         self
     }
 
@@ -589,7 +585,6 @@ impl ScriptBuilder {
             paths.push_selection(&mut text);
         }
         push_line(&mut text, &["cd -- ", self.work_dir.as_str()]);
-        self.terminal.push_exports(&mut text);
 
         // Reset the heartbeat count, then report `ready`. The client starts
         // the heartbeat only after this line.
@@ -617,10 +612,22 @@ impl ScriptBuilder {
         let redirects = " </dev/null 9>&-";
         match &self.same_paths {
             Some(paths) => {
-                paths.push_launch(&mut text, self.command_prefix.as_ref(), &command, redirects);
+                paths.push_launch(
+                    &mut text,
+                    self.command_prefix.as_ref(),
+                    self.progress,
+                    &command,
+                    redirects,
+                );
             }
             None => {
-                push_command_line(&mut text, self.command_prefix.as_ref(), None, &command);
+                push_command_line(
+                    &mut text,
+                    self.command_prefix.as_ref(),
+                    self.progress,
+                    None,
+                    &command,
+                );
                 text.push_str(redirects);
                 text.push_str(" &\n");
             }
@@ -725,7 +732,7 @@ impl RemoteScript {
             after_pack: Vec::new(),
             command_prefix: None,
             same_paths: None,
-            terminal: TerminalStyle::Plain,
+            progress: ProgressWidth::WITHOUT_TERMINAL,
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
             target_report: None,

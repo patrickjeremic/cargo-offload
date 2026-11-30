@@ -324,7 +324,7 @@ fn time_left(transfer: &Transfer) -> Option<String> {
 /// right. The counts take at most a third of the width: first their long
 /// form, then their short forms, then nothing.
 fn activity(frame: &mut Frame, area: Rect, call: &CallState) {
-    let count = crate_counts(call.compiled, call.checked)
+    let count = crate_counts(call)
         .into_iter()
         .find(|label| label.chars().count() <= usize::from(area.width) / 3)
         .map(|label| Line::styled(label, Style::new().fg(theme::MUTED)));
@@ -342,11 +342,15 @@ fn activity(frame: &mut Frame, area: Rect, call: &CallState) {
     }
 }
 
-/// The crate counts of a call, from the long form to the shortest. Each
-/// kind with a line shows: `Compiling` lines as compiled, `Checking` lines
-/// as checked. Empty while Cargo reported no crate.
-fn crate_counts(compiled: u64, checked: u64) -> Vec<String> {
-    match (compiled, checked) {
+/// The crate counts of a call, from the long form to the shortest: the
+/// `n/total` of Cargo's latest progress line when one came, else each kind
+/// with a line: `Compiling` lines as compiled, `Checking` lines as
+/// checked. Empty while Cargo reported no crate.
+fn crate_counts(call: &CallState) -> Vec<String> {
+    if let Some(progress) = call.progress {
+        return vec![format!("{}/{}", progress.done, progress.total)];
+    }
+    match (call.compiled, call.checked) {
         (0, 0) => Vec::new(),
         (count, 0) => vec![
             format!("{count} crates compiled"),
@@ -421,7 +425,7 @@ fn running_line(call: &CallState, app: &App, name_width: usize, width: usize) ->
     let phase = Span::styled(call.phase.name().to_owned(), Style::new().fg(color));
     let detail = match call.phase.transfer().and_then(Transfer::ratio) {
         Some(ratio) => Some(format!("{:.0}%", ratio * 100.0)),
-        None => crate_counts(call.compiled, call.checked).pop(),
+        None => crate_counts(call).pop(),
     };
     let muted = Style::new().fg(theme::MUTED);
     let elapsed = text::elapsed(call, app.now());

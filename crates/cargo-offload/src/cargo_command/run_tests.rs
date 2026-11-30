@@ -353,7 +353,7 @@ fi
             &host(),
             CLIENT,
             args,
-            TerminalStyle::Plain,
+            ProgressWidth::WITHOUT_TERMINAL,
         )
     }
 
@@ -390,6 +390,7 @@ fi
             &mut CallOutput {
                 output: &mut output,
                 publisher,
+                streams: LocalStreams::TERMINALS,
             },
         );
         (result, String::from_utf8(output).expect("UTF-8 output"))

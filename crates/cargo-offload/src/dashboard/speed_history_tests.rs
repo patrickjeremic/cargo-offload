@@ -46,28 +46,73 @@ fn one_sample_for_each_redraw_fills_each_redraw_column_of_the_window() {
 }
 
 #[test]
-fn each_column_holds_the_highest_sample_of_its_part_of_the_window() {
+fn each_column_holds_the_mean_of_its_span_of_the_clock() {
     let mut history = SpeedHistory::default();
-    // Four columns of 75 s each; the newest column ends at `now`.
+    // Four columns of 75 s each, from a multiple of 75 s; `now` lies in
+    // the span from 975 s to 1050 s.
     let now = 1_000_000;
-    for (age, up) in [
-        (299_999, 1),
-        (200_000, 7),
-        (160_000, 5),
-        (10_000, 3),
-        (0, 2),
+    for (time, up) in [
+        (760_000, 1),
+        (800_000, 3),
+        (850_000, 7),
+        (980_000, 4),
+        (1_000_000, 6),
     ] {
-        history.record(at(now - age), (up, up * 10));
+        history.record(at(time), (up, up * 10));
     }
     assert_eq!(
         history.columns(at(now), 4, Direction::Up),
-        [Some(1), Some(7), None, Some(3)]
+        [Some(2), Some(7), None, Some(5)]
     );
     assert_eq!(
         history.columns(at(now), 4, Direction::Down),
-        [Some(10), Some(70), None, Some(30)]
+        [Some(20), Some(70), None, Some(50)]
     );
     assert!(history.columns(at(now), 0, Direction::Up).is_empty());
+}
+
+/// Columns of 7.5 s for a curve 40 columns wide.
+const COLUMNS: usize = 40;
+const SPAN: u64 = WINDOW / COLUMNS as u64;
+
+/// Records one sample each redraw from `from` through `to`, with a speed
+/// that changes at each sample.
+fn record_varying(history: &mut SpeedHistory, from: u64, to: u64) {
+    let mut now = from;
+    while now <= to {
+        history.record(at(now), (now / STEP * 37 % 1_000, 0));
+        now += STEP;
+    }
+}
+
+#[test]
+fn redraws_inside_one_span_leave_the_completed_columns_unchanged() {
+    let mut history = SpeedHistory::default();
+    let span_start = 100 * SPAN;
+    record_varying(&mut history, 0, span_start + 1_000);
+    let early = history.columns(at(span_start + 1_000), COLUMNS, Direction::Up);
+    record_varying(&mut history, span_start + 1_000 + STEP, span_start + 6_000);
+    let late = history.columns(at(span_start + 6_000), COLUMNS, Direction::Up);
+    assert_eq!(early[..COLUMNS - 1], late[..COLUMNS - 1]);
+    assert!(early.iter().all(Option::is_some));
+
+    // At the next span, the curve moves one column to the left.
+    let next = span_start + SPAN;
+    record_varying(&mut history, span_start + 6_000 + STEP, next);
+    let moved = history.columns(at(next), COLUMNS, Direction::Up);
+    assert_eq!(moved[..COLUMNS - 2], late[1..COLUMNS - 1]);
+}
+
+#[test]
+fn a_constant_speed_gives_a_flat_curve_also_in_the_current_column() {
+    let mut history = SpeedHistory::default();
+    let mut now = 0;
+    while now <= 2 * WINDOW + 3_000 {
+        history.record(at(now), (500, 0));
+        now += STEP;
+    }
+    let columns = history.columns(at(now - STEP), COLUMNS, Direction::Up);
+    assert_eq!(columns, vec![Some(500); COLUMNS]);
 }
 
 #[test]

@@ -75,6 +75,16 @@ fn finished_code(outcome: RunOutcome) -> Option<i32> {
     }
 }
 
+/// Where a test call writes: standard output to `output`, with both local
+/// streams terminals, so the bytes pass unchanged.
+fn terminals<'a, W>(output: &'a mut W, publisher: &'a Publisher) -> CallOutput<'a, W> {
+    CallOutput {
+        output,
+        publisher,
+        streams: LocalStreams::TERMINALS,
+    }
+}
+
 /// Output sink that releases the command once the first line arrived. If
 /// the runner held the output back until the end, the command would wait
 /// forever for the release.
@@ -126,9 +136,8 @@ fn streams_output_in_order_while_the_command_runs() {
         local_bootstrap(),
         &script,
         None,
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &CallStop::default(),
-        &Publisher::disabled(),
     )
     .expect("run");
     assert_eq!(finished_code(outcome), Some(0));
@@ -145,9 +154,8 @@ fn exit_code_of_the_command_passes_through() {
         local_bootstrap(),
         &script,
         None,
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &CallStop::default(),
-        &Publisher::disabled(),
     )
     .expect("run");
     assert_eq!(finished_code(outcome), Some(101));
@@ -177,9 +185,8 @@ fn pack_reaches_the_script_byte_exact() {
         local_bootstrap(),
         &script,
         Some(&pack),
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &CallStop::default(),
-        &Publisher::disabled(),
     )
     .expect("run");
     assert_eq!(finished_code(outcome), Some(0));
@@ -211,9 +218,8 @@ fn repair_status_returns_to_the_caller() {
         answering("cargo-offload stale tree"),
         &script,
         None,
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &CallStop::default(),
-        &Publisher::disabled(),
     )
     .expect("run");
     assert!(matches!(outcome, RunOutcome::Repair(Repair::StaleTree)));
@@ -230,9 +236,8 @@ fn unknown_first_line_is_an_error() {
         answering("Welcome!"),
         &script,
         None,
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &CallStop::default(),
-        &Publisher::disabled(),
     )
     .expect_err("no status");
     assert!(matches!(
@@ -294,9 +299,8 @@ fn stop_ends_the_running_command() {
         local_bootstrap(),
         &script,
         None,
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &stop,
-        &Publisher::disabled(),
     )
     .expect("run");
     assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
@@ -315,9 +319,8 @@ fn stop_before_the_call_stops_the_call_at_once() {
         local_bootstrap(),
         &script,
         None,
-        &mut output,
+        &mut terminals(&mut output, &Publisher::disabled()),
         &stop,
-        &Publisher::disabled(),
     )
     .expect("run");
     assert!(matches!(outcome, RunOutcome::Stopped), "{outcome:?}");
@@ -352,9 +355,8 @@ fn the_dashboard_counts_the_pack_bytes_and_sees_standard_error() {
         local_bootstrap(),
         &script,
         Some(&pack),
-        &mut output,
+        &mut terminals(&mut output, &publisher),
         &CallStop::default(),
-        &publisher,
     )
     .expect_err("no status line");
     assert!(matches!(error, RunError::Status { .. }), "{error:?}");
@@ -405,4 +407,73 @@ fn the_report_after_the_marker_stays_out_of_the_output() {
     split.push(&output_part, &mut output).expect("write");
     assert_eq!(split.finish(&mut output).expect("write"), None);
     assert_eq!(output, output_part, "without the marker all output passes");
+}
+
+/// Colored output with a progress line, as remote Cargo writes it, and its
+/// plain form.
+const COLORED_PRINTF: &str = r"printf '\033[1m\033[92m   Compiling\033[0m a\n    Building [=> ] 1/2: a\r\033[K\033[1mdone\033[0m\n'";
+const COLORED: &[u8] =
+    b"\x1b[1m\x1b[92m   Compiling\x1b[0m a\n    Building [=> ] 1/2: a\r\x1b[K\x1b[1mdone\x1b[0m\n";
+const PLAIN: &[u8] = b"   Compiling a\ndone\n";
+
+#[test]
+fn standard_output_is_unchanged_on_a_terminal_and_plain_elsewhere() {
+    let fixture = Fixture::new();
+    let script = fixture.script(sh(COLORED_PRINTF, &[])).build();
+    for (stdout, expected) in [
+        (LocalStream::Terminal, COLORED),
+        (LocalStream::Plain, PLAIN),
+    ] {
+        let mut output = Vec::new();
+        let outcome = run(
+            local_bootstrap(),
+            &script,
+            None,
+            &mut CallOutput {
+                output: &mut output,
+                publisher: &Publisher::disabled(),
+                streams: LocalStreams {
+                    stdout,
+                    stderr: LocalStream::Terminal,
+                },
+            },
+            &CallStop::default(),
+        )
+        .expect("run");
+        assert_eq!(finished_code(outcome), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            String::from_utf8_lossy(expected),
+            "{stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn standard_error_is_unchanged_on_a_terminal_and_plain_elsewhere() {
+    for (stream, expected) in [
+        (LocalStream::Terminal, COLORED),
+        (LocalStream::Plain, PLAIN),
+    ] {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{COLORED_PRINTF} >&2"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let stderr = child.stderr.take().expect("stderr is piped above");
+        let mut local = Vec::new();
+        pass_stderr(
+            stderr,
+            &mut local,
+            LocalCopy::new(stream),
+            &Publisher::disabled(),
+        );
+        assert!(child.wait().expect("wait").success());
+        assert_eq!(
+            String::from_utf8_lossy(&local),
+            String::from_utf8_lossy(expected),
+            "{stream:?}"
+        );
+    }
 }

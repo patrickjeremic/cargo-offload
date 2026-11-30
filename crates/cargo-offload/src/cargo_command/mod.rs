@@ -28,9 +28,9 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, RemoteScript, Repair, ReportMarker,
-    RepositoryKey, SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync, StoreDerivation,
-    TargetArgs, TargetReport, TargetReportStep, TerminalStyle, WorktreeKey,
+    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, ProgressWidth, RemoteScript, Repair,
+    ReportMarker, RepositoryKey, SamePaths, ScriptCommand, ScriptStep, ShellWord, SourceSync,
+    StoreDerivation, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
     dashboard::{Phase, Transfer},
 };
 
@@ -50,7 +50,7 @@ use crate::{
     dashboard::{CallInfo, Publisher},
     local_state::{load_or_create_client_id, random_bytes, state_dir},
     nix::{EnvMode, Flake, NixCli, NixState, NixSystem, system_query},
-    runner::{self, CallOutput, RunOutcome, local_terminal_style},
+    runner::{self, CallOutput, LocalStreams, RunOutcome, local_progress_width},
     ssh_session::SshSession,
     sync::{confirmed::ConfirmedSnapshots, snapshot::Repository},
 };
@@ -134,7 +134,7 @@ fn run_remote(
         &host,
         client,
         laned.as_deref().unwrap_or(remote_args),
-        local_terminal_style(),
+        local_progress_width(),
     )?;
 
     let session = SshSession::open(host)?;
@@ -164,6 +164,7 @@ fn run_remote(
         &mut CallOutput {
             output: &mut io::stdout().lock(),
             publisher,
+            streams: LocalStreams::detect(),
         },
     )
 }
@@ -215,7 +216,8 @@ pub struct CargoCommand {
     cargo: ScriptCommand,
     /// The arguments of `cargo` that decide its target folder (D-040).
     target_args: TargetArgs,
-    terminal: TerminalStyle,
+    /// The width of Cargo's progress bar (D-052).
+    progress: ProgressWidth,
     /// `ws/<worktree key>/src`, the remote work tree, relative to the
     /// remote home. The target folder that Cargo names syncs from below it
     /// (D-040).
@@ -253,7 +255,7 @@ impl CargoCommand {
         host: &Host,
         client: ClientId,
         args: &[OsString],
-        terminal: TerminalStyle,
+        progress: ProgressWidth,
     ) -> Result<Self, CargoError> {
         let mode = EnvMode::detect(repository.worktree())?;
         let EnvMode::Nix(flake) = &mode else {
@@ -323,7 +325,7 @@ impl CargoCommand {
             same_paths,
             cargo: ScriptCommand::new(fixed_word("cargo")).args(words),
             target_args,
-            terminal,
+            progress,
             remote_tree,
             local_system: local.system.clone(),
         })
@@ -371,9 +373,8 @@ impl CargoCommand {
                 remote.script_command(),
                 &script,
                 sync.pack.as_deref(),
-                &mut *output.output,
+                output,
                 dev_shell.stop(),
-                output.publisher,
             )
             .map_err(CargoError::from_run)?;
             // D-021: no result counts before the evaluation confirmed the
@@ -520,7 +521,7 @@ impl CargoCommand {
             .after_pack(ScriptStep::command(make_work_dir))
             .command_prefix(nix.command_prefix())
             .same_paths(self.same_paths.clone())
-            .terminal(self.terminal);
+            .progress_width(self.progress);
         match target {
             TargetPlan::Sync {
                 marker,

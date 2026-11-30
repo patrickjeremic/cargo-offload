@@ -13,8 +13,8 @@ mod rsync_progress;
 mod throttle;
 
 pub use call_state::{
-    CallProcess, CallState, Direction, Finished, Phase, ProcessStart, Retention, STATE_VERSION,
-    StateFileError, Transfer, UnixMillis,
+    BuildProgress, CallProcess, CallState, Direction, Finished, Phase, ProcessStart, Retention,
+    STATE_VERSION, StateFileError, Transfer, UnixMillis,
 };
 pub use output_tail::{OutputStream, OutputTail};
 pub use rsync_progress::{RsyncProgress, RsyncRecord};

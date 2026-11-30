@@ -108,6 +108,7 @@ impl Publisher {
             first_line: 0,
             compiled: 0,
             checked: 0,
+            progress: None,
             finished: None,
         };
         let shared = Arc::new(Shared {
@@ -253,6 +254,7 @@ fn write_loop(shared: &Shared, path: &Path) {
                 live.pending = None;
                 live.call.compiled = live.tail.compiled();
                 live.call.checked = live.tail.checked();
+                live.call.progress = live.tail.progress();
                 live.call.first_line = live.tail.first_line();
                 live.call.output = live.tail.lines();
                 let text = live.call.to_json();

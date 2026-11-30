@@ -6,7 +6,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 2,
+//!   "version": 3,
 //!   "pid": 4242,
 //!   "process_start": 987654,
 //!   "project": "/home/user/project",
@@ -19,15 +19,18 @@
 //!   "first_line": 0,
 //!   "compiled": 58,
 //!   "checked": 0,
+//!   "progress": { "done": 61, "total": 140 },
 //!   "finished": { "exit_code": 0, "ended": 1764500042000 }
 //! }
 //! ```
 //!
-//! `transfer` and `finished` are `null` when absent. Times are milliseconds
-//! since the Unix epoch, `speed` is bytes per second. `first_line` is the
-//! number of output lines before the first line of `output`, since the
-//! start of the call. `compiled` and `checked` count all `Compiling` and
-//! `Checking` lines of Cargo so far, also those that left `output`.
+//! `transfer`, `progress`, and `finished` are `null` when absent. Times are
+//! milliseconds since the Unix epoch, `speed` is bytes per second.
+//! `first_line` is the number of output lines before the first line of
+//! `output`, since the start of the call. `compiled` and `checked` count
+//! all `Compiling` and `Checking` lines of Cargo so far, also those that
+//! left `output`. `progress` is the `n/total` of Cargo's latest progress
+//! line.
 
 use std::{
     error::Error,
@@ -40,8 +43,9 @@ use serde_json::{Map, Value, json};
 use crate::limits::FINISHED_VISIBLE;
 
 /// Version of the state file format. A reader skips a file of another
-/// version. Version 2 added `first_line`, `compiled`, and `checked`.
-pub const STATE_VERSION: u64 = 2;
+/// version. Version 2 added `first_line`, `compiled`, and `checked`;
+/// version 3 added `progress`.
+pub const STATE_VERSION: u64 = 3;
 
 const FILE_PREFIX: &str = "call-";
 const FILE_SUFFIX: &str = ".json";
@@ -112,6 +116,13 @@ impl CallProcess {
         };
         numeric(parts.next()) && numeric(parts.next()) && parts.next().is_none()
     }
+}
+
+/// The `n/total` of Cargo's progress line: `done` of `total` units built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildProgress {
+    pub done: u64,
+    pub total: u64,
 }
 
 /// The bytes of one transfer: the source upload or the target sync.
@@ -294,6 +305,8 @@ pub struct CallState {
     pub compiled: u64,
     /// The number of `Checking` lines of Cargo so far (D-052).
     pub checked: u64,
+    /// The `n/total` of Cargo's latest progress line, if one came (D-052).
+    pub progress: Option<BuildProgress>,
     pub finished: Option<Finished>,
 }
 
@@ -327,6 +340,12 @@ impl CallState {
                 "ended": finished.ended.0,
             })
         });
+        let progress = self.progress.map(|progress| {
+            json!({
+                "done": progress.done,
+                "total": progress.total,
+            })
+        });
         json!({
             "version": STATE_VERSION,
             "pid": self.process.pid,
@@ -341,6 +360,7 @@ impl CallState {
             "first_line": self.first_line,
             "compiled": self.compiled,
             "checked": self.checked,
+            "progress": progress,
             "finished": finished,
         })
         .to_string()
@@ -374,6 +394,14 @@ impl CallState {
             }),
             Some(_) => return Err(StateFileError::Field("finished")),
         };
+        let progress = match object.get("progress") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(progress)) => Some(BuildProgress {
+                done: number(progress, "done")?,
+                total: number(progress, "total")?,
+            }),
+            Some(_) => return Err(StateFileError::Field("progress")),
+        };
         Ok(Self {
             process: CallProcess {
                 pid: u32::try_from(number(object, "pid")?)
@@ -389,6 +417,7 @@ impl CallState {
             first_line: number(object, "first_line")?,
             compiled: number(object, "compiled")?,
             checked: number(object, "checked")?,
+            progress,
             finished,
         })
     }

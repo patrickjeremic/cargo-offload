@@ -23,7 +23,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     dashboard::Publisher,
-    runner::{self, CallStop, RunOutcome},
+    runner::{self, CallOutput, CallStop, LocalStreams, RunOutcome},
 };
 
 const CLIENT: ClientId = ClientId::from_bytes([7; ClientId::LEN]);
@@ -252,9 +252,12 @@ impl Remote {
             transport,
             &script,
             pack.as_deref(),
-            &mut output,
+            &mut CallOutput {
+                output: &mut output,
+                publisher: &Publisher::disabled(),
+                streams: LocalStreams::TERMINALS,
+            },
             &stop,
-            &Publisher::disabled(),
         )
         .expect("run");
         assert!(output.is_empty(), "`true` prints nothing");

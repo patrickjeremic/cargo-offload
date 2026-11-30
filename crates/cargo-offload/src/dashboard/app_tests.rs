@@ -17,6 +17,7 @@ fn call(pid: u32, phase: Phase, lines: usize) -> CallState {
         first_line: 0,
         compiled: 0,
         checked: 0,
+        progress: None,
         finished: None,
     }
 }
@@ -160,7 +161,67 @@ fn keys_map_as_in_mbx_tui() {
         Action::of_key(key(KeyCode::End), page),
         Some(Action::Latest)
     );
+    assert_eq!(
+        Action::of_key(key(KeyCode::Home), page),
+        Some(Action::Newest)
+    );
     let release = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release);
     assert_eq!(Action::of_key(release, page), None);
     assert_eq!(Action::of_key(key(KeyCode::Char('x')), page), None);
+}
+
+/// A running call of process `pid` that started at `started`.
+fn started_at(pid: u32, started: u64) -> CallState {
+    let mut call = call(pid, Phase::Build, 30);
+    call.started = UnixMillis::new(started);
+    call
+}
+
+#[test]
+fn the_selection_follows_the_newest_call_until_the_user_pins_one() {
+    let mut app = App::new(UnixMillis::new(0));
+    app.apply(refresh(vec![started_at(1, 10), started_at(2, 20)]));
+    assert_eq!((selected_pid(&app), app.is_pinned()), (Some(2), false));
+
+    // A new call takes the selection in auto mode, and its view follows.
+    app.apply(ViewEvent::Action(Action::Older { page: 5 }));
+    app.apply(refresh(vec![
+        started_at(1, 10),
+        started_at(2, 20),
+        started_at(3, 30),
+    ]));
+    assert_eq!(
+        (selected_pid(&app), app.view()),
+        (Some(3), OutputView::Follow)
+    );
+
+    // ↓ pins the chosen call: a newer call does not move the selection.
+    app.apply(ViewEvent::Action(Action::Next));
+    let pinned = selected_pid(&app);
+    assert!(app.is_pinned());
+    app.apply(refresh(vec![
+        started_at(1, 10),
+        started_at(2, 20),
+        started_at(3, 30),
+        started_at(4, 40),
+    ]));
+    assert_eq!(selected_pid(&app), pinned);
+    assert!(app.is_pinned());
+
+    // Home returns to auto and selects the newest call at once.
+    app.apply(ViewEvent::Action(Action::Newest));
+    assert_eq!((selected_pid(&app), app.is_pinned()), (Some(4), false));
+}
+
+#[test]
+fn a_pinned_call_that_leaves_the_list_returns_the_selection_to_auto() {
+    let mut app = App::new(UnixMillis::new(0));
+    app.apply(refresh(vec![started_at(1, 10), started_at(2, 20)]));
+    app.apply(ViewEvent::Action(Action::Previous));
+    assert_eq!((selected_pid(&app), app.is_pinned()), (Some(1), true));
+    app.apply(refresh(vec![started_at(2, 20), started_at(3, 30)]));
+    assert_eq!((selected_pid(&app), app.is_pinned()), (Some(3), false));
+    // In auto mode again, the next new call takes the selection.
+    app.apply(refresh(vec![started_at(3, 30), started_at(5, 50)]));
+    assert_eq!(selected_pid(&app), Some(5));
 }

@@ -4,12 +4,15 @@
 //! writes the script, the pack, and later the heartbeat on standard input.
 //! The calling thread reads the status line, then copies standard output.
 //! A third thread copies standard error to the local standard error at
-//! once, chunk by chunk, unchanged. Without the feeder thread, a pack
-//! larger than the pipe buffer would block while the script waits for the
-//! workspace lock.
+//! once, chunk by chunk. Without the feeder thread, a pack larger than the
+//! pipe buffer would block while the script waits for the workspace lock.
+//!
+//! Remote Cargo always writes colors and its progress bar (D-052). A local
+//! stream that is a terminal gets the bytes unchanged; a local stream that
+//! is no terminal gets the plain output of [`PlainOutput`].
 //!
 //! The runner publishes the phases upload and build, the pack bytes
-//! written, and both output streams to the dashboard (D-042).
+//! written, and both output streams, unchanged, to the dashboard (D-042).
 //!
 //! A [`CallStop`] stops a running call from another thread.
 
@@ -29,7 +32,8 @@ use std::{
 };
 
 use offload_core::{
-    PathMethod, RemoteScript, Repair, ReportMarker, Status, StatusError, TerminalStyle,
+    PathMethod, PlainOutput, ProgressWidth, RemoteScript, Repair, ReportMarker, Status,
+    StatusError,
     dashboard::{OutputStream, Phase, Transfer},
     limits::HEARTBEAT_INTERVAL,
 };
@@ -167,24 +171,111 @@ enum Feed {
     Stop,
 }
 
-/// The terminal style of the local standard error, for
-/// [`ScriptBuilder::terminal`](offload_core::ScriptBuilder::terminal).
-pub fn local_terminal_style() -> TerminalStyle {
+/// The width of Cargo's progress bar, for
+/// [`ScriptBuilder::progress_width`](offload_core::ScriptBuilder::progress_width):
+/// the width of the local standard error when it is a terminal that
+/// reports one, else [`ProgressWidth::WITHOUT_TERMINAL`].
+pub fn local_progress_width() -> ProgressWidth {
     let stderr = io::stderr();
     if !stderr.is_terminal() {
-        return TerminalStyle::Plain;
+        return ProgressWidth::WITHOUT_TERMINAL;
     }
-    let width = rustix::termios::tcgetwinsize(&stderr)
+    rustix::termios::tcgetwinsize(&stderr)
         .ok()
-        .and_then(|size| NonZeroU16::new(size.ws_col));
-    match width {
-        Some(width) => TerminalStyle::ColorAndProgress { width },
-        None => TerminalStyle::Color,
+        .and_then(|size| NonZeroU16::new(size.ws_col))
+        .map_or(ProgressWidth::WITHOUT_TERMINAL, ProgressWidth::new)
+}
+
+/// What a local output stream is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalStream {
+    /// A terminal: it gets Cargo's colors and progress bar unchanged.
+    Terminal,
+    /// No terminal, as for an agent or a script: it gets the plain output.
+    Plain,
+}
+
+impl LocalStream {
+    fn of(stream: &impl IsTerminal) -> Self {
+        if stream.is_terminal() {
+            Self::Terminal
+        } else {
+            Self::Plain
+        }
+    }
+}
+
+/// What the local standard output and standard error are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalStreams {
+    pub stdout: LocalStream,
+    pub stderr: LocalStream,
+}
+
+impl LocalStreams {
+    /// Both streams are terminals.
+    #[cfg(test)]
+    pub const TERMINALS: Self = Self {
+        stdout: LocalStream::Terminal,
+        stderr: LocalStream::Terminal,
+    };
+
+    /// The streams of this process.
+    pub fn detect() -> Self {
+        Self {
+            stdout: LocalStream::of(&io::stdout()),
+            stderr: LocalStream::of(&io::stderr()),
+        }
+    }
+}
+
+/// The copy of one output stream of the call to its local stream.
+enum LocalCopy {
+    /// The bytes pass unchanged.
+    Terminal,
+    /// The plain bytes of each chunk go out; `plain` is the buffer for
+    /// them.
+    Plain { filter: PlainOutput, plain: Vec<u8> },
+}
+
+impl LocalCopy {
+    fn new(stream: LocalStream) -> Self {
+        match stream {
+            LocalStream::Terminal => Self::Terminal,
+            LocalStream::Plain => Self::Plain {
+                filter: PlainOutput::default(),
+                plain: Vec::new(),
+            },
+        }
+    }
+
+    fn write(&mut self, chunk: &[u8], local: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Terminal => local.write_all(chunk),
+            Self::Plain { filter, plain } => {
+                plain.clear();
+                filter.push(chunk, plain);
+                local.write_all(plain)
+            }
+        }
+    }
+
+    /// Writes what waited for the end of the stream.
+    fn finish(&mut self, local: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Terminal => Ok(()),
+            Self::Plain { filter, plain } => {
+                plain.clear();
+                filter.finish(plain);
+                local.write_all(plain)
+            }
+        }
     }
 }
 
 /// Runs `script` through `transport` and copies the command's standard
-/// output to `output`, and its standard error to the local standard error.
+/// output to `output`, and its standard error to the local standard error,
+/// each unchanged or plain as `streams` says.
 ///
 /// `transport` runs [`BOOTSTRAP_COMMAND`](offload_core::BOOTSTRAP_COMMAND):
 /// `ssh ... -- host <bootstrap>` in production, `sh -c <bootstrap>` in
@@ -202,10 +293,11 @@ pub fn run(
     mut transport: Command,
     script: &RemoteScript,
     pack: Option<&[u8]>,
-    output: &mut impl Write,
+    output: &mut CallOutput<'_, impl Write>,
     stop: &CallStop,
-    publisher: &Publisher,
 ) -> Result<RunOutcome, RunError> {
+    let publisher = output.publisher;
+    let streams = output.streams;
     debug_assert_eq!(
         pack.is_some(),
         script.reads_pack(),
@@ -231,12 +323,23 @@ pub fn run(
     // The scope also waits for the copy of standard error, which ends when
     // the transport and its children have closed it.
     thread::scope(|scope| {
-        scope.spawn(|| pass_stderr(stderr, publisher));
+        scope.spawn(|| {
+            pass_stderr(
+                stderr,
+                io::stderr(),
+                LocalCopy::new(streams.stderr),
+                publisher,
+            );
+        });
         let feeder = scope.spawn(|| feed(stdin, &prefix, pack, feed_rx, publisher));
         // `drive` owns `feed_tx` and drops it when it returns; `detach`
         // drops the clone of the stop. The feeder then sees the end of the
         // channel, which stops the heartbeat, also on an error.
-        let mut published = CallOutput { output, publisher };
+        let mut published = PublishedStdout {
+            output: &mut *output.output,
+            publisher,
+            copy: LocalCopy::new(streams.stdout),
+        };
         let driven = drive(
             &mut child,
             stdout,
@@ -274,23 +377,22 @@ pub fn run(
     })
 }
 
-/// Copies standard error of the transport to the local standard error, one
-/// flushed chunk at a time, and to the dashboard. After a failed local
-/// write, it goes on reading without writing, so the transport never
-/// blocks on a full pipe.
-fn pass_stderr(stderr: ChildStderr, publisher: &Publisher) {
+/// Copies standard error of the transport to `local`, one flushed chunk at
+/// a time, and to the dashboard. After a failed local write, it goes on
+/// reading without writing, so the transport never blocks on a full pipe.
+fn pass_stderr(stderr: ChildStderr, local: impl Write, mut copy: LocalCopy, publisher: &Publisher) {
     let mut remote = BufReader::new(stderr);
-    let mut local = Some(io::stderr());
+    let mut local = Some(local);
     loop {
         let chunk = match remote.fill_buf() {
-            Ok([]) => return,
+            Ok([]) => break,
             Ok(chunk) => chunk,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(_) => break,
         };
         if let Some(writer) = &mut local
-            && writer
-                .write_all(chunk)
+            && copy
+                .write(chunk, writer)
                 .and_then(|()| writer.flush())
                 .is_err()
         {
@@ -300,21 +402,33 @@ fn pass_stderr(stderr: ChildStderr, publisher: &Publisher) {
         let len = chunk.len();
         remote.consume(len);
     }
+    if let Some(writer) = &mut local {
+        let _ = copy.finish(writer).and_then(|()| writer.flush());
+    }
 }
 
-/// Where the standard output of a call goes: `output`, and the dashboard
-/// through `publisher`.
+/// Where the output of a call goes: standard output to `output`, standard
+/// error to the local standard error, each as `streams` says, and both to
+/// the dashboard through `publisher`.
 pub struct CallOutput<'a, W> {
     pub output: &'a mut W,
     pub publisher: &'a Publisher,
+    pub streams: LocalStreams,
 }
 
-impl<W: Write> Write for CallOutput<'_, W> {
+/// Standard output of one call on its way to the local standard output and
+/// to the dashboard, which gets the bytes unchanged.
+struct PublishedStdout<'a, W> {
+    output: &'a mut W,
+    publisher: &'a Publisher,
+    copy: LocalCopy,
+}
+
+impl<W: Write> Write for PublishedStdout<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = self.output.write(bytes)?;
-        self.publisher
-            .output(OutputStream::Stdout, &bytes[..written]);
-        Ok(written)
+        self.copy.write(bytes, self.output)?;
+        self.publisher.output(OutputStream::Stdout, bytes);
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -378,7 +492,7 @@ enum Driven {
 fn drive(
     child: &mut Child,
     stdout: ChildStdout,
-    output: &mut CallOutput<'_, impl Write>,
+    output: &mut PublishedStdout<'_, impl Write>,
     marker: Option<&ReportMarker>,
     feed: Sender<Feed>,
 ) -> Result<Driven, RunError> {
@@ -421,6 +535,7 @@ fn drive(
     }
     let report = split
         .finish(output)
+        .and_then(|report| output.copy.finish(output.output).map(|()| report))
         .and_then(|report| output.flush().map(|()| report))
         .map_err(RunError::WriteOutput)?;
     Ok(Driven::Ran { paths, report })

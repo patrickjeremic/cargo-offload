@@ -69,34 +69,50 @@ impl SpeedHistory {
         );
     }
 
-    /// The speeds of `direction` in `columns` equal parts of the window that
-    /// ends at `now`, oldest first: the highest sample of each part, or
-    /// `None` for a part without a sample.
+    /// The speeds of `direction` in `columns` columns that end with the
+    /// column of `now`, oldest first: the mean of the samples of each
+    /// column, or `None` for a column without a sample.
+    ///
+    /// Each column covers a fixed span of the wall clock, a whole multiple
+    /// of the span since the epoch, of [`SPEED_HISTORY`] divided by
+    /// `columns`. A completed column therefore keeps its samples and its
+    /// value from one redraw to the next, and the curve moves one column to
+    /// the left only when a new span starts. The column of `now` shows the
+    /// mean of the samples it has so far.
     pub(super) fn columns(
         &self,
         now: UnixMillis,
         columns: usize,
         direction: Direction,
     ) -> Vec<Option<u64>> {
-        let mut values = vec![None; columns];
-        let window = SPEED_HISTORY.as_millis();
         if columns == 0 {
-            return values;
+            return Vec::new();
         }
+        let window = u64::try_from(SPEED_HISTORY.as_millis()).expect("D-052: 5 minutes");
+        let count = u64::try_from(columns).unwrap_or(u64::MAX);
+        let span = (window / count).max(1);
+        let current = now.get() / span;
+        // The sum and the number of the samples of each column.
+        let mut sums = vec![(0_u128, 0_u64); columns];
         for sample in &self.samples {
-            let age = now.since(sample.at).as_millis();
-            if age >= window {
+            let Some(back) = current.checked_sub(sample.at.get() / span) else {
+                continue;
+            };
+            if back >= count {
                 continue;
             }
-            // `age < window`, so the part counted from the end lies in
-            // `0..columns` and the cast keeps its value.
-            let from_end = (age * columns as u128 / window) as usize;
-            debug_assert!(from_end < columns, "age < window");
-            let value = &mut values[columns - 1 - from_end];
-            let speed = sample.speed(direction);
-            *value = Some(value.map_or(speed, |held| held.max(speed)));
+            // `back < columns`, so the index lies in `0..columns` and the
+            // cast keeps its value.
+            let (sum, samples) = &mut sums[columns - 1 - back as usize];
+            *sum += u128::from(sample.speed(direction));
+            *samples += 1;
         }
-        values
+        sums.into_iter()
+            .map(|(sum, samples)| {
+                // The mean of `u64` values fits a `u64`.
+                (samples > 0).then(|| (sum / u128::from(samples)) as u64)
+            })
+            .collect()
     }
 
     /// The highest speed of `direction` in the window.

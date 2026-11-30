@@ -150,7 +150,7 @@ impl Error for DerivationPathError {}
 /// .command_prefix(nix.command_prefix())
 /// .build();
 /// assert!(script.as_str().contains(
-///     r#"'nix' 'develop' "$HOME"/'.cache/cargo-offload/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'cargo' 'build'"#
+///     r#"'nix' 'develop' "$HOME"/'.cache/cargo-offload/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' 'cargo' 'build'"#
 /// ));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```

@@ -42,7 +42,9 @@ fn problem(result: Result<SamePaths, LocalPathError>) -> LocalPathProblem {
 fn local_paths_are_normalized_or_refused() {
     let text = script(same_paths("/home/me/./.cargo/", "//home/me/project").expect("valid"));
     assert!(text.contains(
-        "'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_HOME=/home/me/.cargo' 'cargo'"
+        "'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' \
+         'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' \
+         'CARGO_HOME=/home/me/.cargo' 'cargo'"
     ));
     assert!(text.contains("\nlt='\\''/home/me/project'\\''\n"));
     assert!(text.contains("\ndir='\\''/home/me/project/crates/app'\\''\n"));
@@ -109,11 +111,14 @@ fn selection_tries_the_namespace_then_the_direct_path() {
          printf '%s %s %s\\n' 'cargo-offload ready' \"$paths_method\" \"$paths_reason\"\n",
         "namespace) unshare --map-root-user --mount sh -c \"$paths_setup\" sh \"$ws\" \
          \"$paths_uid\" \"$paths_gid\" run 'nix' 'env' 'MBX_SHARE_OUT_DIR=0' \
-         'MBX_TARGET_VIEWS=0' 'CARGO_HOME=/home/me/.cargo' 'cargo' </dev/null 9>&- & ;;\n",
+         'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' \
+         'CARGO_TERM_PROGRESS_WIDTH=100' 'CARGO_HOME=/home/me/.cargo' 'cargo' </dev/null 9>&- & ;;\n",
         "direct) 'nix' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' \
-         'CARGO_HOME=/home/me/.cargo' 'cargo' </dev/null 9>&- & ;;\n",
-        "*) 'nix' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'cargo' </dev/null 9>&- & \
-         ;;\nesac\nc=$!\n",
+         'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' \
+         'CARGO_TERM_PROGRESS_WIDTH=100' 'CARGO_HOME=/home/me/.cargo' 'cargo' </dev/null 9>&- & ;;\n",
+        "*) 'nix' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' \
+         'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' 'cargo' \
+         </dev/null 9>&- & ;;\nesac\nc=$!\n",
     ];
     let mut rest = text.as_str();
     for expected in order {

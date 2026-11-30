@@ -25,7 +25,7 @@ use tempfile::TempDir;
 
 use crate::{
     dashboard::Publisher,
-    runner::{CallStop, RunError, RunOutcome, run},
+    runner::{CallOutput, CallStop, LocalStreams, RunError, RunOutcome, run},
 };
 
 const DRV: &str = "/nix/store/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc-nix-shell.drv";
@@ -285,9 +285,12 @@ exec "$@"
             self.transport(),
             script,
             pack,
-            &mut output,
+            &mut CallOutput {
+                output: &mut output,
+                publisher: &Publisher::disabled(),
+                streams: LocalStreams::TERMINALS,
+            },
             &CallStop::default(),
-            &Publisher::disabled(),
         );
         (outcome, output)
     }
@@ -366,7 +369,8 @@ fn existing_profile_is_entered_and_linked_from_the_workspace() {
     assert_eq!(
         remote.log(),
         format!(
-            "nix develop {} -c env MBX_SHARE_OUT_DIR=0 MBX_TARGET_VIEWS=0 sh -c printf \
+            "nix develop {} -c env MBX_SHARE_OUT_DIR=0 MBX_TARGET_VIEWS=0 CARGO_TERM_COLOR=always \
+             CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=100 sh -c printf \
              'command\\n' >'{}'; echo ran\n",
             remote.profile().display(),
             remote.path("events").display()

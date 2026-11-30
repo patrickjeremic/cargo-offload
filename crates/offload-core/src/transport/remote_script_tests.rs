@@ -31,31 +31,28 @@ fn bootstrap_is_fish_safe() {
 }
 
 #[test]
-fn terminal_style_sets_cargo_terminal_variables() {
-    let width = NonZeroU16::new(132).expect("nonzero");
-    let cases = [
-        (TerminalStyle::Plain, Vec::new()),
-        (
-            TerminalStyle::Color,
-            vec!["export CARGO_TERM_COLOR='always'"],
-        ),
-        (
-            TerminalStyle::ColorAndProgress { width },
-            vec![
-                "export CARGO_TERM_COLOR='always'",
-                "export CARGO_TERM_PROGRESS_WHEN='always'",
-                "export CARGO_TERM_PROGRESS_WIDTH='132'",
-            ],
-        ),
-    ];
-    for (style, expected) in cases {
-        let script = builder().terminal(style).build();
-        let exports: Vec<&str> = script
-            .as_str()
-            .lines()
-            .filter(|line| line.starts_with("export "))
-            .collect();
-        assert_eq!(exports, expected, "{style:?}");
+fn command_always_gets_colors_and_a_progress_bar_after_the_dev_shell() {
+    let prefix = ScriptCommand::new(word("nix")).arg(word("develop"));
+    let width = ProgressWidth::new(NonZeroU16::new(132).expect("nonzero"));
+    for (progress, setting) in [
+        (None, "'CARGO_TERM_PROGRESS_WIDTH=100'"),
+        (Some(width), "'CARGO_TERM_PROGRESS_WIDTH=132'"),
+    ] {
+        let mut script = builder().command_prefix(prefix.clone());
+        if let Some(progress) = progress {
+            script = script.progress_width(progress);
+        }
+        let expected = format!(
+            "'nix' 'develop' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' \
+             'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' {setting} 'true'"
+        );
+        let script = script.build();
+        assert!(
+            script.as_str().contains(&expected),
+            "{progress:?}: {}",
+            script.as_str()
+        );
+        assert!(!script.as_str().contains("export "), "{progress:?}");
     }
 }
 

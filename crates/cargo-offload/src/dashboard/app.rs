@@ -1,7 +1,7 @@
 //! The view state of the dashboard: the calls of the last read, the
-//! selected call, the scroll position of its output, and the speed
-//! history. It does no I/O, so a recorded sequence of [`ViewEvent`]s
-//! replays it.
+//! selected call and whether the user pinned it, the scroll position of
+//! its output, and the speed history. It does no I/O, so a recorded
+//! sequence of [`ViewEvent`]s replays it.
 
 use offload_core::dashboard::{CallProcess, CallState, Direction, UnixMillis};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -38,6 +38,8 @@ pub(super) enum Action {
     },
     /// Follow the latest output.
     Latest,
+    /// Select the newest call, and follow the newest call from then on.
+    Newest,
 }
 
 impl Action {
@@ -54,6 +56,7 @@ impl Action {
             KeyCode::PageUp => Self::Older { page },
             KeyCode::PageDown => Self::Newer { page },
             KeyCode::End => Self::Latest,
+            KeyCode::Home => Self::Newest,
             _ => return None,
         })
     }
@@ -92,12 +95,23 @@ impl OutputView {
     }
 }
 
+/// The selected call, by its process so a new read keeps it, and how it
+/// was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selection {
+    /// The newest call by its start, if any: a new call takes the
+    /// selection.
+    Auto(Option<CallProcess>),
+    /// The call that the user chose: a new call does not move it. A read
+    /// without it returns the selection to auto.
+    Pinned(CallProcess),
+}
+
 /// The view state.
 #[derive(Debug)]
 pub(super) struct App {
     calls: Vec<CallState>,
-    /// The selected call, by its process, so a new read keeps it.
-    selected: Option<CallProcess>,
+    selection: Selection,
     view: OutputView,
     now: UnixMillis,
     history: SpeedHistory,
@@ -107,7 +121,7 @@ impl App {
     pub(super) fn new(now: UnixMillis) -> Self {
         Self {
             calls: Vec::new(),
-            selected: None,
+            selection: Selection::Auto(None),
             view: OutputView::Follow,
             now,
             history: SpeedHistory::default(),
@@ -123,6 +137,7 @@ impl App {
             ViewEvent::Action(Action::Older { page }) => self.older(page.max(1)),
             ViewEvent::Action(Action::Newer { page }) => self.newer(page.max(1)),
             ViewEvent::Action(Action::Latest) => self.view = OutputView::Follow,
+            ViewEvent::Action(Action::Newest) => self.select_newest(),
         }
         Flow::Continue
     }
@@ -161,33 +176,57 @@ impl App {
     }
 
     /// Takes a new read: the running calls first, then the finished ones,
-    /// each in the order of the read. The selection stays on its call
-    /// while the call is listed; else the first call is selected. Each
-    /// read adds one sample of the total speeds to the history.
+    /// each in the order of the read. A pinned call stays selected while
+    /// it is listed; else the newest call is selected. Each read adds one
+    /// sample of the total speeds to the history.
     fn refresh(&mut self, mut calls: Vec<CallState>, now: UnixMillis) {
         calls.sort_by_key(|call| call.finished.is_some());
         self.calls = calls;
         self.now = now;
         self.history.record(now, self.speeds());
-        let kept = self
-            .selected
-            .is_some_and(|selected| self.calls.iter().any(|call| call.process == selected));
-        if !kept {
-            self.selected = self.calls.first().map(|call| call.process);
-            self.view = OutputView::Follow;
+        if !self.is_pinned() || self.selected_index().is_none() {
+            self.select_newest();
         }
     }
 
+    /// Selects the call with the latest start, the first listed of equal
+    /// starts, in auto mode. A new selection follows its output.
+    fn select_newest(&mut self) {
+        let newest = self
+            .calls
+            .iter()
+            .rev()
+            .max_by_key(|call| call.started)
+            .map(|call| call.process);
+        self.select(Selection::Auto(newest));
+    }
+
+    /// Selects and pins the call `offset` places from the selected one,
+    /// within the list.
     fn select_offset(&mut self, offset: isize) {
         let Some(index) = self.selected_index() else {
             return;
         };
         let last = self.calls.len() - 1;
         let next = index.saturating_add_signed(offset).min(last);
-        if next != index {
-            self.selected = Some(self.calls[next].process);
+        self.select(Selection::Pinned(self.calls[next].process));
+    }
+
+    /// A selection of another call follows its output.
+    fn select(&mut self, selection: Selection) {
+        if self.selected() != selection.call() {
             self.view = OutputView::Follow;
         }
+        self.selection = selection;
+    }
+
+    fn selected(&self) -> Option<CallProcess> {
+        self.selection.call()
+    }
+
+    /// Whether the user chose the selected call; else it is the newest.
+    pub(super) fn is_pinned(&self) -> bool {
+        matches!(self.selection, Selection::Pinned(_))
     }
 
     pub(super) fn calls(&self) -> &[CallState] {
@@ -203,7 +242,7 @@ impl App {
     }
 
     pub(super) fn selected_index(&self) -> Option<usize> {
-        let selected = self.selected?;
+        let selected = self.selected()?;
         self.calls.iter().position(|call| call.process == selected)
     }
 
@@ -230,6 +269,15 @@ impl App {
             }
         }
         speeds
+    }
+}
+
+impl Selection {
+    const fn call(self) -> Option<CallProcess> {
+        match self {
+            Self::Auto(call) => call,
+            Self::Pinned(call) => Some(call),
+        }
     }
 }
 

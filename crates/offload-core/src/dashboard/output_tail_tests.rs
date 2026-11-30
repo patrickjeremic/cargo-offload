@@ -114,3 +114,48 @@ fn a_check_call_counts_its_checking_lines() {
     )]);
     assert_eq!((tail.compiled(), tail.checked()), (1, 2));
 }
+
+/// The colored recording of a build with a progress bar; see the tests of
+/// `PlainOutput` for how it was recorded.
+const COLORED: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/cargo-colored.stderr"
+));
+
+#[test]
+fn the_live_progress_line_is_the_last_line_and_gives_the_unit_count() {
+    let second_bar = COLORED
+        .windows(4)
+        .position(|window| window == b"2/5:")
+        .expect("the recording draws 2/5");
+    let bar_end = second_bar
+        + COLORED[second_bar..]
+            .iter()
+            .position(|&byte| byte == b'\r')
+            .expect("the bar ends with a carriage return");
+    let mut tail = tail_of(&[(OutputStream::Stderr, &COLORED[..=bar_end])]);
+    let last = tail.lines().pop().expect("a line");
+    assert!(
+        last.starts_with("\u{1b}[1m\u{1b}[96m    Building\u{1b}[0m [==========>"),
+        "{last:?}"
+    );
+    assert_eq!(tail.progress(), Some(BuildProgress { done: 2, total: 5 }));
+    assert_eq!(tail.compiled(), 1);
+
+    // `ESC [ K` and the next message replace the bar in place.
+    tail.push(OutputStream::Stderr, &COLORED[bar_end + 1..]);
+    let lines = tail.lines();
+    assert!(
+        !lines.iter().any(|line| line.contains("Building")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some(
+            "\u{1b}[K\u{1b}[1m\u{1b}[91merror\u{1b}[0m: could not compile `app` (bin \"app\") \
+             due to 1 previous error"
+        )
+    );
+    assert_eq!(tail.progress(), Some(BuildProgress { done: 4, total: 5 }));
+    assert_eq!(tail.compiled(), 3);
+}

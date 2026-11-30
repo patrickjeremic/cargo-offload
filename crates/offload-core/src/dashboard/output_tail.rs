@@ -2,6 +2,7 @@
 
 use std::{collections::VecDeque, iter};
 
+use super::BuildProgress;
 use crate::limits::{OUTPUT_LINE_BYTES_MAX, OUTPUT_LINES_MAX};
 
 /// The mark at the end of a line that lost its bytes beyond
@@ -30,8 +31,9 @@ pub enum OutputStream {
 ///
 /// The tail also counts all `Compiling` and `Checking` lines of Cargo,
 /// also those that left the tail, for the crate counts of the dashboard
-/// (D-052), and the lines that left it, so the dashboard holds its place
-/// in the output.
+/// (D-052), keeps the `n/total` of Cargo's latest progress line, and
+/// counts the lines that left it, so the dashboard holds its place in the
+/// output.
 #[derive(Debug, Default)]
 pub struct OutputTail {
     lines: VecDeque<String>,
@@ -39,6 +41,7 @@ pub struct OutputTail {
     stderr: Partial,
     compiled: u64,
     checked: u64,
+    progress: Option<BuildProgress>,
     /// Finished lines that left `lines`.
     dropped: u64,
 }
@@ -138,7 +141,17 @@ impl OutputTail {
                     }
                     self.lines.push_back(line);
                 }
-                b'\r' => partial.restart = true,
+                b'\r' => {
+                    // Cargo ends each drawing of its progress line with a
+                    // carriage return.
+                    if !partial.restart
+                        && let Some(progress) =
+                            build_progress(&String::from_utf8_lossy(&partial.text))
+                    {
+                        self.progress = Some(progress);
+                    }
+                    partial.restart = true;
+                }
                 _ => partial.push(byte),
             }
         }
@@ -192,6 +205,12 @@ impl OutputTail {
     pub fn checked(&self) -> u64 {
         self.checked
     }
+
+    /// The `n/total` of Cargo's latest progress line, if one came.
+    #[inline]
+    pub fn progress(&self) -> Option<BuildProgress> {
+        self.progress
+    }
 }
 
 /// What Cargo reports of one crate.
@@ -201,12 +220,11 @@ enum CrateStatus {
     Checking,
 }
 
-/// The status of a `Compiling` or `Checking` line of Cargo, with or
-/// without colors: `   Compiling app v0.1.0`. The escape sequences of the
-/// colors do not count as text.
-fn crate_status(line: &str) -> Option<CrateStatus> {
+/// The characters of `line` without its escape sequences, which the
+/// colors and the progress line of Cargo hold.
+fn visible_chars(line: &str) -> impl Iterator<Item = char> + Clone {
     let mut chars = line.chars();
-    let text = iter::from_fn(move || {
+    iter::from_fn(move || {
         loop {
             let c = chars.next()?;
             if c != '\u{1b}' {
@@ -220,7 +238,12 @@ fn crate_status(line: &str) -> Option<CrateStatus> {
             }
         }
     })
-    .skip_while(|c| c.is_whitespace());
+}
+
+/// The status of a `Compiling` or `Checking` line of Cargo, with or
+/// without colors: `   Compiling app v0.1.0`.
+fn crate_status(line: &str) -> Option<CrateStatus> {
+    let text = visible_chars(line).skip_while(|c| c.is_whitespace());
     let starts_with = |prefix: &str| {
         let mut text = text.clone();
         prefix.chars().all(|expected| text.next() == Some(expected))
@@ -232,6 +255,22 @@ fn crate_status(line: &str) -> Option<CrateStatus> {
     } else {
         None
     }
+}
+
+/// The `n/total` of Cargo's progress line, with or without colors:
+/// `    Building [=====>      ] 61/140: app, lib(build)`.
+fn build_progress(line: &str) -> Option<BuildProgress> {
+    let text: String = visible_chars(line).collect();
+    let (_, rest) = text
+        .trim_start()
+        .strip_prefix("Building [")?
+        .split_once("] ")?;
+    let counts = rest.split(':').next()?.trim_end();
+    let (done, total) = counts.split_once('/')?;
+    Some(BuildProgress {
+        done: done.parse().ok()?,
+        total: total.parse().ok()?,
+    })
 }
 
 #[cfg(test)]

@@ -1,15 +1,18 @@
 //! The transport of one call (`docs/transport.md`): the `ssh` options, the
-//! remote script and its bootstrap, the quoting of its arguments, and the
-//! status line that the script answers with.
+//! remote script and its bootstrap, the quoting of its arguments, the
+//! status line that the script answers with, and the plain output for a
+//! local stream that is no terminal.
 
+mod plain_output;
 mod remote_script;
 mod shell_word;
 mod ssh_options;
 mod status;
 
+pub use plain_output::PlainOutput;
 pub use remote_script::{
-    BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep,
-    TerminalStyle,
+    BOOTSTRAP_COMMAND, ProgressWidth, RemoteScript, ScriptBuilder, ScriptCleanup, ScriptCommand,
+    ScriptStep,
 };
 pub(crate) use remote_script::{lock_exec_step, lock_step, push_command_line};
 pub use shell_word::{QuoteError, ShellWord};

@@ -266,9 +266,13 @@ fn push_words(text: &mut String, words: &[&str]) {
 /// --format-version 1` with `args` in the same environment and folder, with
 /// both of its outputs on descriptor 4, and exits with the exit code of the
 /// command. Only the wrapper holds descriptor 4. One line, so a log of the
-/// command line stays one line.
+/// command line stays one line. `cargo metadata` runs without colors, so
+/// its error reaches the report as plain text, although the command runs
+/// with `CARGO_TERM_COLOR=always`.
 fn metadata_wrapper(args: &[String]) -> String {
-    let mut text = String::from(r#""$@" 4>&-; rc=$?; cargo metadata --no-deps --format-version 1"#);
+    let mut text = String::from(
+        r#""$@" 4>&-; rc=$?; CARGO_TERM_COLOR=never cargo metadata --no-deps --format-version 1"#,
+    );
     for arg in args {
         let arg = ShellWord::quote(arg).expect("TargetArgs checked each argument for a NUL byte");
         text.push(' ');

@@ -38,8 +38,9 @@ pub use sync::{
     output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use transport::{
-    BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, QuoteError, RSYNC_SHELL,
-    RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript, Repair, ScriptBuilder, ScriptCleanup,
-    ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions, Status, StatusError, TerminalStyle,
+    BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, PlainOutput, ProgressWidth,
+    QuoteError, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript, Repair,
+    ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions,
+    Status, StatusError,
 };
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, WorktreeKey};

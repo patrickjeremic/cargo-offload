@@ -20,6 +20,10 @@ fn state(phase: Phase, finished: Option<Finished>) -> CallState {
         first_line: 7,
         compiled: 58,
         checked: 3,
+        progress: Some(BuildProgress {
+            done: 61,
+            total: 140,
+        }),
         finished,
     }
 }
@@ -43,9 +47,12 @@ fn a_state_file_reads_back_as_written() {
         total: None,
         speed: 3,
     });
+    let mut without_progress = state(Phase::Build, None);
+    without_progress.progress = None;
     for written in [
         state(upload, None),
         state(Phase::Build, None),
+        without_progress,
         state(sync, ended_at(2_000_000)),
     ] {
         let read = CallState::parse(&written.to_json()).expect("parse");

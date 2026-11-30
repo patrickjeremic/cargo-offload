@@ -556,21 +556,26 @@ fn closing_stdin_stops_a_prefixed_command() {
 }
 
 /// The command runs without mbx's `OUT_DIR` sharing and without managed
-/// targets, also when the prefix, the dev shell, turns both on (D-044,
-/// D-045).
+/// targets (D-044, D-045), and with Cargo's colors and progress bar
+/// (D-052), also when the prefix, the dev shell, sets all of them
+/// otherwise.
 #[test]
-fn the_command_runs_without_mbx_out_dir_sharing_and_managed_targets() {
+fn the_command_settings_win_over_the_dev_shell() {
     let fixture = Fixture::new();
     let ticks = fixture.ticks("ticks");
     let script = fixture
         .builder(sh(
-            r#"echo "${MBX_SHARE_OUT_DIR-unset} ${MBX_TARGET_VIEWS-unset}""#,
+            r#"echo "${MBX_SHARE_OUT_DIR-unset} ${MBX_TARGET_VIEWS-unset}"
+echo "${CARGO_TERM_COLOR-unset} ${CARGO_TERM_PROGRESS_WHEN-unset} ${CARGO_TERM_PROGRESS_WIDTH-unset}""#,
             &[],
         ))
         .command_prefix(
             ScriptCommand::new(word("env"))
                 .arg(word("MBX_SHARE_OUT_DIR=1"))
-                .arg(word("MBX_TARGET_VIEWS=1")),
+                .arg(word("MBX_TARGET_VIEWS=1"))
+                .arg(word("CARGO_TERM_COLOR=never"))
+                .arg(word("CARGO_TERM_PROGRESS_WHEN=never"))
+                .arg(word("CARGO_TERM_PROGRESS_WIDTH=7")),
         )
         .watchdog_tick(ticks.command())
         .build();
@@ -579,7 +584,7 @@ fn the_command_runs_without_mbx_out_dir_sharing_and_managed_targets() {
 
     assert_eq!(
         (output.as_str(), status.code()),
-        ("cargo-offload ready\n0 0\n", Some(0))
+        ("cargo-offload ready\n0 0\nalways always 100\n", Some(0))
     );
 }
 

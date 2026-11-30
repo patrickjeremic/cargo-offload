@@ -57,6 +57,14 @@ pub const OUTPUT_LINES_MAX: usize = 1000;
 /// mark. The output of the call stays whole. Agreed with the user (D-051).
 pub const OUTPUT_LINE_BYTES_MAX: usize = 4096;
 
+/// The plain output of a call that goes to no terminal holds back at most
+/// this many bytes of its unfinished line, because a carriage return can
+/// still overwrite it. A longer line goes out at once, and a later
+/// carriage return no longer removes it. Cargo's progress line is at most
+/// the progress width, so it stays below the limit. Agreed with the user
+/// (D-053).
+pub const PLAIN_LINE_HOLD_MAX: usize = 4096;
+
 /// The dashboard shows a finished call this long after its end, then
 /// removes its state file (D-050).
 pub const FINISHED_VISIBLE: Duration = Duration::from_secs(10 * 60);
