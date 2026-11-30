@@ -443,3 +443,11 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: A line without a newline would otherwise grow without a bound in memory; 4 KiB keeps long Rust type errors readable. The file bytes need no relay of the rsync connection. The user agreed both on 2026-11-30 and approved the dashboard from captures of two parallel calls.
 - Consequences/constraints: With compression, the connection carries fewer bytes than the dashboard shows for the download.
 - Owning architecture section: [Command surface](architecture.md#command-surface)
+
+**D-052 - The dashboard gets its own design**
+- Status: Accepted
+- Decision: The dashboard keeps the keys of `mbx tui` but gets its own look: a card for each running call with a phase stepper, the current Cargo line, and a count of compiled crates; a progress bar with the time left during the upload and the target sync; curves of the total upload and download speed over the last 5 minutes; finished calls as one compact line with ✓ or ✗. No host information in the header. Planned right after the first dashboard, before submodules and plain mode.
+- Alternatives considered: Keep the copy of the `mbx tui` layout. Add the host cores, load, and free disk to the header (needs a query to the remote host).
+- Rationale: User: "you copied the mbx dashboard 1to1, i think we could've made this a bit more sexy tbh". The user chose the elements from a mockup and agreed the 5-minute window on 2026-11-30.
+- Consequences/constraints: The dashboard keeps speed samples for 5 minutes (one each 250 ms, D-050). The crate count reads Cargo's `Compiling` lines.
+- Owning architecture section: [Command surface](architecture.md#command-surface)
