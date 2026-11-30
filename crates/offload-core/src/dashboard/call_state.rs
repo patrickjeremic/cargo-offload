@@ -214,6 +214,11 @@ pub enum Phase {
     /// The script and the pack go to the remote host, which then applies
     /// the pack and prepares the call.
     Upload(Transfer),
+    /// Plain mode: the remote host installs rustup, after a yes of the
+    /// user (D-012); also while the client asks.
+    Rustup,
+    /// Plain mode: the remote host installs the toolchain of the project.
+    Toolchain,
     /// Cargo runs on the remote host.
     Build,
     /// The remote target folder syncs into the local one.
@@ -232,6 +237,8 @@ impl Phase {
             Self::Snapshot => "snapshot",
             Self::DevShell => "dev shell",
             Self::Upload(_) => "upload",
+            Self::Rustup => "rustup",
+            Self::Toolchain => "toolchain",
             Self::Build => "build",
             Self::TargetSync(_) => "target sync",
             Self::Other { name, .. } => name,
@@ -243,7 +250,7 @@ impl Phase {
         match self {
             Self::Upload(transfer) | Self::TargetSync(transfer) => Some(transfer),
             Self::Other { transfer, .. } => transfer.as_ref(),
-            Self::Snapshot | Self::DevShell | Self::Build => None,
+            Self::Snapshot | Self::DevShell | Self::Rustup | Self::Toolchain | Self::Build => None,
         }
     }
 
@@ -252,7 +259,7 @@ impl Phase {
         match self {
             Self::Upload(transfer) | Self::TargetSync(transfer) => Some(transfer),
             Self::Other { transfer, .. } => transfer.as_mut(),
-            Self::Snapshot | Self::DevShell | Self::Build => None,
+            Self::Snapshot | Self::DevShell | Self::Rustup | Self::Toolchain | Self::Build => None,
         }
     }
 
@@ -262,7 +269,12 @@ impl Phase {
         match self {
             Self::Upload(_) => Some(Direction::Up),
             Self::TargetSync(_) => Some(Direction::Down),
-            Self::Snapshot | Self::DevShell | Self::Build | Self::Other { .. } => None,
+            Self::Snapshot
+            | Self::DevShell
+            | Self::Rustup
+            | Self::Toolchain
+            | Self::Build
+            | Self::Other { .. } => None,
         }
     }
 
@@ -271,6 +283,8 @@ impl Phase {
             "snapshot" => Self::Snapshot,
             "dev shell" => Self::DevShell,
             "upload" => Self::Upload(transfer.unwrap_or_default()),
+            "rustup" => Self::Rustup,
+            "toolchain" => Self::Toolchain,
             "build" => Self::Build,
             "target sync" => Self::TargetSync(transfer.unwrap_or_default()),
             other => Self::Other {

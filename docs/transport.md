@@ -41,7 +41,7 @@ The script runs these steps in this order:
 
 1. Exit trap: set the single `EXIT` trap for the cleanups of the steps.
 2. Lock: open the lock file on descriptor 9 and lock it.
-3. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host).
+3. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host). In plain mode, a guard finds rustup or answers `missing rustup`. See [Plain mode](environment.md#plain-mode).
 4. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
 5. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
 6. Path method: select how Cargo sees the local paths, by an attempt in a throwaway namespace. See [Same paths](target-sync.md#same-paths). Its standard output goes to `/dev/null`.
@@ -57,6 +57,7 @@ The script runs these steps in this order:
 - The script makes the workspace path absolute right after it creates the folder, with `ws=$(CDPATH= cd -- "$ws" && pwd -P)`. The lock file and the heartbeat file then stay the same files after the change to the work folder. The client can therefore pass the workspace relative to the home folder. On `hetzner` on 2026-11-27, a relative workspace without this rule stopped each call before `ready` with `heartbeats: No such file or directory`.
 - Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9. The dev shell build job also closes descriptor 9, so the workspace lock never waits for a build of another call.
 - The guards and the after-pack steps can write phase lines that start with `cargo-offload: ` to standard error. Standard output carries only the status line before `ready`.
+- The client reads two phase lines of standard error as phases of the dashboard: the lines of the rustup and of the toolchain installation of plain mode give the phases `rustup` and `toolchain` (D-042). Only a whole line that equals the fixed text counts, and only until the call reaches the phase `build` at `ready`; a later equal line is output of Cargo. The client reads no other text of the script or of Cargo for this.
 - The script builder owns the only `EXIT` trap. A step can carry a cleanup; the trap runs the cleanups of all steps in the reverse order of their steps, each once and with descriptor 9 closed, and then exits with the exit code of the script exit. The trap is set before the first step, so a cleanup checks the state that its step left. A failing cleanup does not stop the others. Subshells reset the trap, but not at once: bash catches the terminating signals while an `EXIT` trap is set, and a subshell keeps that handler from its fork until it resets it, so a signal in between runs the trap in the subshell. The script sends such signals right after the starts of the watcher and the watchdog when the command ends at once; a test on `hetzner` saw the cleanups run twice. The trap therefore runs the cleanups only in the script shell: `sh -c 'echo "$PPID"'`, started with `exec` from a command substitution, prints the process ID of the shell that runs the trap, and the cleanups run only when it is `$$`.
 - In Nix mode, the cleanup of the guard stops the dev shell build job and its running child and waits for them, when the script ends before the job ends, for example at the end of standard input during the pack read. No process of the call outlives the script. The wait in the after-pack step clears the job, so the cleanup then does nothing.
 - A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
@@ -292,7 +293,17 @@ The second call starts only after the first one ended; it needs the report of th
 
 Measured on `hetzner` on 2026-11-27, ping 13.5 ms: one call over the shared connection takes about 68 ms. A target sync without changes of a 37-unit project takes about 290 ms with the timestamp rule of [Timestamps](target-sync.md#timestamps).
 
-A repair (`stale tree`, `stale env`, or `stale times`) adds one call. It occurs after a wipe, on a new host, after a change of the dev shell, or once for a workspace from before the local file times.
+A repair (`stale tree`, `stale env`, `stale times`, or `missing rustup`) adds one call. It occurs after a wipe, on a new host, after a change of the dev shell, once for a workspace from before the local file times, or once in plain mode on a host without rustup.
+
+### The `missing rustup` repair
+
+In plain mode, the guard of the script answers `missing rustup` when the remote `PATH` has no `rustup` and the folder of the tool, `~/.cache/cargo-offload/rustup`, holds none either (see [Plain mode](environment.md#plain-mode)).
+
+1. The client asks on its standard error: `cargo-offload: <host> has no rustup. Install rustup into ~/.cache/cargo-offload/rustup on <host>? [y/N] `, and reads one line of standard input (D-012). Only `y` or `yes`, in any case, mean yes; an empty line and the end of input mean no.
+2. Without a terminal on standard input and standard error, the client asks nothing and stops with an error that tells the user to run the command once in a terminal and answer `y`, or to install rustup on the host. After a no, it stops with an error as well. Both exit with 1, and the host stays unchanged.
+3. After a yes, the client repeats the call once with the install step. That call reads the pack, then installs rustup under the lock `rustup/lock`, before `ready`. A second `missing rustup` is an error, as for each repair.
+
+The dashboard shows the phase `rustup` while the client asks.
 
 ## Limits
 
@@ -302,5 +313,4 @@ A repair (`stale tree`, `stale env`, or `stale times`) adds one call. It occurs 
 | `ServerAliveInterval`, `ServerAliveCountMax` | 15 s, 4 | D-028 |
 | Heartbeat interval, watchdog timeout | 15 s, 60 s | D-027 |
 | `ControlPersist` | 60 minutes | D-013 |
-
-Still open: the timeouts of the rustup download in plain mode. The slice that adds plain mode asks the user first.
+| Download of `rustup-init` (plain mode) | connect timeout 30 s, stop after 60 s without progress, no total limit, no retry | D-049 |

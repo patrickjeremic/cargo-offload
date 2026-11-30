@@ -11,20 +11,27 @@
 //!   values, and [`BOOTSTRAP_COMMAND`] starts it under any login shell.
 //! - [`SamePaths`] lets the remote Cargo see the local paths, and
 //!   [`OutsidePaths`] finds the path dependencies outside the worktree.
+//! - [`NixSteps`] and [`PlainSteps`] enter the environment of the project
+//!   on the remote host: its Nix dev shell, or rustup.
 //! - [`Status`] parses the status line of the remote script.
 //! - [`SshOptions`] gives the `ssh` arguments of each call kind, and
 //!   [`RSYNC_SHELL`] runs rsync over them.
 //! - [`TargetReport`] and [`copy_rules`] drive the target sync, and
 //!   [`BuildScriptEnv`] compares the environment that build scripts track.
+//! - [`run_program`] and [`ElfLayout`] find the program of
+//!   `cargo offload run` and the ELF interpreter that it needs.
 //! - [`dashboard`] holds the state that each call publishes for
 //!   `cargo offload tui`.
-//! - [`limits`] holds the agreed limits of the transport and the dashboard.
+//! - [`limits`] holds the agreed limits of the transport, the dashboard,
+//!   and the rustup download.
 
 pub mod dashboard;
 pub mod limits;
 mod nix;
 mod outside;
 mod paths;
+mod plain;
+mod program;
 mod sync;
 mod transport;
 mod workspace_key;
@@ -32,6 +39,11 @@ mod workspace_key;
 pub use nix::{DerivationPathError, NixSteps, StoreDerivation};
 pub use outside::{MetadataError, OutsideItems, OutsidePaths};
 pub use paths::{LocalPathError, LocalPathProblem, NamespaceRefusal, PathMethod, SamePaths};
+pub use plain::{
+    PhaseLines, PlainSteps, RUSTUP_PHASE_LINE, RustupDecision, RustupInstall, TOOLCHAIN_PHASE_LINE,
+    Terminal, ToolchainSource,
+};
+pub use program::{ElfLayout, FileRange, interpreter_path, is_stub_loader, run_program};
 pub use sync::{
     BuildScriptEnv, CallMarker, CallTime, CargoRoots, CargoRootsError, CargoTarget, CheckLane,
     CommitId, CommitIdError, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,

@@ -435,8 +435,9 @@ fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
 /// the nanoseconds too (rsync 3.1.3 or later on the receiving side).
 ///
 /// `--info=progress2` (rsync 3.1.0 or later on this machine) reports the
-/// bytes copied so far on standard output; they go to `on_progress`, and
-/// any other text of standard output reaches the local standard output.
+/// bytes copied so far on standard output; they go to `on_progress`, a
+/// progress drawing that cannot be read goes nowhere, and any other text
+/// of standard output reaches the local standard output.
 fn copy(
     transfer: TargetTransfer,
     target: &Path,
@@ -483,6 +484,7 @@ fn copy(
 
 /// Reads the standard output of rsync until its end: each progress record
 /// goes to `on_progress`, each other record to the local standard output.
+/// [`RsyncProgress`] drops the progress drawings that it cannot read.
 fn read_progress(stdout: ChildStdout, on_progress: &mut impl FnMut(u64)) -> io::Result<()> {
     let mut stdout = BufReader::new(stdout);
     let mut records = RsyncProgress::default();

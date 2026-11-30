@@ -3,19 +3,23 @@
 //! removed an object of the snapshot state.
 
 use std::{
+    io::{BufRead, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use offload_core::{
-    CallTime, CommitId, FileTimes, OutsideItems, OutsideTree, Repair, SamePaths, StoreDerivation,
+    CallTime, CommitId, FileTimes, OutsideItems, OutsideTree, Repair, RustupInstall, SamePaths,
     SyncPlan, TimeScope,
 };
 
-use super::{CargoCommand, CargoError, REMOTE_ROOT, RemoteHost};
-use crate::sync::{
-    outside::outside_items,
-    snapshot::{Repository, SnapshotError},
+use super::{CargoCommand, CargoError, REMOTE_ROOT, RemoteHost, dev_shell::CallEnv};
+use crate::{
+    plain::RustupPrompt,
+    sync::{
+        outside::outside_items,
+        snapshot::{Repository, SnapshotError},
+    },
 };
 
 /// A snapshot, the pack that carries it if the plan needs one, the local
@@ -41,15 +45,18 @@ pub(super) struct PreparedSync {
 
 impl CargoCommand {
     /// Runs the repair that the remote host answered, so the call can run
-    /// again: a full pack for `stale tree`, a copy of `drv` for
-    /// `stale env`, the times of all files for `stale times`.
+    /// again: a full pack for `stale tree`, a copy of the dev shell
+    /// derivation of `env` for `stale env`, the times of all files for
+    /// `stale times`, and the `[y/N]` prompt of `prompt` for `missing
+    /// rustup` (D-012), after which the calls install rustup.
     /// [`Repairs::record`] accepted `repair` before.
     pub(super) fn repair(
         &self,
         repair: Repair,
         remote: &impl RemoteHost,
-        drv: &StoreDerivation,
+        env: &mut CallEnv,
         sync: &mut PreparedSync,
+        prompt: &mut RustupPrompt<impl BufRead, impl Write>,
     ) -> Result<(), CargoError> {
         match repair {
             Repair::StaleTree => {
@@ -61,11 +68,14 @@ impl CargoCommand {
                 *sync = self.prepare_sync(TimeScope::All)?;
             }
             Repair::StaleEnv => {
+                let CallEnv::Nix(dev_shell) = env else {
+                    return Err(CargoError::UnexpectedRepair(repair));
+                };
                 eprintln!(
                     "cargo-offload: {} does not have this dev shell yet; sending its recipe",
                     self.host.as_str()
                 );
-                remote.copy_derivation(drv)?;
+                remote.copy_derivation(dev_shell.drv())?;
             }
             Repair::StaleTimes => {
                 eprintln!(
@@ -75,8 +85,11 @@ impl CargoCommand {
                 *sync = self.prepare_sync(TimeScope::All)?;
             }
             Repair::MissingRustup => {
-                debug_assert!(false, "Repairs::record rejects missing rustup");
-                unreachable!("Repairs::record rejects missing rustup");
+                let CallEnv::Plain { install, .. } = env else {
+                    return Err(CargoError::UnexpectedRepair(repair));
+                };
+                prompt.ask(&self.host)?;
+                *install = RustupInstall::Approved;
             }
         }
         Ok(())
@@ -180,6 +193,7 @@ pub(super) struct Repairs {
     stale_tree: bool,
     stale_env: bool,
     stale_times: bool,
+    missing_rustup: bool,
 }
 
 impl Repairs {
@@ -188,8 +202,7 @@ impl Repairs {
             Repair::StaleTree => &mut self.stale_tree,
             Repair::StaleEnv => &mut self.stale_env,
             Repair::StaleTimes => &mut self.stale_times,
-            // The Nix mode script has no rustup guard.
-            Repair::MissingRustup => return Err(CargoError::UnexpectedRepair(repair)),
+            Repair::MissingRustup => &mut self.missing_rustup,
         };
         if *done {
             return Err(CargoError::RepeatedRepair(repair));

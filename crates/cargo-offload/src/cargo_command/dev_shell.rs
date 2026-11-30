@@ -1,7 +1,9 @@
-//! The dev shell derivation of the calls, with the parallel check of D-021:
-//! the calls start with the last known derivation while the evaluation runs
-//! on its own thread, and no result counts before the evaluation confirmed
-//! the derivation of the call.
+//! The environment of the calls of a command (D-003). In Nix mode, the dev
+//! shell derivation with the parallel check of D-021: the calls start with
+//! the last known derivation while the evaluation runs on its own thread,
+//! and no result counts before the evaluation confirmed the derivation of
+//! the call. In plain mode, rustup on the remote host and the toolchain of
+//! the project.
 
 use std::{
     panic,
@@ -9,13 +11,91 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use offload_core::{StoreDerivation, WorktreeKey};
+use offload_core::{RustupInstall, StoreDerivation, ToolchainSource, WorktreeKey};
 
 use super::CargoError;
 use crate::{
-    nix::{Flake, NixCli, NixError, NixState, NixSystem},
+    nix::{Flake, NixCli, NixError, NixState, NixSystem, SystemQuery},
     runner::CallStop,
 };
+
+/// The environment of the project (D-003).
+#[derive(Debug)]
+pub(super) enum ProjectEnv {
+    /// The default dev shell of the flake.
+    Nix(Flake),
+    /// rustup, with the toolchain from `toolchain`.
+    Plain(ToolchainSource),
+}
+
+impl ProjectEnv {
+    pub(super) const fn system_query(&self) -> SystemQuery {
+        match self {
+            Self::Nix(_) => SystemQuery::Nix,
+            Self::Plain(_) => SystemQuery::Uname,
+        }
+    }
+}
+
+/// The environment of the calls of one command.
+pub(super) enum CallEnv {
+    /// The dev shell of the calls.
+    Nix(DevShell),
+    /// rustup. Nothing stops the calls. `install` tells what a call does
+    /// when the remote host has no rustup; it becomes `Approved` after a
+    /// yes of the user (D-012).
+    Plain {
+        toolchain: ToolchainSource,
+        install: RustupInstall,
+        stop: CallStop,
+    },
+}
+
+impl CallEnv {
+    /// Starts the environment of `env`; see [`DevShell::start`].
+    pub(super) fn start(
+        env: &ProjectEnv,
+        nix: &NixCli,
+        state: &NixState,
+        worktree: &WorktreeKey,
+        system: &NixSystem,
+    ) -> Result<Self, CargoError> {
+        match env {
+            ProjectEnv::Nix(flake) => {
+                DevShell::start(flake, nix, state, worktree, system).map(Self::Nix)
+            }
+            ProjectEnv::Plain(toolchain) => Ok(Self::Plain {
+                toolchain: *toolchain,
+                install: RustupInstall::Ask,
+                stop: CallStop::default(),
+            }),
+        }
+    }
+
+    pub(super) fn stop(&self) -> &CallStop {
+        match self {
+            Self::Nix(dev_shell) => dev_shell.stop(),
+            Self::Plain { stop, .. } => stop,
+        }
+    }
+
+    /// Confirms the environment of the call that ended; see
+    /// [`DevShell::settle`]. Plain mode has nothing to confirm.
+    pub(super) fn settle(
+        self,
+        state: &NixState,
+        worktree: &WorktreeKey,
+        system: &NixSystem,
+    ) -> Result<(Self, Settled), CargoError> {
+        match self {
+            Self::Nix(dev_shell) => {
+                let (dev_shell, settled) = dev_shell.settle(state, worktree, system)?;
+                Ok((Self::Nix(dev_shell), settled))
+            }
+            plain @ Self::Plain { .. } => Ok((plain, Settled::Same)),
+        }
+    }
+}
 
 /// The dev shell derivation of the calls (D-021).
 pub(super) enum DevShell {
@@ -37,8 +117,9 @@ pub(super) enum DevShell {
 pub(super) enum Settled {
     /// The calls used the derivation that the evaluation gave.
     Same,
-    /// The evaluation gave another derivation; the call must run again.
-    Changed,
+    /// The evaluation gave another derivation, which it holds; the call
+    /// must run again.
+    Changed(StoreDerivation),
 }
 
 impl DevShell {
@@ -108,9 +189,9 @@ impl DevShell {
         }
         state.remember(worktree, system, &evaluated)?;
         let restarted = Self::Confirmed {
-            drv: evaluated,
+            drv: evaluated.clone(),
             stop: Arc::new(CallStop::default()),
         };
-        Ok((restarted, Settled::Changed))
+        Ok((restarted, Settled::Changed(evaluated)))
     }
 }

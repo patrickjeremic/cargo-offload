@@ -31,10 +31,26 @@ fn the_stepper_marks_done_phases_and_highlights_the_current_one() {
     assert_eq!(style_of(&first, "◉ snapshot"), Step::Current.style());
     assert_eq!(plain(&stepper(&Phase::Build, 40)), "●─●─●─◉ build─○");
     let unknown = Phase::Other {
-        name: "rustup".to_owned(),
+        name: "fetch".to_owned(),
         transfer: None,
     };
-    assert_eq!(plain(&stepper(&unknown, 80)), "◉ rustup");
+    assert_eq!(plain(&stepper(&unknown, 80)), "◉ fetch");
+}
+
+#[test]
+fn the_stepper_shows_an_installation_of_plain_mode_while_it_runs() {
+    for (phase, name) in [(Phase::Rustup, "rustup"), (Phase::Toolchain, "toolchain")] {
+        let line = stepper(&phase, 100);
+        assert_eq!(
+            plain(&line),
+            format!(
+                "● snapshot ── ● dev shell ── ● upload ── ◉ {name} ── ○ build ── ○ target sync"
+            )
+        );
+        assert_eq!(style_of(&line, &format!("◉ {name}")), Step::Current.style());
+        assert_eq!(plain(&stepper(&phase, 30)), format!("●─●─●─◉ {name}─○─○"));
+    }
+    assert!(!plain(&stepper(&Phase::Build, 100)).contains("rustup"));
 }
 
 #[test]

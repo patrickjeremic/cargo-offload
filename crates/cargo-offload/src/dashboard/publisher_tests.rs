@@ -56,3 +56,30 @@ fn a_call_that_ends_without_finish_stays_running() {
     let call = CallState::parse(&text).expect("parse");
     assert_eq!((call.phase, call.finished), (Phase::Build, None));
 }
+
+/// The phase of the finished state after `steps`.
+fn last_phase(steps: impl FnOnce(&Publisher)) -> Phase {
+    let dir = TempDir::new().expect("temp dir");
+    let publisher = Publisher::in_dir(dir.path(), PROCESS, info());
+    steps(&publisher);
+    publisher.finish(0);
+    let text = fs::read_to_string(dir.path().join(PROCESS.file_name())).expect("state file");
+    CallState::parse(&text).expect("parse").phase
+}
+
+#[test]
+fn a_phase_line_of_the_script_counts_only_before_build() {
+    let installing = last_phase(|publisher| {
+        publisher.phase(Phase::Upload(Transfer::new(Some(10))));
+        publisher.script_phase(Phase::Rustup);
+        publisher.script_phase(Phase::Toolchain);
+    });
+    assert_eq!(installing, Phase::Toolchain);
+
+    let building = last_phase(|publisher| {
+        publisher.phase(Phase::Upload(Transfer::new(Some(10))));
+        publisher.phase(Phase::Build);
+        publisher.script_phase(Phase::Toolchain);
+    });
+    assert_eq!(building, Phase::Build);
+}
