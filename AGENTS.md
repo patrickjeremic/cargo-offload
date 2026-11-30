@@ -25,7 +25,9 @@ Check every commit of the cleanroom code with `dlint` (D-018).
 - Run `nix develop -c cargo test --doc --workspace` when a change touches a doc comment or a public API.
 - Run `nix develop -c cargo clippy -p offload-core -p cargo-offload --all-targets -- -D warnings -D clippy::all`. The old root package is exempt until the cutover, then the command becomes `--workspace`.
 - Run `nix develop -c cargo fmt -p offload-core -p cargo-offload --check`. The code uses the default rustfmt style.
-- Also run the tests and clippy remotely with the installed test binary (D-037): `PATH="$HOME/.local/share/cargo-offload-test/bin:$PATH" nix develop -c cargo offload --host hetzner nextest run --workspace`, and the same with the clippy command. The local results stay the authority. Report any difference between local and remote results as a defect of the tool.
+- During development, build, test, and lint through the installed `cargo offload` in `~/.cargo/bin`, so that the laptop stays free (D-037): `nix develop -c cargo offload --host hetzner nextest run --workspace`, and the same with `build`, `check`, `clippy`, and `test --doc`. Use a local build only when the tool itself fails, and report that failure.
+- At the commit gate of each slice, run the local checks above once. They stay the authority until the local continuation of the target sync has agreed with the remote results for some slices. Report any difference between local and remote results as a defect of the tool.
+- The installed binary always comes from a commit, never from a dirty work tree: `cd /tmp && nix develop <worktree> -c cargo install --locked --force --git file://<main checkout> --rev <commit> cargo-offload`. The main agent reinstalls it after each commit that changes the behavior of the tool.
 
 ## Repo Facts
 

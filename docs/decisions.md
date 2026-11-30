@@ -229,7 +229,9 @@ This file records the decisions of the user, with the reason and the history of 
 - Decision: The tests and clippy of this project also run through the installed test binary, `cargo offload --host hetzner`, inside the dev shell. The local checks stay the authority until the local continuation of the target sync has agreed with them for some slices. A difference between the two results is a defect of the tool and goes to the user.
 - Alternatives considered: Local checks only.
 - Rationale: User: "can we install cargo offload already so we can use it to build cargo offload?" A run on 2026-11-30 passed 127 of 127 tests remotely (409 s with a new dev shell, 1 s on a repeat) and clippy in 3 s.
-- Consequences/constraints: Every slice exercises the tool on real work: uncommitted changes, the Nix dev shell, and mbx. The test binary must be reinstalled after a change that the remote checks depend on.
+- Consequences/constraints: Every slice exercises the tool on real work: uncommitted changes, the Nix dev shell, and mbx. The tool is installed for the whole system in `~/.cargo/bin` from a commit, and the main agent reinstalls it after each commit that changes its behavior.
+- Amendment (2026-11-30, user): Install it system-wide with `cargo install`, so that every project can use it: "i meant more like installing it via cargo install so everything on my system can use it already".
+- Amendment (2026-11-30, user): The remote build is the primary way to build, test, and lint during development; the local checks run once at the commit gate of each slice. User: "i want you to also use cargo offload to work on cargo offload now."
 - Owning architecture section: [AGENTS.md, Verification](../AGENTS.md#verification)
 
 **D-018 - Check every commit with dlint**
