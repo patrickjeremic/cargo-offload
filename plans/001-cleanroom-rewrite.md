@@ -89,7 +89,7 @@ Target workflow: agent-orchestration
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout. The snapshot takes the raw file content with no git attributes applied, so no clean filter (for example git-crypt) and no line-ending conversion changes what the remote host builds.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
-  Depends on: Slice 10e
+  Depends on: Slice 12b
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
 - [x] Slice 6 (Track B): Nix mode
@@ -101,9 +101,9 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 7 (Track D): Plain mode with the rustup prompt
   Goal: Run Cargo through rustup when the project has no flake.
-  Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`; the download of `rustup-init` has a connect timeout of 30 s, stops after 60 s without progress, and has no total limit (D-049). Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively.
+  Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`; the download of `rustup-init` has a connect timeout of 30 s, stops after 60 s without progress, and has no total limit (D-049). Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup installation publishes its phase to the dashboard (D-042).
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
-  Depends on: Slice 10e
+  Depends on: Slice 12b
   Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
 - [x] Slice 8: End-to-end Cargo command (join gate)
@@ -157,7 +157,7 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 11: Shared target content across worktrees
   Goal: A second worktree of the same repository downloads only the target content that no local worktree has (D-019).
-  Acceptance: The remote script lists the target files to sync with their size and content hash, from a hash cache keyed by inode, size, and file time. The client keeps a local index of the files that earlier syncs wrote into each worktree, with their hashes. Files with a known hash are copied locally from a sibling worktree after a size and time check, with a reflink where the filesystem supports it and never with a hard link. rsync transfers only the remaining files, with delta and compression. Parallel syncs of different worktrees do not corrupt the index.
+  Acceptance: The remote script lists the target files to sync with their size and content hash, from a hash cache keyed by inode, size, and file time. The client keeps a local index of the files that earlier syncs wrote into each worktree, with their hashes. Files with a known hash are copied locally from a sibling worktree after a size and time check, with a reflink where the filesystem supports it and never with a hard link. rsync transfers only the remaining files, with delta and compression. Parallel syncs of different worktrees do not corrupt the index. The local copy publishes its phase and bytes to the dashboard (D-042).
   Verification: A manual run against `hetzner` with two local worktrees: the first sync of the second worktree transfers only the differing files, and local Cargo is `Fresh` in both worktrees. Core tests for the manifest parsing and the copy decision.
   Depends on: Slice 5, Slice 7
   Parallel: no - join gate of Track C and Track D; extends the target sync.
@@ -171,16 +171,16 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 12b: Dashboard (`cargo offload tui`)
   Goal: A full-screen terminal view of all running calls of this machine (D-042).
-  Acceptance: Every call publishes its state to a file in `$XDG_RUNTIME_DIR/cargo-offload/`, at most every 250 ms (D-050): project, host, command, phase (snapshot, dev shell, upload, build, target sync), bytes and speed of the source upload and of the target sync, and its last 1000 lines of Cargo output. At the end, the call marks its file as finished with its exit code; the dashboard shows a finished call for 10 minutes and then removes its file, and it removes the files of dead processes. `cargo offload tui` redraws every 250 ms, lists the running and recently finished calls with their state, progress bars, and speeds, shows a summary line with the total upload and download speed of all calls, and shows the Cargo output of the selected call. The layout and the keys follow `mbx tui`, so that both tools feel the same; study it before the design. `cargo offload tui` with no terminal prints one line and exits non-zero. The plain output, exit codes, and Ctrl-C of each call are unchanged. `tui` is a reserved name like `gc`, `doctor`, and `skill`. The README describes the dashboard.
+  Acceptance: Every call publishes its state to a file in `$XDG_RUNTIME_DIR/cargo-offload/`, at most every 250 ms (D-050): project, host, command, phase (snapshot, dev shell, upload, build, target sync), bytes and speed of the source upload and of the target sync, and its last 1000 lines of Cargo output. At the end, the call marks its file as finished with its exit code; the dashboard shows a finished call for 10 minutes and then removes its file, and it removes the files of dead processes. `cargo offload tui` redraws every 250 ms, lists the running and recently finished calls with their state, progress bars, and speeds, shows a summary line with the total upload and download speed of all calls, and shows the Cargo output of the selected call. The layout and the keys follow `mbx tui`, so that both tools feel the same; study it before the design. `cargo offload tui` with no terminal prints one line and exits non-zero. The plain output, exit codes, and Ctrl-C of each call are unchanged. `tui` is a reserved name like `gc`, `doctor`, and `skill`. `docs/architecture.md` describes the dashboard; the README describes it at the cutover. The phase list is open for the phases that later slices add.
   Verification: Unit tests of the published state and of the view state from a recorded event sequence (no terminal). A test that two calls publish two files and that a dead call's file is ignored. A manual run with two parallel calls against the test host, with a capture shown to the user before the commit.
-  Depends on: Slice 12
+  Depends on: Slice 10e
   Parallel: no - touches the output path of every command.
 
 - [ ] Slice 13: Cutover
   Goal: Replace the old tool.
   Acceptance: The old root package and `src/` are removed. The root `Cargo.toml` is a virtual workspace. The flake package builds `cargo-offload` and wraps it with `git`, `rsync`, and `openssh`. The README describes the new tool, its remote requirements, and its commands.
   Verification: `nix build`; `nix develop -c cargo nextest run --workspace`.
-  Depends on: Slice 12b
+  Depends on: Slice 12
   Parallel: no - removes the old code.
 
 - [ ] Slice 14: Closeout and cleanup

@@ -267,6 +267,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: The `--tui` switch for one call (D-041). The dashboard and the switch together.
 - Rationale: The user proposed "a 'cargo offload tui' command that shows a tui for the entire system … Showing all builds in flight" and chose it as the only view. Agents keep their plain output, and the user sees the builds of all agents in one place.
 - Consequences/constraints: Version 1 shows the calls of this machine only; a view of all calls on a remote host is a follow-up. The refresh rate, the number of output lines that a call keeps, and the time that a finished call stays visible are limits that need the user's agreement.
+- Amendment (2026-11-30, user): The dashboard comes right after the mbx check lane slice, before submodules and plain mode, so that the user sees it earlier. The later slices that add phases (the rustup installation, the local copy from sibling worktrees) publish them to the dashboard. User: "can we maybe move the tui slice a bit forward? I'd love to see this a bit earlier?"
 - Owning architecture section: [Command surface](architecture.md#command-surface)
 
 **D-043 - The remote host works in the local file times**
