@@ -310,7 +310,7 @@ fn fake(bin: &Path, name: &str, body: &str) {
 
 fn finished_code(outcome: RunOutcome) -> Option<i32> {
     match outcome {
-        RunOutcome::Finished(status) => status.code(),
+        RunOutcome::Finished { exit, paths: None } => exit.code(),
         other => panic!("unexpected outcome {other:?}"),
     }
 }

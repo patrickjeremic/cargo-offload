@@ -21,7 +21,8 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, RemoteScript, Repair, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord,
+    BOOTSTRAP_COMMAND, RemoteScript, Repair, ScriptBuilder, ScriptCleanup, ScriptCommand,
+    ScriptStep, ShellWord,
 };
 use tempfile::TempDir;
 
@@ -552,4 +553,63 @@ fn closing_stdin_stops_a_prefixed_command() {
         .watchdog_tick(ticks.command())
         .build();
     assert_closing_stdin_stops(&script, "from prefix\n");
+}
+
+/// How a script with three cleanups ends.
+enum End {
+    /// The command runs and exits with 7.
+    Command,
+    /// The second guard answers a repair before the pack read.
+    Repair,
+    /// The after-pack step fails with exit code 5.
+    FailedStep,
+}
+
+/// The single `EXIT` trap runs every cleanup once, the last one first, at
+/// every end of the script, also after a cleanup that fails, and the script
+/// keeps its exit code. The watcher and the watchdog subshells do not run
+/// the cleanups.
+#[test]
+fn the_exit_trap_runs_every_cleanup_once_in_reverse_order() {
+    for end in [End::Command, End::Repair, End::FailedStep] {
+        let fixture = Fixture::new();
+        let ticks = fixture.ticks("ticks");
+        let log = fixture.root.join("log");
+        let cleanup = |entry: &str| ScriptCleanup::command(log_entry(&log, entry));
+        let second_guard = match end {
+            End::Repair => ScriptStep::repair(Repair::StaleTree),
+            End::Command | End::FailedStep => ScriptStep::command(log_entry(&log, "guard 2")),
+        };
+        let after_pack = match end {
+            End::FailedStep => ScriptStep::command(sh("exit 5", &[])),
+            End::Command | End::Repair => ScriptStep::command(log_entry(&log, "after")),
+        };
+        let script = fixture
+            .builder(sh(r#"echo command >>"$1"; exit 7"#, &[log.as_path()]))
+            .guard(ScriptStep::command(log_entry(&log, "guard 1")).with_cleanup(cleanup("clean 1")))
+            .guard(second_guard.with_cleanup(ScriptCleanup::command(sh("exit 3", &[]))))
+            .after_pack(after_pack.with_cleanup(cleanup("clean 3")))
+            .watchdog_tick(ticks.command())
+            .build();
+
+        let (output, status) = Call::start(&script).finish();
+        let log = fs::read_to_string(&log).expect("read log");
+        let (expected_output, expected_log, code) = match end {
+            End::Command => (
+                "cargo-offload ready\n",
+                "guard 1\nguard 2\nafter\ncommand\nclean 3\nclean 1\n",
+                7,
+            ),
+            End::Repair => (
+                "cargo-offload stale tree\n",
+                "guard 1\nclean 3\nclean 1\n",
+                0,
+            ),
+            End::FailedStep => ("", "guard 1\nguard 2\nclean 3\nclean 1\n", 5),
+        };
+        assert_eq!(
+            (output.as_str(), log.as_str(), status.code()),
+            (expected_output, expected_log, Some(code))
+        );
+    }
 }

@@ -222,6 +222,16 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: `skill` is a reserved name like `gc` and `doctor`. The text describes the finished behavior, so it comes with the `gc` and `doctor` slice, and the closeout checks it against the final behavior.
 - Owning architecture section: [Command surface](architecture.md#command-surface)
 
+**D-038 - The namespace covers a folder with an overlay and moves TMPDIR to disk**
+- Status: Accepted
+- Decision: To create the missing folders of a local path, the namespace covers the deepest existing folder with an overlay: the real folder is the lower layer, and an upper layer in a tmpfs holds the new folders. Submounts of that folder and the remote home, when it lies inside, are bound back, so writes there reach the real disk. Inside the namespace, `TMPDIR` points to `~/.cache/cargo-offload/tmp/<worktree key>` on the remote disk. Without overlay support in user namespaces, the path method falls back with the reason `mount`.
+- Alternatives considered: A tmpfs cover with one bind mount for each entry of the folder. A limit on the number of entries.
+- Rationale: On `hetzner` on 2026-11-30, the bind-back of `/tmp` (128,187 entries) exceeded the mount limit of the kernel (`fs.mount-max = 100000`): the call fell back after minutes, and a probe ran over 3 minutes at full CPU. An overlay needs one mount for each cover. The user chose the overlay with `TMPDIR` on disk.
+- Consequences/constraints: Writes to other existing entries of a covered folder stay in memory inside the namespace; `TMPDIR` keeps the temporary files of builds and tests out of memory. The host needs Linux 5.11 or later. The real filesystem never changes at the mirrored paths.
+- Amendment (2026-11-30, user): When the covered folder is the remote home itself (same user name and home path on both machines, project folder missing), each existing entry of the home is bound back into the overlay, so writes into existing home folders such as `~/.cache/mbx` reach the disk. Alternatives were to skip the namespace in this case or to bind back only `~/.cache`. The new root stays a tmpfs with the top-level entries of `/` bound back, not an overlay of `/`.
+- Amendment (2026-11-30, agent, from the intent of the user): `TMPDIR` is a folder for each call from `mktemp -d /var/tmp/cargo-offload.XXXXXXXX`, removed by the exit trap, instead of `~/.cache/cargo-offload/tmp/<worktree key>`. Unix socket paths are limited to 108 bytes, and mbx puts a socket below `TMPDIR`: the old path gave about 145 bytes and broke every mbx build. On `hetzner`, `/var/tmp` is ext4 on disk (`/tmp` is a tmpfs), and the socket path is 84 bytes. The intent of the decision, temporary files on disk and not in memory, stays.
+- Owning architecture section: [Same paths](target-sync.md#same-paths)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**

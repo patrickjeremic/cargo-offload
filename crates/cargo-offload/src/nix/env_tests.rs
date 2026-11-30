@@ -216,17 +216,3 @@ fn copy_derivation_uses_the_shared_connection_without_the_host_separator() {
     );
     assert!(log.ends_with(&format!("opts={expected_opts}\n")), "{log}");
 }
-
-#[test]
-fn host_file_names_hold_no_path_syntax() {
-    for (host, name) in [
-        ("hetzner", "hetzner"),
-        ("user@build.example", "user@build.example"),
-        ("..", "%2E."),
-        (".hidden", "%2Ehidden"),
-        ("ssh://a:22/x", "ssh%3A%2F%2Fa%3A22%2Fx"),
-        ("50%", "50%25"),
-    ] {
-        assert_eq!(host_file_name(host), name, "{host}");
-    }
-}

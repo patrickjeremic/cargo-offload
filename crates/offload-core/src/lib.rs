@@ -9,12 +9,14 @@
 //!   repository and of a worktree.
 //! - [`RemoteScript`] generates the remote script from [`ScriptStep`]
 //!   values, and [`BOOTSTRAP_COMMAND`] starts it under any login shell.
+//! - [`SamePaths`] lets the remote Cargo see the local paths.
 //! - [`Status`] parses the status line of the remote script.
 //! - [`SshOptions`] gives the `ssh` arguments of each call kind.
 //! - [`limits`] holds the agreed time limits of the transport.
 
 pub mod limits;
 mod nix;
+mod paths;
 mod remote_script;
 mod shell_word;
 mod ssh_options;
@@ -23,8 +25,10 @@ mod sync;
 mod workspace_key;
 
 pub use nix::{DerivationPathError, NixSteps, StoreDerivation};
+pub use paths::{LocalPathError, LocalPathProblem, NamespaceRefusal, PathMethod, SamePaths};
 pub use remote_script::{
-    BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCommand, ScriptStep, TerminalStyle,
+    BOOTSTRAP_COMMAND, RemoteScript, ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep,
+    TerminalStyle,
 };
 pub use shell_word::{QuoteError, ShellWord};
 pub use ssh_options::{ControlDir, ControlDirError, ControlDirProblem, SshCall, SshOptions};

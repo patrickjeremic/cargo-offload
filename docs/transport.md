@@ -36,23 +36,26 @@ Each remote call runs one generated POSIX `sh` script (D-005).
 
 The script runs these steps in this order:
 
-1. Lock: open the lock file on descriptor 9 and lock it.
-2. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host).
-3. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
-4. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
-5. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
-6. `ready`: reset the heartbeat count and print the status line `cargo-offload ready`.
-7. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list.
-8. Watcher: stop the call at end of standard input.
-9. Watchdog: stop the call when the heartbeat stops (D-027).
+1. Exit trap: set the single `EXIT` trap for the cleanups of the steps.
+2. Lock: open the lock file on descriptor 9 and lock it.
+3. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host).
+4. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
+5. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
+6. Path method: select how Cargo sees the local paths, by an attempt in a throwaway namespace. See [Same paths](target-sync.md#same-paths). Its standard output goes to `/dev/null`.
+7. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
+8. `ready`: reset the heartbeat count and print the status line `ready` with the path method.
+9. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method.
+10. Watcher: stop the call at end of standard input.
+11. Watchdog: stop the call when the heartbeat stops (D-027).
 
-- The guards and the after-pack steps run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
+- The guards, the after-pack steps, and the path method selection run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
 - The script makes the workspace path absolute right after it creates the folder, with `ws=$(CDPATH= cd -- "$ws" && pwd -P)`. The lock file and the heartbeat file then stay the same files after the change to the work folder. The client can therefore pass the workspace relative to the home folder. On `hetzner` on 2026-11-27, a relative workspace without this rule stopped each call before `ready` with `heartbeats: No such file or directory`.
 - Each step and each child runs with descriptor 9 closed (`9>&-`). Only the script itself and the lock tool keep descriptor 9. The dev shell build job also closes descriptor 9, so the workspace lock never waits for a build of another call.
 - The guards and the after-pack steps can write phase lines that start with `cargo-offload: ` to standard error. Standard output carries only the status line before `ready`.
-- When the script ends before the dev shell build job ends, for example at the end of standard input during the pack read, an `EXIT` trap stops the job and its running child and waits for them. No process of the call outlives the script. The wait in the after-pack step removes the trap.
+- The script builder owns the only `EXIT` trap. A step can carry a cleanup; the trap runs the cleanups of all steps in the reverse order of their steps, each once and with descriptor 9 closed, and then exits with the exit code of the script exit. The trap is set before the first step, so a cleanup checks the state that its step left. A failing cleanup does not stop the others. Subshells reset the trap, so the watcher, the watchdog, and background jobs never run it.
+- In Nix mode, the cleanup of the guard stops the dev shell build job and its running child and waits for them, when the script ends before the job ends, for example at the end of standard input during the pack read. No process of the call outlives the script. The wait in the after-pack step clears the job, so the cleanup then does nothing.
 - A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
-- The watcher and the watchdog stop the prefix and the command together.
+- The watcher and the watchdog stop the prefix and the command together, also in the mount namespace.
 
 ### Bootstrap
 
@@ -131,10 +134,15 @@ The first line of standard output is a status line from the script:
 
 | Line | Meaning | Client action |
 |---|---|---|
-| `cargo-offload ready` | All assumptions held | Pass the rest of the output through |
+| `cargo-offload ready namespace` | All assumptions held; Cargo sees both local paths | Pass the rest of the output through |
+| `cargo-offload ready direct <reason>` | All assumptions held; Cargo uses the local `CARGO_HOME` path, the work tree keeps its remote path | Pass the rest of the output through, then warn once for the host |
+| `cargo-offload ready none <reason>` | All assumptions held; Cargo sees no local path | Pass the rest of the output through, then warn once for the host |
+| `cargo-offload ready` | All assumptions held; the script mirrors no path | Pass the rest of the output through |
 | `cargo-offload stale tree` | The confirmed snapshot is missing | Send a full pack, repeat once |
 | `cargo-offload missing rustup` | Plain mode and no `rustup` on the remote host | Ask `[y/N]` (D-012). On yes, repeat once with the install step |
 | `cargo-offload stale env` | The dev shell derivation is missing | Print one line that names the host, `nix copy --derivation`, repeat once |
+
+`<reason>` is the word of the failed namespace step from [Same paths](target-sync.md#same-paths). The plain `ready` line stays valid for scripts without the same paths; the script of a Cargo command always reports a method, and the client treats a plain `ready` there as a protocol error. The client parses the line into typed values and never parses Cargo's output.
 
 After `ready`, the exit code of the SSH call is the exit code of Cargo. Cargo test failures therefore return 101, as with local Cargo.
 

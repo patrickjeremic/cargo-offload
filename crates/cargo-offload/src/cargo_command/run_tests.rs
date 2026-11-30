@@ -249,6 +249,9 @@ exit "$(cat '{ctl}'/exit)"
                  PATH=${{PATH#*:}} exec flock \"$@\"\n"
             ),
         );
+        // Refuses user namespaces, so the tests do not depend on the test
+        // host; the direct method then gives Cargo the local CARGO_HOME.
+        executable(&rbin.join("unshare"), "exit 1\n");
         executable(
             &self.path("lnix"),
             &format!(
@@ -272,7 +275,21 @@ fi
 
     fn command_os(&self, dir: &Path, args: &[OsString]) -> Result<CargoCommand, CargoError> {
         let repository = Repository::discover_with(dir, isolated_git).expect("discover");
-        CargoCommand::new(repository, dir, &host(), CLIENT, args, TerminalStyle::Plain)
+        CargoCommand::new(
+            repository,
+            dir,
+            &self.cargo_home(),
+            &host(),
+            CLIENT,
+            args,
+            TerminalStyle::Plain,
+        )
+    }
+
+    /// The local `CARGO_HOME`. The remote user can create it, so the
+    /// direct method applies.
+    fn cargo_home(&self) -> PathBuf {
+        self.path("local-cargo")
     }
 
     /// One `cargo offload <args>` in `dir`: the exit code and the output.
@@ -280,7 +297,14 @@ fi
         let command = self.command(dir, args).expect("command");
         let nix = NixCli::with_program(self.path("lnix").into_os_string());
         let mut output = Vec::new();
-        let result = command.run(self, &nix, &self.state(), &system(), &mut output);
+        let result = command.run(
+            self,
+            &nix,
+            &self.state(),
+            &PathMethods::new(&self.path("state")),
+            &system(),
+            &mut output,
+        );
         (result, String::from_utf8(output).expect("UTF-8 output"))
     }
 
@@ -430,6 +454,13 @@ fn calls_run_in_the_relative_folder_and_pass_the_exit_code_through() {
         Some(drv(DRV_A))
     );
     assert_eq!(fixture.confirmed().len(), 1);
+    // The fake unshare refuses the namespace; the direct method creates
+    // the local CARGO_HOME, and the client records the method of the host.
+    assert!(fixture.cargo_home().is_dir());
+    assert_eq!(
+        fs::read_to_string(fixture.path("state/path-method/test-host")).expect("path method"),
+        "direct userns\n"
+    );
 
     println!("step: second call after a one-line edit, Cargo fails");
     write(

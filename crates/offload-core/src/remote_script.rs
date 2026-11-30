@@ -8,7 +8,7 @@
 use std::num::NonZeroU16;
 
 use crate::{
-    ShellWord,
+    SamePaths, ShellWord,
     limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
     status::{Repair, Status},
 };
@@ -65,7 +65,7 @@ impl ScriptCommand {
         self
     }
 
-    fn push_to(&self, text: &mut String) {
+    pub(crate) fn push_to(&self, text: &mut String) {
         debug_assert!(!self.0.is_empty(), "new() always sets the program");
         for (index, word) in self.0.iter().enumerate() {
             if index > 0 {
@@ -101,7 +101,10 @@ impl ScriptCommand {
 /// # Ok::<(), offload_core::QuoteError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptStep(String);
+pub struct ScriptStep {
+    text: String,
+    cleanup: Option<ScriptCleanup>,
+}
 
 impl ScriptStep {
     /// Runs `command`.
@@ -124,6 +127,15 @@ impl ScriptStep {
         Self::trusted(text)
     }
 
+    /// Registers `cleanup` for the exit of the script, when the builder
+    /// adds this step. See [`ScriptCleanup`].
+    #[must_use]
+    pub fn with_cleanup(mut self, cleanup: ScriptCleanup) -> Self {
+        debug_assert!(self.cleanup.is_none(), "a step has one cleanup");
+        self.cleanup = Some(cleanup);
+        self
+    }
+
     /// A step from `text` of this crate. The caller makes sure that `text`
     /// holds only fixed text and [`ShellWord`] values, and that it is
     /// complete `sh` commands, each line with its newline.
@@ -132,6 +144,63 @@ impl ScriptStep {
             text.ends_with('\n') && !text.trim().is_empty(),
             "the builder puts each step into a brace group, which needs a command and a \
              closing newline"
+        );
+        Self {
+            text,
+            cleanup: None,
+        }
+    }
+}
+
+/// A cleanup at the exit of the script, for example the stop of a
+/// background job that a step started. The script has one `EXIT` trap,
+/// which the builder owns; it runs the cleanups of all steps in the
+/// reverse order of their steps in the script, each once, and then exits
+/// with the exit code that the script exit had.
+///
+/// The trap is set before the first step, so a cleanup also runs when its
+/// step did not run or ran only in part. It must therefore check the state
+/// that its step leaves, with `${name:-}` for a variable that its step
+/// sets (`set -u`). A failing command of a cleanup does not stop the other
+/// cleanups.
+///
+/// ```
+/// use offload_core::{
+///     QuoteError, RemoteScript, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord,
+/// };
+///
+/// let echo = |text| -> Result<ScriptCommand, QuoteError> {
+///     Ok(ScriptCommand::new(ShellWord::quote("echo")?).arg(ShellWord::quote(text)?))
+/// };
+/// let script = RemoteScript::builder(
+///     ShellWord::quote("ws")?,
+///     ShellWord::quote("ws/src")?,
+///     ScriptCommand::new(ShellWord::quote("cargo")?),
+/// )
+/// .guard(ScriptStep::command(echo("start")?).with_cleanup(ScriptCleanup::command(echo("stop")?)))
+/// .build();
+/// assert!(script.as_str().contains("'echo' 'stop'"));
+/// # Ok::<(), QuoteError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptCleanup(String);
+
+impl ScriptCleanup {
+    /// Runs `command`.
+    #[must_use]
+    pub fn command(command: ScriptCommand) -> Self {
+        let mut text = String::new();
+        command.push_to(&mut text);
+        text.push('\n');
+        Self::trusted(text)
+    }
+
+    /// A cleanup from `text` of this crate, under the conditions of
+    /// [`ScriptStep::trusted`].
+    pub(crate) fn trusted(text: String) -> Self {
+        debug_assert!(
+            text.ends_with('\n') && !text.trim().is_empty(),
+            "the trap puts each cleanup into a brace group"
         );
         Self(text)
     }
@@ -190,7 +259,7 @@ fn push_line(text: &mut String, parts: &[&str]) {
 }
 
 fn push_status_line(text: &mut String, status: Status) {
-    let line = ShellWord::quote(status.line()).expect("status lines hold no NUL byte");
+    let line = ShellWord::quote(&status.to_string()).expect("status lines hold no NUL byte");
     push_line(text, &["printf '%s\\n' ", line.as_str()]);
 }
 
@@ -199,9 +268,48 @@ fn push_status_line(text: &mut String, status: Status) {
 fn push_steps(text: &mut String, steps: &[ScriptStep], redirects: &str) {
     for step in steps {
         text.push_str("{\n");
-        text.push_str(&step.0);
+        text.push_str(&step.text);
         push_line(text, &["}", redirects]);
     }
+}
+
+/// The words of the command: `prefix`, then `env <assignment>` when
+/// `env` is given, then `command`.
+pub(crate) fn push_command_line(
+    text: &mut String,
+    prefix: Option<&ScriptCommand>,
+    env: Option<&ShellWord>,
+    command: &ScriptCommand,
+) {
+    if let Some(prefix) = prefix {
+        prefix.push_to(text);
+        text.push(' ');
+    }
+    if let Some(assignment) = env {
+        text.push_str("'env' ");
+        text.push_str(assignment.as_str());
+        text.push(' ');
+    }
+    command.push_to(text);
+}
+
+/// The single `EXIT` trap: a function that runs `cleanups` in reverse
+/// order, each in a brace group with descriptor 9 closed whose failure is
+/// ignored, and a trap that keeps the exit code of the script exit. `exit`
+/// inside an `EXIT` trap ends the shell at once (POSIX), so the trap runs
+/// once. Subshells reset the trap, so the watcher, the watchdog, and the
+/// background jobs of steps do not run it.
+fn push_exit_trap(text: &mut String, cleanups: &[&ScriptCleanup]) {
+    if cleanups.is_empty() {
+        return;
+    }
+    text.push_str("exit_cleanup() {\n");
+    for cleanup in cleanups.iter().rev() {
+        text.push_str("  {\n");
+        text.push_str(&cleanup.0);
+        text.push_str("  } 9>&- || :\n");
+    }
+    text.push_str("}\ntrap 'exit_rc=$?; exit_cleanup; exit \"$exit_rc\"' EXIT\n");
 }
 
 /// Locks descriptor `fd` with the first tool the host has
@@ -297,10 +405,12 @@ w=$!
 
 /// Builds the remote script of one call.
 ///
-/// The script locks the workspace, runs the guards, reads the pack, runs the
-/// after-pack steps, prints the status line `ready`, and runs the command as
-/// an asynchronous list. A watcher stops the call at end of standard input,
-/// and a watchdog stops it after
+/// The script sets its single `EXIT` trap for the cleanups of its steps
+/// (see [`ScriptCleanup`]), locks the workspace, runs the guards, reads the
+/// pack, runs the after-pack steps, selects the path method when it has
+/// [same paths](Self::same_paths), prints the status line `ready`, and runs
+/// the command as an asynchronous list. A watcher stops the call at end of
+/// standard input, and a watchdog stops it after
 /// [`WATCHDOG_QUIET_TICKS`](crate::limits::WATCHDOG_QUIET_TICKS) ticks
 /// without a heartbeat line (D-027). The script exits with the exit code of
 /// the command.
@@ -328,6 +438,7 @@ pub struct ScriptBuilder {
     guards: Vec<ScriptStep>,
     after_pack: Vec<ScriptStep>,
     command_prefix: Option<ScriptCommand>,
+    same_paths: Option<SamePaths>,
     terminal: TerminalStyle,
     watchdog_tick: ScriptCommand,
 }
@@ -369,6 +480,14 @@ impl ScriptBuilder {
         self
     }
 
+    /// Lets the command see the local paths of `paths`: the script selects
+    /// the path method after the after-pack steps, reports it in the
+    /// status line `ready`, and starts the command in it.
+    pub fn same_paths(mut self, paths: SamePaths) -> Self {
+        self.same_paths = Some(paths);
+        self
+    }
+
     /// Sets the terminal environment of the command.
     pub const fn terminal(mut self, terminal: TerminalStyle) -> Self {
         self.terminal = terminal;
@@ -385,6 +504,17 @@ impl ScriptBuilder {
     /// Generates the script text.
     pub fn build(self) -> RemoteScript {
         let mut text = String::from("set -eu\n");
+        // The path method selection runs after the after-pack steps, so its
+        // cleanup comes last and runs first.
+        let paths_cleanup = self.same_paths.as_ref().and_then(SamePaths::cleanup);
+        let cleanups: Vec<&ScriptCleanup> = self
+            .guards
+            .iter()
+            .chain(&self.after_pack)
+            .filter_map(|step| step.cleanup.as_ref())
+            .chain(paths_cleanup.as_ref())
+            .collect();
+        push_exit_trap(&mut text, &cleanups);
 
         // Lock the workspace; every later child closes descriptor 9. The
         // steps run in brace groups with descriptor 9 closed, so their
@@ -409,6 +539,9 @@ impl ScriptBuilder {
             text.push_str(" >/dev/null 9>&-\n");
         }
         push_steps(&mut text, &self.after_pack, " >/dev/null 9>&-");
+        if let Some(paths) = &self.same_paths {
+            paths.push_selection(&mut text);
+        }
         push_line(&mut text, &["cd -- ", self.work_dir.as_str()]);
         self.terminal.push_exports(&mut text);
 
@@ -419,18 +552,30 @@ impl ScriptBuilder {
             &["hb=\"$ws/", RemoteScript::HEARTBEAT_FILE, "\""],
         );
         text.push_str(": >\"$hb\"\n");
-        push_status_line(&mut text, Status::Ready);
+        match &self.same_paths {
+            Some(paths) => paths.push_status(&mut text),
+            None => push_status_line(&mut text, Status::Ready(None)),
+        }
 
         // Run the command with its watcher and watchdog, and exit with its
         // exit code. The script waits for the watchdog, which waits for its
         // tick, so no process outlives the call.
         text.push_str("exec 3<&0\n");
-        if let Some(prefix) = &self.command_prefix {
-            prefix.push_to(&mut text);
-            text.push(' ');
+        let redirects = " </dev/null 9>&-";
+        match &self.same_paths {
+            Some(paths) => paths.push_launch(
+                &mut text,
+                self.command_prefix.as_ref(),
+                &self.command,
+                redirects,
+            ),
+            None => {
+                push_command_line(&mut text, self.command_prefix.as_ref(), None, &self.command);
+                text.push_str(redirects);
+                text.push_str(" &\n");
+            }
         }
-        self.command.push_to(&mut text);
-        text.push_str(" </dev/null 9>&- &\nc=$!\n");
+        text.push_str("c=$!\n");
         text.push_str(WATCHER);
         self.push_watchdog(&mut text);
         text.push_str(
@@ -519,6 +664,7 @@ impl RemoteScript {
             guards: Vec::new(),
             after_pack: Vec::new(),
             command_prefix: None,
+            same_paths: None,
             terminal: TerminalStyle::Plain,
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),

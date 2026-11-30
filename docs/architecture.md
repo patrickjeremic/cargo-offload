@@ -92,6 +92,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     src/                    work tree; Cargo runs here
     env -> ../../envs/<derivation hash>/profile
     lock                    serializes calls on this worktree
+    root/                   empty mount point of the namespace root (D-026)
     last-use                time of the last call
   envs/<derivation hash>/
     profile                 Nix profile of the dev shell (GC root)

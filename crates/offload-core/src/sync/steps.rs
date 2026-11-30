@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    QuoteError, Repair, RepositoryKey, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord, Status,
+    QuoteError, Repair, RepositoryKey, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord,
     WorktreeKey,
 };
 
@@ -268,8 +268,8 @@ impl SourceSync {
              rm -rf -- {parent}/init.\"$$\" {repo}/init.\"$$\"\nfi"
         )
         .expect("writing to a String cannot fail");
-        let stale = ShellWord::quote(Status::Repair(Repair::StaleTree).line())
-            .expect("status lines hold no NUL byte");
+        let stale =
+            ShellWord::quote(Repair::StaleTree.line()).expect("status lines hold no NUL byte");
         for commit in assumed {
             writeln!(
                 text,

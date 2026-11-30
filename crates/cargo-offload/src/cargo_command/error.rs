@@ -9,7 +9,7 @@ use std::{
     process::ExitStatus,
 };
 
-use offload_core::{KeyError, QuoteError, Repair, Status};
+use offload_core::{KeyError, LocalPathError, QuoteError, Repair};
 
 use crate::{
     local_state::LocalStateError,
@@ -57,6 +57,10 @@ pub enum CargoError {
     },
     /// A key of the remote layout cannot be derived.
     Key(KeyError),
+    /// Neither `CARGO_HOME` nor `HOME` names the local `CARGO_HOME`.
+    NoCargoHome,
+    /// The local `CARGO_HOME` or worktree cannot go to the remote host.
+    LocalPath(LocalPathError),
     /// The SSH connection cannot start.
     Session(SessionError),
     /// A Nix step failed: the remote system, the evaluation, the state, or
@@ -69,6 +73,8 @@ pub enum CargoError {
     /// The remote host answered a repair status that this mode does not
     /// expect.
     UnexpectedRepair(Repair),
+    /// The remote script reported `ready` without a path method.
+    NoPathMethod,
     /// `ssh` exited with 255: the connection failed or broke, or the
     /// remote watchdog stopped the call (D-027).
     Connection,
@@ -144,19 +150,24 @@ impl Display for CargoError {
                 )
             }
             Self::Key(error) => error.fmt(f),
+            Self::NoCargoHome => f.write_str("no local CARGO_HOME: set CARGO_HOME or HOME"),
+            Self::LocalPath(error) => error.fmt(f),
             Self::Session(error) => error.fmt(f),
             Self::Nix(error) => error.fmt(f),
             Self::Run(error) => error.fmt(f),
             Self::RepeatedRepair(repair) => write!(
                 f,
                 "the remote host answered `{}` again after its repair",
-                Status::Repair(*repair).line()
+                repair.line()
             ),
             Self::UnexpectedRepair(repair) => write!(
                 f,
                 "the remote host answered `{}`, which Nix mode does not expect",
-                Status::Repair(*repair).line()
+                repair.line()
             ),
+            Self::NoPathMethod => {
+                f.write_str("the remote script reported `ready` without a path method")
+            }
             Self::Connection => {
                 f.write_str("the SSH connection failed or broke (ssh exit code 255)")
             }
@@ -179,12 +190,15 @@ impl Error for CargoError {
             Self::Session(error) => error.source(),
             Self::Nix(error) => error.source(),
             Self::Run(error) => error.source(),
+            Self::LocalPath(error) => error.source(),
             Self::PlainMode
             | Self::RunNotYet
             | Self::OutsideWorktree { .. }
             | Self::FolderNotUtf8(_)
+            | Self::NoCargoHome
             | Self::RepeatedRepair(_)
             | Self::UnexpectedRepair(_)
+            | Self::NoPathMethod
             | Self::Connection
             | Self::Signal(_) => None,
         }
@@ -218,6 +232,12 @@ impl From<ToolchainRefused> for CargoError {
 impl From<KeyError> for CargoError {
     fn from(error: KeyError) -> Self {
         Self::Key(error)
+    }
+}
+
+impl From<LocalPathError> for CargoError {
+    fn from(error: LocalPathError) -> Self {
+        Self::LocalPath(error)
     }
 }
 

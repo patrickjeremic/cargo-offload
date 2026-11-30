@@ -143,3 +143,17 @@ fn client_id_of_the_wrong_length_is_an_error() {
         Err(LocalStateError::CorruptClientId(_))
     ));
 }
+
+#[test]
+fn host_file_names_hold_no_path_syntax() {
+    for (host, name) in [
+        ("hetzner", "hetzner"),
+        ("user@build.example", "user@build.example"),
+        ("..", "%2E."),
+        (".hidden", "%2Ehidden"),
+        ("ssh://a:22/x", "ssh%3A%2F%2Fa%3A22%2Fx"),
+        ("50%", "50%25"),
+    ] {
+        assert_eq!(host_file_name(host), name, "{host}");
+    }
+}

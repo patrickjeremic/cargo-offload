@@ -78,8 +78,8 @@ fn guard_starts_the_build_in_the_background_under_the_env_lock() {
         ),
         "    trap 'kill -s TERM \"${!:-}\" 2>/dev/null || :; wait \"${!:-}\" 2>/dev/null || :; \
          exit 1' USR1\n",
-        "  trap 'kill -s USR1 \"$nix_job\" 2>/dev/null || :; wait \"$nix_job\" 2>/dev/null || :' \
-         EXIT\n",
+        "exit_cleanup() {\n  {\nif [ -n \"${nix_job:-}\" ]; then\n  kill -s USR1 \"$nix_job\" \
+         2>/dev/null || :\n  wait \"$nix_job\" 2>/dev/null || :\nfi\n  } 9>&- || :\n}\n",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
@@ -90,7 +90,7 @@ fn realise_waits_for_the_build_job_then_links_the_workspace() {
     let text = script_with(steps(".cache/cargo-offload").realise());
     for expected in [
         "if [ -n \"${nix_job:-}\" ]; then\n  nix_rc=0\n  wait \"$nix_job\" || nix_rc=$?\n  \
-         trap - EXIT\n",
+         nix_job=\n",
         "    exit \"$nix_rc\"\n",
         &format!(
             "  {{\n{}    if [ ! -e \"$nix_env/profile\" ]; then\n",

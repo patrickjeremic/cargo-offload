@@ -7,18 +7,21 @@
 
 use std::{
     error::Error,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fmt::{self, Display, Formatter},
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    process::{self, Command, ExitStatus, Output, Stdio},
+    process::{Command, ExitStatus, Output, Stdio},
     str,
 };
 
 use offload_core::{SshCall, SshOptions, StoreDerivation, WorktreeKey};
 
-use crate::{cli::Host, local_state::write_synced};
+use crate::{
+    cli::Host,
+    local_state::{host_file_name, read_state_file, write_state_file},
+};
 
 const FLAKE_FILE: &str = "flake.nix";
 
@@ -308,60 +311,23 @@ impl NixState {
     }
 }
 
-/// A file name for `host`, which can be any `ssh` destination. ASCII
-/// letters, digits, `_`, `@`, `-`, and a `.` after the first byte stay;
-/// every other byte becomes `%XX`. No name is then `.`, `..`, or hidden,
-/// and no name holds `/`.
-fn host_file_name(host: &str) -> String {
-    let mut name = String::with_capacity(host.len());
-    for (index, byte) in host.bytes().enumerate() {
-        let plain = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'_' | b'@' | b'-')
-            || (byte == b'.' && index > 0);
-        if plain {
-            name.push(char::from(byte));
-        } else {
-            name.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    name
-}
-
-/// The content of a state file without its newline, or `None` when the
+/// The content of a Nix state file without its newline, or `None` when the
 /// file does not exist.
 fn read_state(path: &Path) -> Result<Option<String>, NixError> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text.strip_suffix('\n').unwrap_or(&text).to_owned())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(NixError::Io {
-            action: "read the Nix state",
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+    read_state_file(path).map_err(|source| NixError::Io {
+        action: "read the Nix state",
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
-/// Writes `value` and a newline to a temporary file next to `path`, syncs
-/// it, and renames it over `path`. The temporary name holds the process ID,
-/// so parallel processes never share one.
+/// Stores `value` in the Nix state file `path`; see [`write_state_file`].
 fn write_state(path: &Path, value: &str) -> Result<(), NixError> {
-    let io_error = |action, path: &Path| {
-        let path = path.to_path_buf();
-        move |source| NixError::Io {
-            action,
-            path,
-            source,
-        }
-    };
-    let dir = path.parent().expect("state files live in a folder");
-    fs::create_dir_all(dir).map_err(io_error("create the Nix state folder", dir))?;
-    let mut temp_name = OsString::from(".");
-    temp_name.push(path.file_name().unwrap_or(OsStr::new("state")));
-    temp_name.push(format!(".{}.tmp", process::id()));
-    let temp = dir.join(temp_name);
-    write_synced(&temp, format!("{value}\n").as_bytes())
-        .map_err(io_error("write the Nix state", &temp))?;
-    fs::rename(&temp, path).map_err(io_error("store the Nix state", path))
+    write_state_file(path, value).map_err(|source| NixError::Io {
+        action: "store the Nix state",
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// The standard output of a process that succeeded.

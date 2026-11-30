@@ -24,16 +24,22 @@ use std::{
 };
 
 use offload_core::{
-    RemoteScript, Repair, Status, StatusError, TerminalStyle, limits::HEARTBEAT_INTERVAL,
+    PathMethod, RemoteScript, Repair, Status, StatusError, TerminalStyle,
+    limits::HEARTBEAT_INTERVAL,
 };
 use rustix::process::{Pid, Signal, kill_process};
 
 /// The end of a call.
 #[derive(Debug)]
 pub enum RunOutcome {
-    /// The script printed `ready` and ran the command. The status is the
-    /// exit status of the transport: for `ssh`, the exit code of Cargo.
-    Finished(ExitStatus),
+    /// The script printed `ready` and ran the command. `exit` is the exit
+    /// status of the transport: for `ssh`, the exit code of Cargo. `paths`
+    /// is the path method that `ready` reported, if the script mirrors the
+    /// local paths.
+    Finished {
+        exit: ExitStatus,
+        paths: Option<PathMethod>,
+    },
     /// The script needs a repair before the command can run.
     Repair(Repair),
     /// A [`CallStop`] stopped the call. The output up to the stop has been
@@ -217,7 +223,7 @@ pub fn run(
         let driven = driven?;
         let exit = child.wait().map_err(RunError::Wait)?;
         let outcome = match driven {
-            Driven::Ran => RunOutcome::Finished(exit),
+            Driven::Ran(paths) => RunOutcome::Finished { exit, paths },
             Driven::Repair(repair) => RunOutcome::Repair(repair),
             Driven::NoStatus(source) => return Err(RunError::Status { source, exit }),
         };
@@ -267,8 +273,9 @@ fn feed(
 
 /// How far the script came, as standard output shows it.
 enum Driven {
-    /// `ready`, then the command ran until its standard output ended.
-    Ran,
+    /// `ready` with its path method, then the command ran until its
+    /// standard output ended.
+    Ran(Option<PathMethod>),
     /// A repair status line.
     Repair(Repair),
     /// No status line.
@@ -290,8 +297,8 @@ fn drive(
         .take(limit)
         .read_until(b'\n', &mut first_line)
         .map_err(RunError::ReadOutput)?;
-    match Status::parse(&first_line) {
-        Ok(Status::Ready) => {}
+    let paths = match Status::parse(&first_line) {
+        Ok(Status::Ready(paths)) => paths,
         Ok(Status::Repair(repair)) => return Ok(Driven::Repair(repair)),
         Err(error) => {
             if matches!(error, StatusError::Unknown(_)) {
@@ -301,7 +308,7 @@ fn drive(
             }
             return Ok(Driven::NoStatus(error));
         }
-    }
+    };
     // The feeder is gone only after a write error, which `run` reports.
     let _ = feed.send(Feed::Ready);
 
@@ -318,7 +325,7 @@ fn drive(
         let len = chunk.len();
         stdout.consume(len);
     }
-    Ok(Driven::Ran)
+    Ok(Driven::Ran(paths))
 }
 
 /// A call that failed outside the remote command.

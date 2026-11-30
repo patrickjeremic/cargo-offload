@@ -1,12 +1,14 @@
 //! One Cargo command on the remote host in Nix mode: the snapshot and its
 //! pack, the dev shell derivation with the parallel check of D-021, the
-//! remote call with its repairs, and the exit code of Cargo.
+//! same paths of D-026, the remote call with its repairs, and the exit code
+//! of Cargo.
 //!
 //! See `docs/architecture.md`, section "Execution model", and the status
 //! lines in `docs/transport.md`, section "Status line".
 
 mod dev_shell;
 mod error;
+mod paths;
 mod remote;
 mod repair;
 
@@ -20,17 +22,18 @@ use std::{
 };
 
 use offload_core::{
-    ClientId, NixSteps, RemoteScript, RepositoryKey, ScriptCommand, ScriptStep, ShellWord,
-    SourceSync, StoreDerivation, SyncPlan, TerminalStyle, WorktreeKey,
+    ClientId, NixSteps, RemoteScript, RepositoryKey, SamePaths, ScriptCommand, ScriptStep,
+    ShellWord, SourceSync, StoreDerivation, SyncPlan, TerminalStyle, WorktreeKey,
 };
 
 use self::{
     dev_shell::{DevShell, Settled},
     error::cargo_exit,
+    paths::local_cargo_home,
     remote::SshRemote,
     repair::Repairs,
 };
-pub use self::{error::CargoError, remote::RemoteHost};
+pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost};
 use crate::{
     cli::Host,
     local_state::{load_or_create_client_id, state_dir},
@@ -48,18 +51,22 @@ const REMOTE_ROOT: &str = ".cache/cargo-offload";
 /// folder, and returns the exit code of Cargo.
 pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     let current_dir = env::current_dir().map_err(CargoError::CurrentDir)?;
+    let cargo_home = local_cargo_home(env::var_os("CARGO_HOME"), env::var_os("HOME"), &current_dir)
+        .ok_or(CargoError::NoCargoHome)?;
     let repository = Repository::discover(&current_dir)?;
     let state_dir = state_dir(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))?;
     let client = load_or_create_client_id(&state_dir)?;
     let command = CargoCommand::new(
         repository,
         &current_dir,
+        &cargo_home,
         &host,
         client,
         args,
         local_terminal_style(),
     )?;
     let session = SshSession::open(host)?;
+    let path_methods = PathMethods::new(&state_dir);
     let nix_state = NixState::new(state_dir);
     let system = nix_state.remote_system(session.host(), || {
         system_query(session.options(), session.host())
@@ -69,7 +76,14 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
         session: &session,
         nix: &nix,
     };
-    command.run(&remote, &nix, &nix_state, &system, &mut io::stdout().lock())
+    command.run(
+        &remote,
+        &nix,
+        &nix_state,
+        &path_methods,
+        &system,
+        &mut io::stdout().lock(),
+    )
 }
 
 /// A Cargo command, resolved from the local worktree.
@@ -86,13 +100,16 @@ pub struct CargoCommand {
     /// as a home path, so Cargo starts in the same relative folder as it
     /// would locally.
     work_dir: ShellWord,
+    /// The local `CARGO_HOME` and worktree for the remote Cargo (D-026).
+    same_paths: SamePaths,
     cargo: ScriptCommand,
     terminal: TerminalStyle,
 }
 
 impl CargoCommand {
     /// The command `cargo <args>` from `current_dir`, inside the worktree
-    /// of `repository`, for `host`.
+    /// of `repository`, for `host`. Remote Cargo sees the local
+    /// `cargo_home` and the local worktree path where the host allows it.
     ///
     /// The project must have a `flake.nix` at the top of the worktree
     /// (D-003); plain mode does not exist yet. Every argument goes into the
@@ -102,6 +119,7 @@ impl CargoCommand {
     pub fn new(
         repository: Repository,
         current_dir: &Path,
+        cargo_home: &Path,
         host: &Host,
         client: ClientId,
         args: &[OsString],
@@ -134,6 +152,13 @@ impl CargoCommand {
         let worktree = WorktreeKey::new(client, repository.worktree())?;
         let sync = SourceSync::new(REMOTE_ROOT, &repository_key, &worktree)
             .expect("REMOTE_ROOT holds no NUL byte");
+        let same_paths = SamePaths::new(
+            cargo_home,
+            repository.worktree(),
+            relative,
+            REMOTE_ROOT,
+            &worktree,
+        )?;
         let mut work_dir = format!("{REMOTE_ROOT}/ws/{}/src", worktree.as_str());
         if !relative.is_empty() {
             work_dir.push('/');
@@ -159,6 +184,7 @@ impl CargoCommand {
             worktree,
             sync,
             work_dir,
+            same_paths,
             cargo: ScriptCommand::new(fixed_word("cargo")).args(args),
             terminal,
         })
@@ -166,6 +192,8 @@ impl CargoCommand {
 
     /// Runs the command on `remote` with the dev shell of `system`, copies
     /// the output of Cargo to `output`, and returns the exit code of Cargo.
+    /// It records the path method that the host reported in `methods`, and
+    /// prints its warning when it has one.
     ///
     /// The calls repair `stale tree` and `stale env` once each. A call ends
     /// at most once with a restart for a changed dev shell, because the
@@ -175,6 +203,7 @@ impl CargoCommand {
         remote: &impl RemoteHost,
         nix: &NixCli,
         state: &NixState,
+        methods: &PathMethods,
         system: &NixSystem,
         output: &mut impl Write,
     ) -> Result<u8, CargoError> {
@@ -210,12 +239,19 @@ impl CargoCommand {
                 continue;
             }
             match outcome {
-                RunOutcome::Finished(status) => {
+                RunOutcome::Finished { exit, paths } => {
                     // `ready` came, so the remote repository holds the
                     // snapshot, whatever the exit code of Cargo.
                     self.confirmed
                         .confirm(&self.worktree, sync.plan.snapshot())?;
-                    return cargo_exit(status);
+                    let Some(method) = paths else {
+                        debug_assert!(false, "the script of a Cargo command has same paths");
+                        return Err(CargoError::NoPathMethod);
+                    };
+                    if let Some(warning) = methods.record(&self.host, method)? {
+                        eprintln!("{warning}");
+                    }
+                    return cargo_exit(exit);
                 }
                 RunOutcome::Repair(repair) => {
                     repairs.record(repair)?;
@@ -254,6 +290,7 @@ impl CargoCommand {
             .after_pack(nix.realise())
             .after_pack(ScriptStep::command(make_work_dir))
             .command_prefix(nix.command_prefix())
+            .same_paths(self.same_paths.clone())
             .terminal(self.terminal)
             .build()
     }

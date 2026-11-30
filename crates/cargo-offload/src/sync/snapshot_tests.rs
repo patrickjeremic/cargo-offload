@@ -250,7 +250,7 @@ impl Remote {
 
 fn assert_finished(outcome: RunOutcome) {
     match outcome {
-        RunOutcome::Finished(status) => assert!(status.success(), "{status}"),
+        RunOutcome::Finished { exit, paths: None } => assert!(exit.success(), "{exit}"),
         other => panic!("unexpected outcome {other:?}"),
     }
 }

@@ -13,9 +13,9 @@ use std::{
 };
 
 use crate::{
-    QuoteError, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
+    QuoteError, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
     remote_script::{lock_exec_step, lock_step},
-    status::{Repair, Status},
+    status::Repair,
 };
 
 /// Length of the hash part of a store path name, in nix-base32 characters
@@ -212,17 +212,19 @@ impl NixSteps {
     /// so a failed build leaves no profile behind.
     ///
     /// When the script ends before the wait, for example because the pack
-    /// read failed at the end of standard input, an `EXIT` trap sends
-    /// `SIGUSR1` to the job and waits for it. The job then stops its running
-    /// child, the lock tool or Nix, and waits for it, so no process outlives
-    /// the call. The job runs each child in the background and waits for
-    /// it, because a shell runs a trap only after its foreground child
-    /// ends. `SIGUSR1` and not `SIGTERM` for the reason of the watchdog
-    /// trap of the script builder.
+    /// read failed at the end of standard input, the
+    /// [cleanup](ScriptCleanup) of this step sends `SIGUSR1` to the job
+    /// and waits for it. The job then stops its running child, the lock
+    /// tool or Nix, and waits for it, so no process outlives the call. The
+    /// job runs each child in the background and waits for it, because a
+    /// shell runs a trap only after its foreground child ends. `SIGUSR1`
+    /// and not `SIGTERM` for the reason of the watchdog trap of the script
+    /// builder. The wait in [`realise`](Self::realise) clears `nix_job`, so
+    /// the cleanup then does nothing.
     #[must_use]
     pub fn guard(&self) -> ScriptStep {
-        let stale = ShellWord::quote(Status::Repair(Repair::StaleEnv).line())
-            .expect("status lines hold no NUL byte");
+        let stale =
+            ShellWord::quote(Repair::StaleEnv.line()).expect("status lines hold no NUL byte");
         ScriptStep::trusted(format!(
             "nix_env={env}
 nix_job=
@@ -248,12 +250,16 @@ if [ ! -e \"$nix_env/profile\" ]; then
     wait \"$!\"
   ) </dev/null >/dev/null 8>>\"$nix_env/lock\" 9>&- &
   nix_job=$!
-  trap 'kill -s USR1 \"$nix_job\" 2>/dev/null || :; wait \"$nix_job\" 2>/dev/null || :' EXIT
 fi
 ",
             env = self.env_dir,
             drv = self.drv,
             lock = lock_exec_step(8, "dev shell"),
+        ))
+        .with_cleanup(ScriptCleanup::trusted(
+            "if [ -n \"${nix_job:-}\" ]; then\n  kill -s USR1 \"$nix_job\" 2>/dev/null || :\n  \
+             wait \"$nix_job\" 2>/dev/null || :\nfi\n"
+                .to_owned(),
         ))
     }
 
@@ -275,7 +281,7 @@ fi
 if [ -n \"${{nix_job:-}}\" ]; then
   nix_rc=0
   wait \"$nix_job\" || nix_rc=$?
-  trap - EXIT
+  nix_job=
   nix_time=$(( $(date +%s) - nix_start ))
   if [ \"$nix_rc\" -ne 0 ]; then
     echo \"cargo-offload: the dev shell build failed after ${{nix_time}}s\" >&2
