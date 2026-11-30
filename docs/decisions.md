@@ -301,6 +301,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: The warning names the variable, not its value.
 - Owning architecture section: [Timestamps](target-sync.md#timestamps)
 
+**D-047 - A budget for the remote targets, set on the remote host**
+- Status: Accepted
+- Decision: After each Cargo call, the remote host checks in the background. It deletes whole target folders of other workspaces, least recently used first, while the targets of the tool exceed the budget or the disk has less free space than the floor. It never deletes the target of the current call or of a workspace in use. Defaults: budget 50 % of the disk, floor 10 % of the disk. `~/.config/cargo-offload/server.toml` on the remote host can set both, as a percentage or a size.
+- Alternatives considered: A fixed size such as 100 GiB. A budget of 80 % of the disk. A budget without a free-space floor. A setting in the local configuration for each host. The full collection model of mbx (unit age, intervals).
+- Rationale: User: "maybe we should make this configurable and maybe we should default to something like half the capacity or 80% of server capacity". The floor is necessary: on 2026-11-30, the disk of `hetzner` was 97 % full (52 GB free of 1.5 TB) while the tool used 1.2 GB, so a share of the capacity alone would never act. The budget is a property of the server that all clients share, so it is set there.
+- Consequences/constraints: When other data fills the disk, the check cannot reach the floor; the next call prints one warning line. A dedicated build host sets a higher budget, for example 80 %.
+- Owning architecture section: [Remote layout](architecture.md#remote-layout)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**
