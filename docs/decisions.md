@@ -316,6 +316,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: D-047 (a budget of 50 % of the disk plus the floor, set in a system file and a user file).
 - Rationale: User: "Maybe we are overengineering here and the config is totally useless. I think we should keep the 10% gate but remove everything else." The floor alone protects the disk.
 - Consequences/constraints: On a disk that other data fills, such as `hetzner` at 97 % on 2026-11-30, each call deletes the other targets of the user and prints the warning.
+- Amendment (2026-11-30, user): The floor is 10 % of the disk capacity, but at least 5 GiB and at most 50 GiB, the same rule as the default `gc.min_free_size` of mbx (`docs/managed-targets.md`, "When the disk runs low", mbx 1.31.0). Without the bounds, the tool would want 150 GB free on the 1.5 TB disk of `hetzner`, where mbx keeps its data up to 50 GiB free, so the tool would delete its targets on each call. The user noted that mbx manages most data on `hetzner`.
 - Owning architecture section: [Remote layout](architecture.md#remote-layout)
 
 ## Workflow
