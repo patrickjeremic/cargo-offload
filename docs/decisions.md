@@ -277,6 +277,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: Every slice exercises the tool on real work: uncommitted changes, the Nix dev shell, and mbx. The tool is installed for the whole system in `~/.cargo/bin` from a commit, and the main agent reinstalls it after each commit that changes its behavior.
 - Amendment (2026-11-30, user): Install it system-wide with `cargo install`, so that every project can use it: "i meant more like installing it via cargo install so everything on my system can use it already".
 - Amendment (2026-11-30, user): The remote build is the primary way to build, test, and lint during development; the local checks run once at the commit gate of each slice. User: "i want you to also use cargo offload to work on cargo offload now."
+- Amendment (2026-11-30, user): The main agent reinstalls the tool with `cargo install` right after each slice commit, with no exception. User: "after each slice install the new version via cargo install to my system so it can be used right away".
 - Owning architecture section: [AGENTS.md, Verification](../AGENTS.md#verification)
 
 **D-018 - Check every commit with dlint**
