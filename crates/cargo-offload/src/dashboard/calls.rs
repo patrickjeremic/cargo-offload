@@ -50,9 +50,13 @@ pub fn own_process() -> io::Result<CallProcess> {
 
 /// The wall clock of this machine.
 pub fn now_millis() -> UnixMillis {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    unix_millis(SystemTime::now())
+}
+
+/// `time` as milliseconds since the Unix epoch; the epoch for an earlier
+/// time.
+fn unix_millis(time: SystemTime) -> UnixMillis {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     UnixMillis::new(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -61,8 +65,10 @@ pub fn now_millis() -> UnixMillis {
 /// the latest start first.
 ///
 /// A file that another process removes in between is skipped. A file that
-/// does not parse, for example of another format version, stays and is
-/// skipped. A file that cannot be removed stays for the next read.
+/// does not parse, for example of another format version, is
+/// skipped, and removed when [`CallProcess::unreadable_file_is_stale`]
+/// says so for the process of its name and its modification time. A file
+/// that cannot be removed stays for the next read.
 pub fn read_calls(
     dir: &Path,
     now: UnixMillis,
@@ -76,20 +82,26 @@ pub fn read_calls(
     let mut calls = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let is_state = entry
+        let Some(process) = entry
             .file_name()
             .to_str()
-            .is_some_and(CallProcess::is_state_file_name);
-        if !is_state {
+            .and_then(CallProcess::from_file_name)
+        else {
             continue;
-        }
+        };
         let path = entry.path();
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let Ok(call) = CallState::parse(&text) else {
+        let call = str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| CallState::parse(text).ok());
+        let Some(call) = call else {
+            if unreadable_is_stale(&path, process, now, processes) {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
         match call.retention(now, processes.start_of(call.process.pid)) {
@@ -105,6 +117,21 @@ pub fn read_calls(
             .then(b.process.pid.cmp(&a.process.pid))
     });
     Ok(calls)
+}
+
+/// Tells whether the unreadable state file at `path` of `process` is
+/// stale at `now`. Without a modification time, its age is unknown, so it
+/// stays.
+fn unreadable_is_stale(
+    path: &Path,
+    process: CallProcess,
+    now: UnixMillis,
+    processes: &impl ProcessTable,
+) -> bool {
+    let Ok(modified) = fs::metadata(path).and_then(|metadata| metadata.modified()) else {
+        return false;
+    };
+    process.unreadable_file_is_stale(unix_millis(modified), now, processes.start_of(process.pid))
 }
 
 #[cfg(test)]

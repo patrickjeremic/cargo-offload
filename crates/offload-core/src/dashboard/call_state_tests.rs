@@ -87,20 +87,53 @@ fn an_unknown_phase_keeps_its_name_and_another_version_is_refused() {
 }
 
 #[test]
-fn state_file_names_are_unique_for_each_process() {
+fn state_file_names_name_their_process() {
     let process = state(Phase::Build, None).process;
     assert_eq!(process.file_name(), "call-4242-5000.json");
-    assert!(CallProcess::is_state_file_name(&process.file_name()));
+    assert_eq!(
+        CallProcess::from_file_name(&process.file_name()),
+        Some(process)
+    );
+    let largest = CallProcess {
+        pid: u32::MAX,
+        start: ProcessStart::new(u64::MAX),
+    };
+    assert_eq!(
+        CallProcess::from_file_name(&largest.file_name()),
+        Some(largest)
+    );
     for other in [
         ".call-4242-5000.json.4242.tmp",
         "call-4242.json",
         "call-4242-5000-1.json",
         "call--5000.json",
+        "call-4242-.json",
         "call-42a-5000.json",
+        "call-+42-5000.json",
+        "call-4294967296-5000.json",
+        "call-4242-18446744073709551616.json",
         "0123456789abcdef0123456789abcdef01234567",
     ] {
-        assert!(!CallProcess::is_state_file_name(other), "{other}");
+        assert_eq!(CallProcess::from_file_name(other), None, "{other}");
     }
+}
+
+#[test]
+fn an_unreadable_file_goes_only_when_its_process_is_gone_and_it_is_old() {
+    let process = state(Phase::Build, None).process;
+    let modified = 2_000_000;
+    let limit = u64::try_from(FINISHED_VISIBLE.as_millis()).expect("ten minutes");
+    let stale = |now, running| {
+        process.unreadable_file_is_stale(UnixMillis::new(modified), UnixMillis::new(now), running)
+    };
+    let old = modified + limit + 1;
+    for gone in [None, Some(ProcessStart::new(5_001))] {
+        assert!(stale(old, gone));
+        assert!(!stale(modified + limit, gone));
+        // A wall clock that went back keeps the file.
+        assert!(!stale(modified - 1, gone));
+    }
+    assert!(!stale(old, Some(START)));
 }
 
 #[test]

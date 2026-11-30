@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fs::File, time::Duration};
 
 use offload_core::{
     dashboard::{Finished, Phase},
@@ -73,6 +73,7 @@ fn dead_and_expired_calls_go_and_the_others_stay() {
     for state in [&running, &gone, &reused, &recent, &expired] {
         publish(dir.path(), state);
     }
+    // Written just now by a call of another version.
     fs::write(dir.path().join("call-15-100.json"), "{\"version\":2}").expect("other version");
     fs::write(dir.path().join("0123abcd"), "").expect("control socket stand-in");
     let processes = FakeProcesses(HashMap::from([
@@ -93,6 +94,44 @@ fn dead_and_expired_calls_go_and_the_others_stay() {
             "call-15-100.json"
         ]
     );
+}
+
+/// Writes `content` to the state file `name` in `dir`, last changed at
+/// `modified` milliseconds since the Unix epoch.
+fn write_at(dir: &Path, name: &str, content: &[u8], modified: u64) {
+    let path = dir.join(name);
+    fs::write(&path, content).expect("write");
+    File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_millis(modified)))
+        .expect("set the modification time");
+}
+
+#[test]
+fn an_unreadable_file_goes_when_its_process_is_gone_and_it_is_old() {
+    let dir = TempDir::new().expect("temp dir");
+    let limit = u64::try_from(FINISHED_VISIBLE.as_millis()).expect("ten minutes");
+    let old = NOW - limit - 1;
+    let other_version = b"{\"version\":2}".as_slice();
+    write_at(dir.path(), "call-20-100.json", other_version, old);
+    write_at(dir.path(), "call-21-100.json", b"not json", old);
+    write_at(dir.path(), "call-22-100.json", b"\xff\xfe", old);
+    // The process ID now names another process.
+    write_at(dir.path(), "call-23-100.json", other_version, old);
+    // The process still runs, for example a call of another version.
+    write_at(dir.path(), "call-24-100.json", other_version, old);
+    // Recent enough to stay.
+    write_at(dir.path(), "call-25-100.json", other_version, NOW - limit);
+    let processes = FakeProcesses(HashMap::from([
+        (23, ProcessStart::new(101)),
+        (24, ProcessStart::new(100)),
+    ]));
+
+    let calls = read_calls(dir.path(), UnixMillis::new(NOW), &processes).expect("read");
+
+    assert!(calls.is_empty());
+    assert_eq!(names(dir.path()), ["call-24-100.json", "call-25-100.json"]);
 }
 
 #[test]

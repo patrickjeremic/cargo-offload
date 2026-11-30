@@ -101,20 +101,38 @@ impl CallProcess {
         format!("{FILE_PREFIX}{}-{}{FILE_SUFFIX}", self.pid, self.start.0)
     }
 
-    /// Tells whether `name` has the form of [`Self::file_name`]. Temporary
-    /// files and the SSH control sockets in the same folder do not.
-    pub fn is_state_file_name(name: &str) -> bool {
-        let Some(middle) = name
-            .strip_prefix(FILE_PREFIX)
-            .and_then(|rest| rest.strip_suffix(FILE_SUFFIX))
-        else {
-            return false;
-        };
-        let mut parts = middle.split('-');
-        let numeric = |part: Option<&str>| {
-            part.is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        };
-        numeric(parts.next()) && numeric(parts.next()) && parts.next().is_none()
+    /// The process that `name` names, when `name` has the form of
+    /// [`Self::file_name`]. Temporary files and the SSH control sockets in
+    /// the same folder do not.
+    pub fn from_file_name(name: &str) -> Option<Self> {
+        let middle = name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?;
+        let (pid, start) = middle.split_once('-')?;
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if !digits(pid) || !digits(start) {
+            return None;
+        }
+        Some(Self {
+            pid: pid.parse().ok()?,
+            start: ProcessStart(start.parse().ok()?),
+        })
+    }
+
+    /// Tells whether the dashboard removes a state file of this process
+    /// that it cannot read, for example of another format version, when
+    /// the process has the start `running`, or is gone (`None`), and the
+    /// file last changed at `modified`.
+    ///
+    /// The file goes when its process is gone or its process ID names
+    /// another process, and it is older than [`FINISHED_VISIBLE`], so
+    /// that the dashboard of its own version can show it as long as a
+    /// readable file would stay.
+    pub fn unreadable_file_is_stale(
+        &self,
+        modified: UnixMillis,
+        now: UnixMillis,
+        running: Option<ProcessStart>,
+    ) -> bool {
+        running != Some(self.start) && now.since(modified) > FINISHED_VISIBLE
     }
 }
 
