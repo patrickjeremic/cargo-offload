@@ -324,6 +324,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Amendment (2026-11-30, user): The floor is 10 % of the disk capacity, but at least 5 GiB and at most 50 GiB, the same rule as the default `gc.min_free_size` of mbx (`docs/managed-targets.md`, "When the disk runs low", mbx 1.31.0). Without the bounds, the tool would want 150 GB free on the 1.5 TB disk of `hetzner`, where mbx keeps its data up to 50 GiB free, so the tool would delete its targets on each call. The user noted that mbx manages most data on `hetzner`.
 - Owning architecture section: [Remote layout](architecture.md#remote-layout)
 
+**D-054 - `run` checks the program loader before it starts a program**
+- Status: Accepted
+- Decision: Before the local `cargo run`, `cargo offload run` checks whether the loader (ELF interpreter) of the program exists on the local machine. If it does not, the command stops with a message that names the loader and the fixes: `programs.nix-ld` on NixOS, or a flake for the project. `doctor` shows the same check.
+- Alternatives considered: Only document it. Refuse `run` in plain mode whenever the client is NixOS and the host is not.
+- Rationale: In plain mode, a host such as Arch Linux builds programs for `/lib64/ld-linux-x86-64.so.2`, which NixOS does not have, so they fail to start with "Could not start dynamically linked executable". Builds, tests, and the local continuation still work. The user chose the recommended check on 2026-11-30.
+- Consequences/constraints: A statically linked program passes. When the tool cannot tell which program Cargo starts, it skips the check.
+- Owning architecture section: [Plain mode](environment.md#plain-mode)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**
