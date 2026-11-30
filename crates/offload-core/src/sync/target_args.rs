@@ -131,6 +131,28 @@ impl TargetArgs {
         &self.metadata
     }
 
+    /// The arguments of [`TargetArgs::metadata_args`] without
+    /// `--manifest-path`, for `cargo metadata` of another manifest.
+    #[must_use]
+    pub fn config_args(&self) -> Vec<&str> {
+        let manifest = Self::METADATA_OPTIONS[0];
+        let mut args = Vec::with_capacity(self.metadata.len());
+        let mut words = self.metadata.iter().map(String::as_str);
+        while let Some(word) = words.next() {
+            if Self::METADATA_OPTIONS.contains(&word) {
+                // `parse` keeps the two-word form only with its value.
+                let value = words.next();
+                if word != manifest {
+                    args.push(word);
+                    args.extend(value);
+                }
+            } else if !Self::is_joined(manifest, word) {
+                args.push(word);
+            }
+        }
+        args
+    }
+
     /// The folder of `--target-dir`: absolute, or relative to the worktree.
     /// It may hold `.` and `..`.
     #[inline]

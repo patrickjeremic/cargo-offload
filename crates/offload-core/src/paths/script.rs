@@ -26,6 +26,12 @@ const MAP_USER_EXIT: u8 = 81;
 /// The namespace setup, run as `sh -c <setup> sh <ws> <uid> <gid> <mode>
 /// [command...]` inside `unshare --map-root-user --mount`.
 ///
+/// The setup text starts with the mirrored paths: `np` pairs of a local
+/// path `l<i>` and the remote folder `r<i>` that the namespace shows
+/// there: the local `CARGO_HOME`, the local worktree, and each folder of
+/// the outside paths. `pair <i>` reads pair `i` into `l`, `r`, and `d`,
+/// its deepest existing folder.
+///
 /// It builds a new root on a `tmpfs` at `<ws>/root`, a folder of the
 /// workspace, so it needs no temporary folder on the host. The root holds
 /// a recursive bind of each top-level entry of `$mirror` and a copy of each
@@ -39,18 +45,20 @@ const MAP_USER_EXIT: u8 = 81;
 /// tool on the remote host, would otherwise bind it and then fail to
 /// create its own.
 ///
-/// Any other deepest existing folder gets one overlay (`cover`): the real
-/// folder is the lower layer, and the upper and work folders lie in a
-/// `tmpfs` of the setup, so one mount covers a folder of any size. The
-/// missing folders of the local paths go into the upper layer at once.
-/// Then the setup binds back the mounts below the folder, from the mount
-/// table before its own mounts, and the remote home when it lies below the
-/// folder, so writes there reach the disk. When the folder is the remote
-/// home itself, it binds back each entry of the home instead; only new
-/// files directly in the home stay in the upper layer. A shallower cover
-/// comes first. A part of a local path that is a symbolic link would lead
-/// a later step out of the new root, so the setup refuses it. Nothing that
-/// the setup creates or binds changes the real filesystem.
+/// Any other deepest existing folder gets one overlay (`cover`), once for
+/// all paths that share it: the real folder is the lower layer, and the
+/// upper and work folders lie in a `tmpfs` of the setup, so one mount
+/// covers a folder of any size. The missing folders of the local paths go
+/// into the upper layer at once. Then the setup binds back the mounts
+/// below the folder, from the mount table before its own mounts, and the
+/// remote home when it lies below the folder, so writes there reach the
+/// disk. When the folder is the remote home itself, it binds back each
+/// entry of the home instead; only new files directly in the home stay in
+/// the upper layer. A shallower cover comes first, the shortest path of
+/// the rest each time, because an overlay hides the covers below it. A
+/// part of a local path that is a symbolic link would lead a later step
+/// out of the new root, so the setup refuses it. Nothing that the setup
+/// creates or binds changes the real filesystem.
 ///
 /// `pivot_root . .` puts the old root on top of the new one, and the lazy
 /// unmount of `.` removes it, so the old root needs no folder either; the
@@ -72,6 +80,9 @@ const SETUP: &str = r#"deepest() {
     deepest=$next
   done
 }
+pair() {
+  eval "l=\$l$1 r=\$r$1 d=\$d$1"
+}
 cover() {
   n=$((n + 1))
   layer=$upper/$n
@@ -79,12 +90,14 @@ cover() {
   mkdir -- "$layer/upper"
   mkdir -- "$layer/work"
   mount -t overlay -o "lowerdir=$1,upperdir=$layer/upper,workdir=$layer/work" cargo-offload "$root$1"
-  if [ "$dc" = "$1" ] && [ "$lc" != "$1" ]; then
-    mkdir -p -- "$root$lc"
-  fi
-  if [ "$dt" = "$1" ] && [ "$lt" != "$1" ]; then
-    mkdir -p -- "$root$lt"
-  fi
+  k=1
+  while [ "$k" -le "$np" ]; do
+    pair "$k"
+    k=$((k + 1))
+    if [ "$d" = "$1" ] && [ "$l" != "$1" ]; then
+      mkdir -p -- "$root$l"
+    fi
+  done
   printf '%s\n' "$mounts" | while read -r _ _ _ _ mnt _; do
     mnt=$(printf '%b' "$mnt")
     case $mnt in "$1"/*) mount --rbind "$mnt" "$root$mnt" ;; esac
@@ -97,18 +110,23 @@ cover() {
     done
   fi
 }
-deepest "$lc" || exit HOST_PATH_EXIT
-dc=$deepest
-deepest "$lt" || exit HOST_PATH_EXIT
-dt=$deepest
+k=1
+while [ "$k" -le "$np" ]; do
+  eval "l=\$l$k"
+  deepest "$l" || exit HOST_PATH_EXIT
+  eval "d$k=\$deepest"
+  k=$((k + 1))
+done
 mounts=$(cat /proc/self/mountinfo)
 mount -t tmpfs -o mode=0755 cargo-offload "$root"
-if [ "$dc" = / ]; then
-  mkdir -p -- "$root$lc"
-fi
-if [ "$dt" = / ]; then
-  mkdir -p -- "$root$lt"
-fi
+k=1
+while [ "$k" -le "$np" ]; do
+  pair "$k"
+  k=$((k + 1))
+  if [ "$d" = / ]; then
+    mkdir -p -- "$root$l"
+  fi
+done
 upper=$root/.cargo-offload-upper
 mkdir -- "$upper"
 mount -t tmpfs -o mode=0700 cargo-offload "$upper"
@@ -127,15 +145,41 @@ for entry in "${mirror%/}"/* "${mirror%/}"/.[!.]* "${mirror%/}"/..?*; do
   fi
 done
 n=0
-c1=
-c2=
-if [ "$dc" != / ] && [ "$dc" != "$lc" ]; then c1=$dc; fi
-if [ "$dt" != / ] && [ "$dt" != "$lt" ] && [ "$dt" != "$c1" ]; then c2=$dt; fi
-case $c1 in "$c2"/*) c=$c1; c1=$c2; c2=$c ;; esac
-if [ -n "$c1" ]; then cover "$c1"; fi
-if [ -n "$c2" ]; then cover "$c2"; fi
-mount --rbind "$home" "$root$lc"
-mount --rbind "$tree" "$root$lt"
+nc=0
+k=1
+while [ "$k" -le "$np" ]; do
+  pair "$k"
+  k=$((k + 1))
+  if [ "$d" = / ] || [ "$d" = "$l" ]; then continue; fi
+  j=1
+  while [ "$j" -le "$nc" ]; do
+    eval "c=\$c$j"
+    if [ "$c" = "$d" ]; then break; fi
+    j=$((j + 1))
+  done
+  if [ "$j" -gt "$nc" ]; then
+    nc=$((nc + 1))
+    eval "c$nc=\$d"
+  fi
+done
+while [ "$nc" -gt 0 ]; do
+  best=1
+  j=2
+  while [ "$j" -le "$nc" ]; do
+    eval "c=\$c$j b=\$c$best"
+    if [ "${#c}" -lt "${#b}" ]; then best=$j; fi
+    j=$((j + 1))
+  done
+  eval "c=\$c$best c$best=\$c$nc"
+  nc=$((nc - 1))
+  cover "$c"
+done
+k=1
+while [ "$k" -le "$np" ]; do
+  pair "$k"
+  k=$((k + 1))
+  mount --rbind "$r" "$root$l"
+done
 cd -- "$root"
 pivot_root . .
 umount -l .
@@ -161,7 +205,7 @@ exec unshare --user --map-user="$uid" --map-group="$gid" "$@"
 /// Without it, Cargo keeps the `TMPDIR` of the host, and the script says so.
 ///
 /// ```
-/// use std::path::Path;
+/// use std::path::{Path, PathBuf};
 ///
 /// use offload_core::{ClientId, RemoteScript, SamePaths, ScriptCommand, ShellWord, WorktreeKey};
 ///
@@ -169,6 +213,7 @@ exec unshare --user --map-user="$uid" --map-group="$gid" "$@"
 /// let paths = SamePaths::new(
 ///     Path::new("/home/me/.cargo"),
 ///     Path::new("/home/me/project"),
+///     &[PathBuf::from("/home/me/lib")],
 ///     "crates/app",
 ///     ".cache/cargo-offload",
 ///     &key,
@@ -206,19 +251,22 @@ enum Attempt {
         /// tree.
         worktree: ShellWord,
     },
-    /// The two local paths lie inside each other, so one bind would hide
-    /// or write into the other.
+    /// Two local paths lie inside each other, so one bind would hide or
+    /// write into the other.
     Nested,
 }
 
 impl SamePaths {
     /// The paths of a command that runs in the folder `relative` of the
     /// local worktree `worktree`, with the local `CARGO_HOME`
-    /// `cargo_home`. `remote_root` is the remote state folder relative to
-    /// the home folder; the namespace shows the work tree
-    /// `<remote_root>/ws/<worktree key>/src` at `worktree`. The script
-    /// names every remote folder as a [home path](ShellWord::home_path), so
-    /// it stays valid after the script changes to the work folder.
+    /// `cargo_home`, and the folders `outside` of the outside paths.
+    /// `remote_root` is the remote state folder relative to the home
+    /// folder; the namespace shows the work tree
+    /// `<remote_root>/ws/<worktree key>/src` at `worktree`, and each
+    /// outside folder from `<remote_root>/ws/<worktree key>/outside` at its
+    /// local path. The script names every remote folder as a [home
+    /// path](ShellWord::home_path), so it stays valid after the script
+    /// changes to the work folder.
     ///
     /// # Errors
     ///
@@ -228,6 +276,7 @@ impl SamePaths {
     pub fn new(
         cargo_home: &Path,
         worktree: &Path,
+        outside: &[PathBuf],
         relative: &str,
         remote_root: &str,
         key: &WorktreeKey,
@@ -238,6 +287,10 @@ impl SamePaths {
         );
         let cargo_home = normalized(cargo_home)?;
         let worktree = normalized(worktree)?;
+        let outside = outside
+            .iter()
+            .map(|folder| normalized(folder))
+            .collect::<Result<Vec<_>, _>>()?;
         let quote = |value: &str| {
             ShellWord::quote(value).expect("a normalized path from UTF-8 parts holds no NUL byte")
         };
@@ -252,7 +305,17 @@ impl SamePaths {
                 .strip_prefix(outer)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
-        let attempt = if nested(&cargo_home, &worktree) || nested(&worktree, &cargo_home) {
+        let locals: Vec<&str> = [cargo_home.as_str(), worktree.as_str()]
+            .into_iter()
+            .chain(outside.iter().map(String::as_str))
+            .collect();
+        let any_nested = locals.iter().enumerate().any(|(i, inner)| {
+            locals
+                .iter()
+                .enumerate()
+                .any(|(j, outer)| i != j && nested(inner, outer))
+        });
+        let attempt = if any_nested {
             Attempt::Nested
         } else {
             let tool_home = home_path(&format!("{remote_root}/cargo-home"))?;
@@ -265,11 +328,22 @@ impl SamePaths {
             let steps = SETUP
                 .replace("HOST_PATH_EXIT", &HOST_PATH_EXIT.to_string())
                 .replace("MAP_USER_EXIT", &MAP_USER_EXIT.to_string());
+            let mut pairs = format!(
+                "np={}\nl1={}\nr1={tool_home}\nl2={}\nr2={tree}\n",
+                2 + outside.len(),
+                quote(&cargo_home),
+                quote(&worktree),
+            );
+            for (index, folder) in outside.iter().enumerate() {
+                let folder = quote(folder);
+                let number = index + 3;
+                pairs.push_str(&format!(
+                    "l{number}={folder}\nr{number}=$ws/outside{folder}\n"
+                ));
+            }
             let setup = format!(
-                "set -eu\nws=$1 uid=$2 gid=$3 mode=$4\nshift 4\nlc={lc}\nlt={lt}\ndir={dir}\n\
-                 home={tool_home}\ntree={tree}\nroot=$ws/root\nmirror=/\n{steps}",
-                lc = quote(&cargo_home),
-                lt = quote(&worktree),
+                "set -eu\nws=$1 uid=$2 gid=$3 mode=$4\nshift 4\n{pairs}dir={dir}\n\
+                 root=$ws/root\nmirror=/\n{steps}",
                 dir = quote(&dir),
             );
             Attempt::Namespace {

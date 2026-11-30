@@ -115,6 +115,55 @@ impl WorktreeKey {
     }
 }
 
+/// Key of the local folder of the index of one source of a snapshot
+/// besides the worktree: a nested repository, or the outside paths of one
+/// repository or folder (`docs/sync.md`, section "Snapshot").
+///
+/// It hashes the absolute root of the source and the paths of its scope,
+/// relative to the root, in their order; an empty scope means all files.
+/// A source with another scope gets another index, so no index holds the
+/// files of an old scope.
+///
+/// ```
+/// use std::path::{Path, PathBuf};
+///
+/// use offload_core::SourceKey;
+///
+/// let key = SourceKey::new(Path::new("/home/me/lib"), &[PathBuf::from("crates/a")])?;
+/// assert_eq!(key.as_str().len(), 64);
+/// assert_ne!(key, SourceKey::new(Path::new("/home/me/lib"), &[])?);
+/// # Ok::<(), offload_core::KeyError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceKey(HexDigest);
+
+impl SourceKey {
+    /// Derives the key from the root of a source and its scope.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::RelativePath`] when `root` is not absolute.
+    pub fn new(root: &Path, scope: &[PathBuf]) -> Result<Self, KeyError> {
+        if !root.is_absolute() {
+            return Err(KeyError::RelativePath(root.to_path_buf()));
+        }
+        let fields = [
+            KeyKind::Source.domain(),
+            root.as_os_str().as_encoded_bytes(),
+        ]
+        .into_iter()
+        .chain(scope.iter().map(|path| path.as_os_str().as_encoded_bytes()));
+        Ok(Self(HexDigest::of(fields)))
+    }
+
+    /// The key as a folder name: 64 lowercase hex characters.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 /// A path that cannot give a workspace key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyError {
@@ -135,12 +184,13 @@ impl Display for KeyError {
 
 impl Error for KeyError {}
 
-/// The two key kinds. Each hashes a different domain tag, so a repository
-/// key never equals a worktree key, even for the same path.
+/// The key kinds. Each hashes a different domain tag, so a repository key
+/// never equals a worktree key, even for the same path.
 #[derive(Clone, Copy)]
 enum KeyKind {
     Repository,
     Worktree,
+    Source,
 }
 
 impl KeyKind {
@@ -148,6 +198,7 @@ impl KeyKind {
         match self {
             Self::Repository => b"cargo-offload repository key v1",
             Self::Worktree => b"cargo-offload worktree key v1",
+            Self::Source => b"cargo-offload source key v1",
         }
     }
 }
@@ -159,8 +210,7 @@ struct HexDigest(String);
 impl HexDigest {
     const LEN: usize = 64;
 
-    /// Hashes the domain tag, the client ID, and the path bytes. Each field
-    /// has a length prefix, so no two inputs give the same byte stream.
+    /// Hashes the domain tag, the client ID, and the path bytes.
     ///
     /// On Unix the path bytes are the raw bytes of the path, so a path that
     /// is not UTF-8 still gets a key. Version 1 supports Linux clients only
@@ -169,12 +219,18 @@ impl HexDigest {
         if !path.is_absolute() {
             return Err(KeyError::RelativePath(path.to_path_buf()));
         }
-        let mut hasher = Sha256::new();
-        for field in [
+        Ok(Self::of([
             kind.domain(),
             client.as_bytes().as_slice(),
             path.as_os_str().as_encoded_bytes(),
-        ] {
+        ]))
+    }
+
+    /// Hashes `fields`. Each field has a length prefix, so no two inputs
+    /// give the same byte stream.
+    fn of<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut hasher = Sha256::new();
+        for field in fields {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
         }
@@ -187,7 +243,7 @@ impl HexDigest {
             text.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
         debug_assert_eq!(text.len(), Self::LEN, "SHA-256 gives 32 bytes");
-        Ok(Self(text))
+        Self(text)
     }
 
     fn as_str(&self) -> &str {

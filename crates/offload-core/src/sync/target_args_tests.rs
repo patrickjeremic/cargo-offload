@@ -45,6 +45,18 @@ fn each_form_of_the_metadata_options_is_forwarded_in_order() {
         ]
     );
     assert_eq!(args.target_dir(), None);
+    // Another manifest gets the same options without `--manifest-path`.
+    assert_eq!(
+        args.config_args(),
+        [
+            "--config",
+            "build.jobs=2",
+            "--config=profile.dev.debug=0",
+            "-Z",
+            "unstable-options",
+            "-Zbuild-std",
+        ]
+    );
 }
 
 #[test]

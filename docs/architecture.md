@@ -131,6 +131,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     src/                    work tree; Cargo runs here
       .git                  file that names git/ (D-043)
       target/               plain target folder, never an mbx-managed target (D-045)
+    outside/                path dependencies outside the worktree, at their absolute local paths; index in git/outside-index
     calls/                  call markers of the calls since the last finished sync (D-039)
     settled, settled-units  calls whose units have their T, and each such unit with its T (D-043)
     target                  target folder of the last report (D-043)

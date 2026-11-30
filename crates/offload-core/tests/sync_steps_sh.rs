@@ -84,7 +84,7 @@ fn parallel_first_calls_create_one_repository() {
             )
             .guard(start_gate(&ready_path, &gate_path));
             let script = sync
-                .apply_to(builder, &plan, &FileTimes::new(TimeScope::All))
+                .apply_to(builder, &plan, &FileTimes::new(TimeScope::All), None)
                 .build();
             let mut child = Command::new("sh")
                 .arg("-c")

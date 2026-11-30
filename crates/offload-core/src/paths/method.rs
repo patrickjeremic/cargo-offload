@@ -105,7 +105,8 @@ pub enum NamespaceRefusal {
     /// `unshare --map-user` cannot return to the remote user in the new
     /// root; it needs util-linux 2.38.
     MapUser,
-    /// The local `CARGO_HOME` and the local worktree lie inside each other.
+    /// Two of the local paths (the local `CARGO_HOME`, the local worktree,
+    /// the folders of the outside paths) lie inside each other.
     NestedPaths,
 }
 
@@ -159,7 +160,10 @@ impl NamespaceRefusal {
             Self::MapUser => {
                 "`unshare --map-user` failed in the namespace; it needs util-linux 2.38 or later"
             }
-            Self::NestedPaths => "the local CARGO_HOME and the worktree lie inside each other",
+            Self::NestedPaths => {
+                "two of the local CARGO_HOME, the worktree, and the outside path folders lie \
+                 inside each other"
+            }
         }
     }
 

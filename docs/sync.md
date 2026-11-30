@@ -18,6 +18,7 @@ The tool keeps its own git state in two places, so that all worktrees of a repos
 |---|---|---|
 | Object folder | `<common git dir>/cargo-offload/objects` | All worktrees of the repository |
 | Index | `<git dir>/cargo-offload/index` | One worktree |
+| Indexes of the other sources | `<git dir>/cargo-offload/sources/<key>/index` | One worktree |
 
 `<common git dir>` is the folder that `git rev-parse --git-common-dir` prints. `<git dir>` is the folder that `git rev-parse --git-dir` prints.
 
@@ -27,9 +28,9 @@ For each snapshot, the tool runs git with these variables:
 |---|---|
 | `GIT_INDEX_FILE` | `<git dir>/cargo-offload/index` |
 | `GIT_OBJECT_DIRECTORY` | `<common git dir>/cargo-offload/objects` |
-| `GIT_ALTERNATE_OBJECT_DIRECTORIES` | the object folder of the user repository |
+| `GIT_ALTERNATE_OBJECT_DIRECTORIES` | the object folder of the user repository, and those of the repositories of the other sources |
 
-Then it runs `git ls-files`, `git add -A` without the Cargo target folders, `git write-tree`, and `git commit-tree`.
+Then it runs `git ls-files`, `git add -A` without the Cargo target folders and the nested repositories, `git write-tree`, and `git commit-tree`. A nested repository and the path dependencies outside the repository are sources of their own, each with its own index, whose trees join the snapshot (see [Submodules](#submodules) and [Path dependencies outside the repository](#path-dependencies-outside-the-repository)).
 
 - The index persists between calls. git hashes only the files with changed file status, so the cost is close to `git status`.
 - New objects go to the folder of the tool. The refs, the index, and the object store of the user stay unchanged.
@@ -43,9 +44,9 @@ Then it runs `git ls-files`, `git add -A` without the Cargo target folders, `git
   4. the folder of `MBX_TARGET_DIR` when it lies in the worktree: mbx sets it for the workspace of the call, whose `target` link can still point to an empty folder.
 
   `git add` gets the folders with an untracked file as `:(top,exclude,literal)` pathspecs, so it never hashes them; an ignored folder needs none, and git refuses a pathspec that names an ignored path. When the tool index holds a file of one, `git rm -r --cached` removes it. An untracked folder without a tag and without a profile folder is a source folder and goes into the snapshot.
-- The snapshot turns the Git LFS filter off, so the remote host receives the file content and not the LFS pointers.
+- The snapshot holds the bytes on disk: git applies no attribute and no line-ending setting. A clean filter (Git LFS, git-crypt), the conversion of `text` and `eol`, `ident`, and `working-tree-encoding` would otherwise change what the remote host builds, and the content would differ from the local file. The tool sets `GIT_ATTR_SOURCE` to the empty tree, so git reads no `.gitattributes` file of the work tree, `GIT_ATTR_NOSYSTEM=1`, `core.attributesFile=/dev/null`, and `core.autocrlf=false`. The empty tree follows the object format of the repository (`git rev-parse --show-object-format`). The remote checkout and its index refresh run with the same settings, so they write the bytes of the snapshot unchanged. `$GIT_DIR/info/attributes` of the user repository still applies: git reads it above all other attributes, and no setting turns it off. `GIT_ATTR_SOURCE` needs git 2.41 or later on both sides (release notes of 2.41.0: "git --attr-source=<tree> cmd"); an older git applies the attributes of the work tree.
 - `GIT_ALTERNATE_OBJECT_DIRECTORIES` separates its entries with `:`. A path with `:` goes in C-style double quotes, which git removes.
-- `git commit-tree` runs with `--no-gpg-sign`, the fixed author and committer `cargo-offload`, and the fixed time `@0 +0000`. The snapshot ID then depends only on the tree. An unchanged tree gives the same snapshot, and the identity of the user never reaches the remote host.
+- `git commit-tree` runs with `--no-gpg-sign`, the fixed author and committer `cargo-offload`, and the fixed time `@0 +0000`. The snapshot ID then depends only on the tree, and on the outside tree when the call has outside paths. An unchanged tree gives the same snapshot, and the identity of the user never reaches the remote host.
 - The snapshot carries the local file times, in nanoseconds, so the remote work tree has the same times as the local one (D-043). It takes the time of each regular file that is new since the last snapshot (untracked in the tool index) or whose file status differs from the tool index (`git diff-files --name-only`, which reads no content), or of every listed file when the remote host needs all times. The client reads each time with `lstat` before `git add` reads the content, so a file that changes in between reaches the remote host with its new content and an older time; the local file is then newer, and local Cargo builds again instead of taking the old build as fresh. The times reach the remote host in the script of the call; the remote script sets them after the checkout. See [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host).
 
 Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. The user object store kept 26 files before and after, and `git status` stayed clean.
@@ -76,7 +77,7 @@ Both reduced packs applied correctly into the shared bare repository on `hetzner
 
 The remote host keeps one bare repository for each repository, `repos/<repository key>/repo.git`. Each worktree has its own work tree, index, and ref. See [Remote layout](architecture.md#remote-layout).
 
-The remote script indexes the pack into the shared `repo.git` and updates `refs/offload/<worktree key>`. Then it runs `git read-tree --reset -u <snapshot>` with `GIT_INDEX_FILE` set to the index of that worktree, `ws/<worktree key>/git/index`, and `GIT_WORK_TREE` set to its work tree. It writes the `.git` file of the work tree and sets the local file times that the call carries (see [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host)).
+The remote script indexes the pack into the shared `repo.git` and updates `refs/offload/<worktree key>`. Then it runs `git read-tree --reset -u <snapshot>` with `GIT_INDEX_FILE` set to the index of that worktree, `ws/<worktree key>/git/index`, and `GIT_WORK_TREE` set to its work tree. It writes the `.git` file of the work tree and sets the local file times that the call carries (see [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host)). The outside tree goes into `ws/<worktree key>/outside/` in the same way (see [Path dependencies outside the repository](#path-dependencies-outside-the-repository)).
 
 - `read-tree --reset -u` writes only the files with changed content. Unchanged files keep their file times and inodes, so Cargo does not rebuild them.
 - It deletes the files that the snapshot removed and restores tracked files that changed on the remote host. Untracked files, for example `target/`, stay.
@@ -108,8 +109,8 @@ The client records, for each host and repository, the last snapshot that the rem
 
 The tool index can name a blob that only the object folder of the user holds, for example a change that the user staged and then unstaged. No ref of the user reaches that blob, so `git gc` of the user can remove it. The next snapshot or pack then fails.
 
-- After exit code 128 from `write-tree`, from the helper `commit-tree`, or from `pack-objects`, the client looks for missing objects. It reads no message of git: `git write-tree --missing-ok` writes the tree of the index without a check, and `git rev-list --objects --missing=print <tree> <assumed snapshots>` prints each missing object with a leading `?`.
-- When an object is missing, the client deletes the tool index and forgets all confirmed snapshots of the host. It then takes one full snapshot, which hashes every file again, and sends a full pack. A second failure is an error.
+- After exit code 128 from `write-tree` of any source, from the helper `commit-tree`, or from `pack-objects`, the client looks for missing objects. It reads no message of git: `git write-tree --missing-ok` writes the tree of the failed index without a check, and `git rev-list --objects --missing=print` prints each missing object of that tree, or of the snapshot and the assumed snapshots after a failed pack, with a leading `?`.
+- When an object is missing, the client deletes the tool index and the indexes of the other sources, and forgets all confirmed snapshots of the host. It then takes one full snapshot, which hashes every file again, and sends a full pack. A second failure is an error.
 
 Checked on 2026-11-27 with git 2.54.0, after `git add`, `git reset`, and `git gc --prune=now` in the user repository:
 
@@ -118,14 +119,42 @@ Checked on 2026-11-27 with git 2.54.0, after `git add`, `git reset`, and `git gc
 - A full pack printed `unable to read <blob>` and exited with 128.
 - `rev-list --objects --missing=print` exited with 0 and printed `?<blob>`. It also printed a missing commit as `?<commit>`.
 
-## Inputs outside the snapshot
+## Submodules
 
-- Submodules: `git add` stores only a commit pointer. The tool snapshots each submodule and joins the trees.
-- Path dependencies outside the repository: the tool finds them with `cargo metadata`. It syncs them with the same relative layout.
+`git add` stores a nested repository as a gitlink, a commit pointer, and the remote checkout would leave its folder empty. The snapshot therefore takes the files of each nested repository as regular entries of the tree:
+
+- A nested repository is a folder that is the top of a work tree of its own: an initialized submodule, or another repository inside the worktree. `git ls-files --others` lists it as `<folder>/`, or the tool index holds it as a gitlink from a snapshot before; `git rev-parse --show-toplevel` in the folder names the folder itself.
+- `git add` of the parent leaves it out with an excluding pathspec, and `git rm --cached` removes a gitlink of it from the tool index. git therefore never needs a commit of it, so a nested repository without a commit works as well.
+- The nested repository is a source of its own: git hashes its files on disk with its own index, `<git dir>/cargo-offload/sources/<key>/index`, its ignore rules, its target folders, and its uncommitted and untracked files, as for the worktree. The key hashes its absolute path. Its own nested repositories follow in the same way, so submodules of submodules work.
+- The client joins the tree of each source into the tree of its parent with an index of its own (`<git dir>/cargo-offload/join-index`): `git read-tree <parent tree>`, then `git read-tree --prefix=<folder>/ <tree>` for each nested repository, then `git write-tree`. A repository without a nested repository needs no join.
+- The object folder of each nested repository is an alternate of every git call of the snapshot and of the pack, so a blob that it holds is never copied into the tool objects.
+- The times of its files carry their path below the worktree (D-043).
+- The snapshot removes the index of a source that it did not use, so a source that comes back gets the times of all its files.
+- A submodule without a checkout has an empty folder locally, which git does not list, so the snapshot holds nothing of it. The remote work tree has no folder there, and Cargo sees no package in either place.
+- Build scripts that call git in the remote work tree see the files of a submodule as files of the snapshot, not as a submodule.
+
+## Path dependencies outside the repository
+
+A path dependency can lie outside the worktree, for example a sibling crate `../lib`. The client finds these packages with the local `cargo metadata --no-deps --format-version 1` in the folder of the call, with the arguments of the command that move the workspace (`--manifest-path`, `--config`, `-Z`; see [Target folder](target-sync.md#target-folder)):
+
+- The members of the workspace are needed, and so is each path dependency of a needed package. For each needed path dependency that no output listed, the client asks `cargo metadata --no-deps --manifest-path <folder>/Cargo.toml` with the same `--config` and `-Z` arguments, so the path dependencies of path dependencies count too. `OutsidePaths` in `offload-core` holds the decision.
+- `--no-deps` resolves no registry and writes no `Cargo.lock`, so the questions need neither the network nor a local crate folder. Each folder is asked at most once. One question took 16 ms locally ([The mbx check lane](target-sync.md#the-mbx-check-lane)).
+- Each needed package outside the worktree is an outside path. A package that inherits values from its workspace needs the root manifest, so the `Cargo.toml` of a workspace root outside the worktree is an outside path too, but not the other members of that workspace. A path inside another outside package folder adds nothing, and a folder that holds the worktree cannot go to the remote host beside it: such an outside path is left out, and remote Cargo fails on it.
+- A failed `cargo metadata` stops the call with its error: local Cargo cannot build the workspace either, so the call could not continue locally.
+- `[patch]` entries with a `path` do not appear in `cargo metadata --no-deps`, so the client reads them itself, with the TOML parser `toml` 0.9 (already in `Cargo.lock`): from the workspace root manifest, relative to its folder; from each `.cargo/config.toml` and old `.cargo/config` from the folder of the call up to `/`, and from `config.toml` and `config` in the local `CARGO_HOME`, each relative to the folder that holds its `.cargo` or `CARGO_HOME` folder, as Cargo resolves paths of its configuration; and from each `--config` argument, a file relative to the folder that holds its folder, else a TOML value relative to the folder of the call. Cargo loads each patched package, used or not, so each patched folder is needed, with its own path dependencies. A file that does not exist adds nothing.
+
+The outside paths go into the snapshot as sources of their own, so they take part in the file times of D-043 and in the rules for target folders:
+
+- The outside paths in one repository form one source: the root of the repository, its ignore rules, and the outside paths as pathspecs, with an index for each repository and set of paths. Its nested repositories join as for the worktree.
+- The outside paths in no repository form one source for each folder that holds them, with an empty bare repository of the tool in `sources/<key>/git` as `GIT_DIR` and the folder as `GIT_WORK_TREE`. Only the ignore files in the folder and the global ignore file of the user apply.
+- The client joins the trees of these sources into the outside tree, each one at its absolute path without the leading `/`, and writes a commit of it, with the fixed identity and time of the snapshot. The snapshot commit names that commit as its only parent. One snapshot ID therefore still names all content: the confirmed state, `stale tree`, and the pack stay as they are, and a pack of the snapshot carries the outside tree. The helper commit also gets the parents of the assumed snapshots as parents, so a changed outside file goes as a delta.
+- On the remote host, `ws/<worktree key>/outside/` gets the outside tree with its own index, `ws/<worktree key>/git/outside-index`, in the same way as the work tree, with the times of its files. A snapshot without outside paths removes both.
+- In the mount namespace, each folder that holds outside paths appears at its local path, so the relative layout and the absolute paths are the same as locally (see [Same paths](target-sync.md#same-paths)). The direct method and no method keep the work tree at its remote path, so a relative path out of it leads into the workspace folder, not to the outside paths. There, the client prints one line on each call that names the folders, and remote Cargo fails on them.
+- Build scripts that call git see the outside tree as the parent of `HEAD`.
 
 ## Object growth
 
-The commits have no parent. After a prune, the local object folder and `repo.git` keep only the objects of the last confirmed snapshot of each worktree. Pruning holds the repository lock, so it never runs during a sync.
+The commits have no parent, besides the commit of the outside tree that a snapshot with outside paths names, which has none itself. After a prune, the local object folder and `repo.git` keep only the objects of the last confirmed snapshot of each worktree. Pruning holds the repository lock, so it never runs during a sync.
 
 A pack against a commit without a shared history must exclude the tree of that commit, not only the commit:
 
