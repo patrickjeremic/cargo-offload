@@ -240,6 +240,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: The remote script reports the fingerprint files that Cargo wrote in this call. Remaining gap: after a local `cargo clean`, units outside the current command get the remote build time, so an edit made during that earlier remote build can look fresh.
 - Amendment (2026-11-30, agent, from the intent of the user): The rule applies to whole Cargo units, not to single fingerprint files: a unit folder `build/<pkg>/<hash>/` in the new layout, or all files with that hash in the old layout. A unit that this call did not write and that exists locally is excluded from the transfer, so its local outputs and times stay. The reason: the fingerprint hash does not include the source content, so old remote outputs next to a kept local fingerprint would look fresh. Uplifted files always sync, because local Cargo links them again for fresh units; until the next local Cargo call, an uplifted file can hold the remote output. A local flag for each worktree marks an interrupted sync; the next sync then excludes nothing, which gives the same gap as after `cargo clean`.
 - Amendment (2026-11-30, agent, from the intent of the user): Each unit gets the T of the call that built it, also when that call ended without a sync (Ctrl-C, a lost connection). Each call leaves a marker file on the remote host, named by its T; the client maps each unit to the newest marker that is not newer than the unit. After a completed sync, the client removes the markers up to this call, so their number is bounded by the calls since the last completed sync. This replaces the local flag for an interrupted sync. Before, a unit built in an unsynced call kept its stale local copy, and local Cargo rebuilt it (seen on `hetzner`: `Dirty s10lib … the file crates/s10lib/src/lib.rs has changed`).
+- Amendment (2026-11-30, agent, from the intent of D-039): All files of a unit that a call wrote get T, not only its fingerprint files. Cargo compares the files that a build script generates in `OUT_DIR`, and `run/stdout` of a build script with `rerun-if-changed`, against the dep-info file; with T only on the fingerprint, these files were newer and the unit rebuilt (`Dirty gen: the file …/out/gen.rs has changed`).
 - Owning architecture section: [Timestamps](target-sync.md#timestamps)
 
 **D-040 - Cargo names the target folder that syncs**
@@ -266,6 +267,39 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: The user proposed "a 'cargo offload tui' command that shows a tui for the entire system … Showing all builds in flight" and chose it as the only view. Agents keep their plain output, and the user sees the builds of all agents in one place.
 - Consequences/constraints: Version 1 shows the calls of this machine only; a view of all calls on a remote host is a follow-up. The refresh rate, the number of output lines that a call keeps, and the time that a finished call stays visible are limits that need the user's agreement.
 - Owning architecture section: [Command surface](architecture.md#command-surface)
+
+**D-043 - The remote host works in the local file times**
+- Status: Accepted
+- Decision: The snapshot carries the local file times, the remote work tree gets them, remote Cargo lists the package files through a `.git` file that points to the tool index, and the units of each call get T on the remote host too. Planned as its own slice before submodules and plain mode.
+- Alternatives considered: Accept that doc units and build-script runs without `rerun-if` lines of path packages rebuild locally, and document it. Rewrite the synced fingerprints (not possible: the value is part of a private hash that also enters every dependent unit; proven with Cargo 1.100).
+- Rationale: For a path package, Cargo puts the newest source file time into the fingerprint of these units, so they never stay `Fresh` after a sync. The user chose the recommended long-term fix.
+- Consequences/constraints: Build scripts that call git see the helper commit, not the local HEAD. The remote host loses its own protection against backdated file times, the same weakness that local Cargo has.
+- Owning architecture section: [Timestamps](target-sync.md#timestamps)
+
+**D-044 - mbx does not share `OUT_DIR` in calls of the tool**
+- Status: Accepted
+- Decision: In the namespace, the script sets `MBX_SHARE_OUT_DIR=0`, so the output of build scripts stays in the synced target. A way to keep this sharing is a follow-up after version 1.
+- Alternatives considered: Mirror the mbx cache at the local path and copy its entries into the local mbx cache.
+- Rationale: mbx moves `OUT_DIR` into its cache under the remote home, which does not exist locally, so dependent units rebuild (dlint: `the file /home/ko1N/.cache/mbx/out-dirs/…/private.rs is missing`). User: "turn it off for now but put this on the backlog for post-v1."
+- Consequences/constraints: On the remote host, crates that read `OUT_DIR` share less across checkouts.
+- Owning architecture section: [What syncs](target-sync.md#what-syncs)
+
+**D-045 - The remote target is a plain folder of the tool**
+- Status: Accepted
+- Decision: On the remote host, the target folder of a workspace is a plain folder in the tool workspace, never an mbx-managed target. After version 1, the tool may take over the parts of mbx that it needs, such as sharing build content between workspaces, so that it does not depend on mbx in the dev shell.
+- Alternatives considered: A change in mbx that tells it the real checkout path. Leave the deletion and only document it.
+- Rationale: The mbx collection removes a target whose checkout path does not exist. The checkout path exists only in the namespace, so mbx removed 10 of 12 remote targets on `hetzner`. User: "maybe we can manually mimic some parts of what mbx does and don't have to rely on it being present in the dev shell?"
+- Consequences/constraints: `cargo offload gc` removes these folders with their workspace.
+- Amendment (2026-11-30, user): The tool is an extension analogous to mbx, not a replacement for it. It takes the ideas of mbx that work and fits them to its own use case, without full vertical integration. User: "ultimately our tool is an extension analogous to mbx, we dont need full vertical integration but can just take what works and fit it to our (different) use case."
+- Owning architecture section: [Target sync](target-sync.md#goal)
+
+**D-046 - The tool warns about differing tracked environment variables**
+- Status: Accepted
+- Decision: After a sync, the client compares the environment values that the synced build-script fingerprints track with its own environment, and prints one line for each differing variable. `doctor` shows the same check. The user removes the global `CPATH`, `LIBRARY_PATH`, `PKG_CONFIG_PATH`, and `OPENSSL_*` exports from the home-manager configuration.
+- Alternatives considered: Only remove the exports, without a warning. Forward the local values to the remote host (the paths may not exist there).
+- Rationale: The home-manager session exported these variables, `nix develop` keeps the outer environment, and tree-sitter crates in dlint rebuilt locally because `CPATH` differed. The dev shell derivation was the same on both sides.
+- Consequences/constraints: The warning names the variable, not its value.
+- Owning architecture section: [Timestamps](target-sync.md#timestamps)
 
 ## Workflow
 
