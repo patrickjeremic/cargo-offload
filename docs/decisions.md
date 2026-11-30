@@ -415,3 +415,19 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: The evaluation touches the network only when flake inputs are missing locally. An overall timeout would also stop a valid first evaluation that fetches a large input over a slow link. The user chose the Nix limits (2026-11-27).
 - Consequences/constraints: A command waits for the evaluation before it accepts a result (D-021), so a stalled evaluation delays the command until Nix gives up or the user presses Ctrl-C.
 - Owning architecture section: [Evaluation on the local machine](environment.md#evaluation-on-the-local-machine)
+
+**D-049 - Limits of the rustup download in plain mode**
+- Status: Accepted
+- Decision: The download of `rustup-init` on the remote host has a connect timeout of 30 s and stops when it makes no progress for 60 s. It has no total time limit. `rustup toolchain install` keeps the retry and timeout behavior of rustup.
+- Alternatives considered: A total time limit for the download.
+- Rationale: The connect timeout is the same as the SSH connect timeout (D-029), and the stall time is the same as the watchdog (D-027). A large download over a slow line is valid, so only a stall stops it; Ctrl-C stops it at any time. The user agreed the values on 2026-11-30.
+- Consequences/constraints: The defaults of rustup decide the limits of the toolchain download.
+- Owning architecture section: [Plain mode](environment.md#plain-mode)
+
+**D-050 - Limits of the dashboard**
+- Status: Accepted
+- Decision: `cargo offload tui` redraws every 250 ms, and each call publishes its state at most every 250 ms. Each call keeps its last 1000 lines of Cargo output for the dashboard. A finished call stays visible for 10 minutes.
+- Alternatives considered: None proposed.
+- Rationale: Four updates a second keep progress bars fluid and cost one small file write for each call. 1000 lines hold a long compile error. 10 minutes give time to look at the result after a build ends. The user agreed the values on 2026-11-30.
+- Consequences/constraints: Output beyond 1000 lines stays in the terminal of the call only.
+- Owning architecture section: [Command surface](architecture.md#command-surface)
