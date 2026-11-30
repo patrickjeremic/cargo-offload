@@ -85,7 +85,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 3
   Parallel: yes - touches only the sync modules; Track B touches only the environment modules.
 
-- [ ] Slice 5 (Track C): Submodules and path dependencies outside the repository
+- [x] Slice 5 (Track C): Submodules and path dependencies outside the repository
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout. The snapshot takes the raw file content with no git attributes applied, so no clean filter (for example git-crypt) and no line-ending conversion changes what the remote host builds.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.

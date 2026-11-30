@@ -330,6 +330,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Only document it. Refuse `run` in plain mode whenever the client is NixOS and the host is not.
 - Rationale: In plain mode, a host such as Arch Linux builds programs for `/lib64/ld-linux-x86-64.so.2`, which NixOS does not have, so they fail to start with "Could not start dynamically linked executable". Builds, tests, and the local continuation still work. The user chose the recommended check on 2026-11-30.
 - Consequences/constraints: A statically linked program passes. When the tool cannot tell which program Cargo starts, it skips the check.
+- Amendment (2026-11-30, agent, from the intent of the user): NixOS installs a stub loader at `/lib64/ld-linux-x86-64.so.2` by default (`environment.stub-ld`), which only prints "Could not start dynamically linked executable" and exits 127. The check therefore also treats a loader as missing when its canonical path is a Nix store path whose name after the hash starts with `stub-ld`; a loader of `programs.nix-ld` passes. The check reads names only and starts no process.
 - Owning architecture section: [Plain mode](environment.md#plain-mode)
 
 ## Workflow
