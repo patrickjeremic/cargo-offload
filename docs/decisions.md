@@ -454,3 +454,11 @@ This file records the decisions of the user, with the reason and the history of 
 - Amendment (2026-11-30, user): The output in the dashboard is colored and live: remote Cargo always runs with colors and its progress bar, and the dashboard shows them, with the progress line updated in place. The terminal of a call gets the colors and the progress bar only when it is a terminal; otherwise the client removes them, so the plain output of agents and scripts stays as before. User: "colored bash output that would be kind of 'live' would also be cool". Planned as its own slice after the design slice, because it changes the data path of every call.
 - Amendment (2026-11-30, user): The crate count also counts Cargo's `Checking` lines and shows them as crates checked, so `check` and `clippy` calls have a count too. The user approved the design from captures of two parallel calls on `hetzner`. The dashboard honours `NO_COLOR`.
 - Owning architecture section: [Command surface](architecture.md#command-surface)
+
+**D-053 - The plain output holds back at most 4 KiB of an unfinished line**
+- Status: Accepted
+- Decision: When a local output stream is not a terminal, the client holds back the unfinished line, because a later carriage return can overwrite it with Cargo's progress bar. Once the held line reaches 4 KiB, the client writes it out and stops holding it.
+- Alternatives considered: No bound.
+- Rationale: Without a bound, output without a newline would grow memory without a limit. A Cargo progress line is at most the progress width wide, so the plain output still equals the output of Cargo without colors and progress. The value is the same as D-051. The user agreed on 2026-11-30.
+- Consequences/constraints: A line longer than 4 KiB that a carriage return later overwrites stays in the plain output.
+- Owning architecture section: [Command surface](architecture.md#command-surface)
