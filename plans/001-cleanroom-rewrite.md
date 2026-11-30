@@ -89,7 +89,7 @@ Target workflow: agent-orchestration
   Goal: Sync inputs that the plain snapshot does not contain.
   Acceptance: Submodule content reaches the remote work tree. Path dependencies outside the repository, found with `cargo metadata`, reach the remote host with the same relative layout. The snapshot takes the raw file content with no git attributes applied, so no clean filter (for example git-crypt) and no line-ending conversion changes what the remote host builds.
   Verification: Shell tests with a fixture repository that has one submodule and one outside path dependency.
-  Depends on: Slice 12c
+  Depends on: Slice 12d
   Parallel: yes - touches only the sync modules; Slice 7 touches only the environment modules.
 
 - [x] Slice 6 (Track B): Nix mode
@@ -103,7 +103,7 @@ Target workflow: agent-orchestration
   Goal: Run Cargo through rustup when the project has no flake.
   Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`; the download of `rustup-init` has a connect timeout of 30 s, stops after 60 s without progress, and has no total limit (D-049). Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup installation publishes its phase to the dashboard (D-042).
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
-  Depends on: Slice 12c
+  Depends on: Slice 12d
   Parallel: yes - touches only the environment modules; Slice 5 touches only the sync modules.
 
 - [x] Slice 8: End-to-end Cargo command (join gate)
@@ -178,10 +178,17 @@ Target workflow: agent-orchestration
 
 - [ ] Slice 12c: Dashboard design
   Goal: The dashboard gets its own look, as the user chose from a mockup (D-052).
-  Acceptance: Keys stay as in `mbx tui`. Each running call is a card: project, command, host, elapsed time; a phase stepper (done phases marked, the current phase highlighted, later phases dim); the current Cargo line and the count of `Compiling` lines; during the upload and the target sync a progress bar with bytes, speed, and the time left when the total is known. The header shows the total upload and download speed with curves over the last 5 minutes. Finished calls are one line each with ✓ or ✗, the command, the time, and the exit code. The selected call's output stays below. The layout adapts to narrow terminals.
+  Acceptance: Keys stay as in `mbx tui`. The look follows kvim (D-052 amendment): no boxed or rounded containers, thin straight separator lines, a tinted header bar and a tinted status bar with the key hints, the selected call as a highlighted line, kvim's palette. Each running call is a block: project, command, host, elapsed time; a phase stepper (done phases marked, the current phase highlighted, later phases dim); the current Cargo line and the count of `Compiling` lines; during the upload and the target sync a progress bar with bytes, speed, and the time left when the total is known. The header shows the total upload and download speed with curves over the last 5 minutes. Finished calls are one line each with ✓ or ✗, the command, the time, and the exit code. The selected call's output stays below and follows the newest line; scrolling up pauses that, End resumes it, and a newly selected call starts at the newest line. The layout adapts to narrow terminals.
   Verification: Rendering tests with ratatui's TestBackend for running, finished, narrow, and empty states; tests of the speed history and the crate count. A capture of two parallel calls in a real terminal, with colors, shown to the user before the commit.
   Depends on: Slice 12b
   Parallel: no - changes the dashboard that the next slices publish to.
+
+- [ ] Slice 12d: Colored and live output
+  Goal: The dashboard shows Cargo's colors and its live progress bar for every call, also for calls of agents (D-052 amendment).
+  Acceptance: Remote Cargo always runs with colors and its progress bar (`CARGO_TERM_COLOR=always`, `CARGO_TERM_PROGRESS_WHEN=always`, a progress width taken from the local terminal or a fixed display width without one). The dashboard copy keeps the colors and replaces the progress line in place; the crate count uses Cargo's `n/total` when the progress line gives it. When the local stdout or stderr is a terminal, the call passes the bytes through unchanged. When it is not a terminal, the client removes color codes and progress lines, so the plain output equals the output of Cargo without colors and progress. The exit code and Ctrl-C do not change.
+  Verification: Tests of the removal with recorded colored Cargo and rustc output, including a progress line, a warning, and an error: the result equals the plain output of the same build. A capture of the dashboard with colored output and a moving progress line, shown to the user before the commit.
+  Depends on: Slice 12c
+  Parallel: no - changes the output path of every call.
 
 - [ ] Slice 13: Cutover
   Goal: Replace the old tool.
