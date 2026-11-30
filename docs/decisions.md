@@ -180,6 +180,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Cross-system support in version 1.
 - Rationale: User: "there is none yet, for now continue with the foucs on linux". No macOS machine is available for tests. Cargo puts the `host:` line of `rustc -vV` into each fingerprint, so a macOS client probably rebuilds a target synced from Linux [inference].
 - Consequences/constraints: Gate: before cross-system support ships, test on a macOS client whether a synced `target/<triple>/` stays `Fresh`. If it does not, cross-system calls copy only the final artifacts into `target/<triple>/<profile>/`.
+- Amendment (2026-11-30, user): The follow-up after version 1 is a macOS client with a remote Mac (the same system), not a Linux host for a macOS client. A Linux host cannot produce macOS binaries, so `run` and the local continuation would never work from a Mac. User: "without producing a proper mac os binary i think it's also not a great solution, so our current 'run' command would never work." Gate: a remote Mac to test on; the remote side then needs macOS support without Linux namespaces.
 - Owning architecture section: [Cross-system use](architecture.md#cross-system-use)
 
 **D-026 - The remote Cargo uses the local paths**
