@@ -99,7 +99,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 3
   Parallel: yes - touches only the environment modules.
 
-- [ ] Slice 7 (Track D): Plain mode with the rustup prompt
+- [x] Slice 7 (Track D): Plain mode with the rustup prompt
   Goal: Run Cargo through rustup when the project has no flake.
   Acceptance: The script uses `rustup` from the remote `PATH`. Without it, the script answers `missing rustup`. The client asks `[y/N]` with no as the default (D-012). On yes, the repeated call installs rustup into `~/.cache/cargo-offload/rustup`; the download of `rustup-init` has a connect timeout of 30 s, stops after 60 s without progress, and has no total limit (D-049). Without an interactive terminal, the tool stops with an error that tells the user to run the command interactively. The rustup installation publishes its phase to the dashboard (D-042).
   Verification: Core tests for the script step and the prompt decision. A shell test with a local `sh` remote and no `rustup` on `PATH` gives `missing rustup`.
