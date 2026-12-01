@@ -347,6 +347,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Refuse SHA-256 repositories with a clear error.
 - Rationale: The client already read SHA-256 repositories, but every call failed with "pack is corrupted", because the remote folders were SHA-1 (closeout review). The user chose support on 2026-12-01.
 - Consequences/constraints: A test uses a real `git init --object-format=sha256` repository. The remote git must support SHA-256 (git 2.29 or later); otherwise the call fails with the error of git.
+- Amendment (2026-12-01, agent, from the intent of the user): Nix cannot evaluate a flake in a SHA-256 git repository (libgit2: "unknown object format 'sha256'"), so a SHA-256 repository works in plain mode only, until Nix supports it. The tool does not evaluate through `path:`, because Nix would then copy the whole folder, target included, into the store on each call.
 - Owning architecture section: [Snapshot](sync.md)
 
 **D-058 - Each call refuses a local rsync older than 3.1.3**
