@@ -341,6 +341,22 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: After an update that changes a format, the first call of each worktree rebuilds on the remote host with a full upload, and the dashboard shows only the calls of the new version. A remote workspace of another layout version is deleted and created again.
 - Owning architecture section: [Remote layout](architecture.md#remote-layout)
 
+**D-057 - Support SHA-256 repositories**
+- Status: Accepted
+- Decision: The remote host creates its git folders (`repo.git`, the git folder of each worktree, and the repository of a plain outside source) in the object format of the local repository, SHA-1 or SHA-256.
+- Alternatives considered: Refuse SHA-256 repositories with a clear error.
+- Rationale: The client already read SHA-256 repositories, but every call failed with "pack is corrupted", because the remote folders were SHA-1 (closeout review). The user chose support on 2026-12-01.
+- Consequences/constraints: A test uses a real `git init --object-format=sha256` repository. The remote git must support SHA-256 (git 2.29 or later); otherwise the call fails with the error of git.
+- Owning architecture section: [Snapshot](sync.md)
+
+**D-058 - Each call refuses a local rsync older than 3.1.3**
+- Status: Accepted
+- Decision: Before the target sync, the client checks the version of the local rsync once for each call. Below 3.1.3, it stops with an error that names the found and the needed version.
+- Alternatives considered: Only `doctor` warns.
+- Rationale: The target sync compares file times in nanoseconds (`--modify-window=-1`, D-039 amendment). An older receiving rsync compares whole seconds, so a unit rebuilt twice within one second would stay stale locally. The user chose "never stale code" on 2026-12-01.
+- Consequences/constraints: The flake package brings its own rsync. A `cargo install` on an old system needs a newer rsync on `PATH`.
+- Owning architecture section: [Target sync](target-sync.md)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**
@@ -484,3 +500,12 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: Without a bound, output without a newline would grow memory without a limit. A Cargo progress line is at most the progress width wide, so the plain output still equals the output of Cargo without colors and progress. The value is the same as D-051. The user agreed on 2026-11-30.
 - Consequences/constraints: A line longer than 4 KiB that a carriage return later overwrites stays in the plain output.
 - Owning architecture section: [Command surface](architecture.md#command-surface)
+- Amendment (2026-12-01, user): On Ctrl-C (SIGINT), the client writes the held line out before it exits, without color codes or progress, as at the normal end of the stream. Before, the held line was lost.
+
+**D-056 - One `touch` call of the time step takes at most 128 KiB of path text**
+- Status: Accepted
+- Decision: The remote time step splits each group of files with the same time into batches of at most 128 KiB of argument text, with one `touch` call for each batch.
+- Alternatives considered: One `touch` call for each time group, without a bound.
+- Rationale: The closeout review showed that one call with 60,000 paths fails with "Argument list too long". 128 KiB is far below the Linux limit of about 2 MB and below the 128 KiB limit of older kernels and BSD systems, and one batch still holds about 2,000 paths. The user agreed on 2026-12-01.
+- Consequences/constraints: A path longer than 128 KiB goes into a batch of its own.
+- Owning architecture section: [Timestamps](target-sync.md#timestamps)
