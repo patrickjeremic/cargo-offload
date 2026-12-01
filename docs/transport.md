@@ -194,6 +194,7 @@ The report starts with a marker line: an ASCII record separator (byte 0x1e), `ca
 | `target <folder>` | The target folder that `--target-dir` or `cargo metadata` named, relative to the work tree as Cargo sees it, unresolved (see [Target folder](target-sync.md#target-folder)) |
 | `target-outside <path>` | The target folder that `--target-dir` or `cargo metadata` named, outside the work tree |
 | `metadata-error <line>` | Without a folder: one line of the output of `cargo metadata`, which holds its error |
+| `metadata-repeated` | Cargo failed and `cargo metadata` then failed with byte-for-byte identical standard error, so the client does not print it again |
 | `call <T> <time>` | A call marker: the local time T of its call, and its remote file time from `find -printf '%T@'` |
 | `profile <folder>` | A profile folder of the remote target folder: a folder one or two levels below it that holds `.cargo-lock` |
 | `unit <folder> <time>` | A fingerprint file of a unit without a valid record, whose change time (ctime) is not before the oldest call marker, as its unit folder (`<profile>/build/<package>/<hash>` or `<profile>/.fingerprint/<name>-<hash>`) and its ctime from `find -printf '%C@'`. A unit has one line for each such file. The ctime, because the script sets the modification time of the units to T (see [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host)). |
@@ -208,6 +209,7 @@ The report starts with a marker line: an ASCII record separator (byte 0x1e), `ca
 - The script compares the ctimes with the file times of the markers as text, with `awk`, so the remote clock does not matter.
 - The script takes the folder from the `target_directory` right after `"resolve":null`, the key that Cargo writes before it at the top level, so a key of the same name in user metadata cannot match. A folder in the work tree whose path holds a `\` or a `"`, which the JSON escapes, fails the sync. With `--target-dir`, the script takes the folder of that option and runs no `cargo metadata`.
 - The markers and the listing run in the script shell, outside the namespace, so both use the same folders of the remote host. Only `cargo metadata` runs in the environment of the command, with `CARGO_TERM_COLOR=never`, so its error reaches the report as plain text.
+- In that wrapper, `tee` passes Cargo's standard error through unchanged and captures it in the workspace; descriptor 3 keeps Cargo's standard output out of the capture. After `cargo metadata`, `cmp` compares the bytes. Only a nonzero Cargo exit and identical bytes produce `metadata-repeated`; the report step removes the temporary captures.
 
 ## Terminal
 

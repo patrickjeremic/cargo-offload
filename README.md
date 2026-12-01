@@ -64,7 +64,7 @@ flowchart LR
     E --> F["Local Cargo reports Fresh"]
 ```
 
-The snapshot includes tracked files and untracked files that git does not ignore, with uncommitted changes. It does not change your git index or refs. The host receives only the git objects that it does not have yet.
+The snapshot includes tracked files, even those that an ignore rule matches, and untracked files that git does not ignore, with uncommitted changes. It does not change your git index or refs. The host receives only the git objects that it does not have yet.
 
 A project with a top-level `flake.nix` runs Cargo in the default dev shell of the flake. A project without a flake uses rustup and the toolchain of `rust-toolchain.toml` or `rust-toolchain`.
 
@@ -142,11 +142,11 @@ cargo offload --host buildbox run -- --config app.toml
 
 To the host:
 
-- Tracked files and untracked files that git does not ignore, with uncommitted changes.
+- Tracked files, including those that an ignore rule matches, and untracked files that git does not ignore, with uncommitted changes.
 - Initialized submodules and other nested repositories.
 - Path dependencies outside the worktree, including `[patch]` entries with a `path`.
 
-Files that git ignores, such as `.env`, do not sync. Cargo target folders and submodules without a checkout do not sync either. A file that the build needs must not be ignored.
+Untracked files that git ignores, such as an untracked `.env`, do not sync. Cargo target folders and submodules without a checkout do not sync either. A file that the build needs must be tracked or not ignored.
 
 Back from the host:
 
@@ -181,7 +181,7 @@ The host keeps the state of cargo-offload in `~/.cache/cargo-offload/`. Each wor
 - One call runs at a time in one worktree. A second call waits for the first.
 - A new SSH connection gives up after 30 seconds. A connection that stops answering ends the call after 60 seconds with exit 255. The host stops the remote build 60 seconds after the last heartbeat.
 - No remote run, port forwarding, or generic `exec` command is available yet.
-- Ignored files never reach the host, `include =` in a Cargo configuration file is not followed, and a worktree path with `,` or `:` falls back to the direct path method.
+- Untracked ignored files never reach the host, `include =` in a Cargo configuration file is not followed, and a worktree path with `,` or `:` falls back to the direct path method.
 
 Planned after version 1, among others: `cargo offload run-remote` with port forwarding, named hosts in a configuration file, macOS clients (with a Linux host for checks and tests, with a remote Mac for local binaries), and rust-analyzer integration. The full list is in [plans/002-after-version-1.md](plans/002-after-version-1.md).
 

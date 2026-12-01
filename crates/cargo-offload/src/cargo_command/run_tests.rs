@@ -294,6 +294,9 @@ if [ -f '{ctl}'/units ]; then
     echo "$content" >"$t/$unit"/out/libapp.rlib
   done <'{ctl}'/units
 fi
+if [ -f '{ctl}'/cargo-fail ]; then
+  cat '{ctl}'/cargo-fail >&2
+fi
 printf 'ran %s\n' "$*"
 printf 'done %s\n' "$h" >'{events}'
 exit "$(cat '{ctl}'/exit)"
@@ -1405,19 +1408,47 @@ fn the_target_folder_comes_from_cargo_metadata() {
     assert!(outside.join(LIB_UNIT).is_dir(), "Cargo built there");
     assert!(!fixture.local_target().exists(), "nothing synced");
 
-    println!("step: `cargo metadata` fails");
+    println!("step: Cargo and `cargo metadata` fail with the same error");
     fixture.control("metadata-fail", "");
+    fixture.control("cargo-fail", "error: could not find `Cargo.toml`");
     let (result, _) = fixture.run(&fixture.user(), &["build"]);
     let error = result.expect_err("the sync fails");
     assert!(
         matches!(
             &error,
-            CargoError::TargetSync(TargetSyncError::Metadata(text))
-                if text == "error: could not find `Cargo.toml`\n"
+            CargoError::TargetSync(TargetSyncError::RepeatedMetadata)
         ),
         "{error:?}"
     );
+    assert_eq!(
+        error.to_string(),
+        "the target did not sync: `cargo metadata` failed on the remote host with the same error \
+         as Cargo"
+    );
     assert_eq!(error.exit_code(), TargetSyncError::EXIT_CODE);
+
+    fixture.control("cargo-fail", "error: another Cargo failure");
+    for (step, cargo_code) in [
+        (
+            "different metadata output stays visible after a Cargo failure",
+            "101",
+        ),
+        ("metadata output stays visible when Cargo succeeds", "0"),
+    ] {
+        println!("step: {step}");
+        fixture.control("exit", cargo_code);
+        let (result, _) = fixture.run(&fixture.user(), &["build"]);
+        let error = result.expect_err("the sync fails");
+        assert!(
+            matches!(
+                &error,
+                CargoError::TargetSync(TargetSyncError::Metadata(text))
+                    if text == "error: could not find `Cargo.toml`\n"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.exit_code(), TargetSyncError::EXIT_CODE);
+    }
 }
 
 /// The client applies `--target-dir` itself, and `cargo metadata` gets the

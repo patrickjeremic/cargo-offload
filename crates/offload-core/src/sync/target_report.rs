@@ -275,20 +275,36 @@ fn push_words(text: &mut String, words: &[&str]) {
 /// Runs the command (`"$@"`), then `cargo metadata --no-deps
 /// --format-version 1` with `args` in the same environment and folder, with
 /// both of its outputs on descriptor 4, and exits with the exit code of the
-/// command. Only the wrapper holds descriptor 4. One line, so a log of the
-/// command line stays one line. `cargo metadata` runs without colors, so
-/// its error reaches the report as plain text, although the command runs
-/// with `CARGO_TERM_COLOR=always`.
+/// command. Only the wrapper holds descriptor 4. `tee` streams Cargo's
+/// standard error unchanged and captures it for an exact comparison with
+/// the metadata output; descriptor 3 keeps Cargo's standard output out of
+/// that pipeline. `cargo metadata` runs without colors, so its error reaches
+/// the report as plain text, although the command runs with
+/// `CARGO_TERM_COLOR=always`.
 fn metadata_wrapper(args: &[String]) -> String {
     let mut text = String::from(
-        r#""$@" 4>&-; rc=$?; CARGO_TERM_COLOR=never cargo metadata --no-deps --format-version 1"#,
+        r#"ws=$(readlink /proc/self/fd/4)
+ws=${ws%/*}
+{ { "$@" 4>&- 2>&1 1>&3; printf '%s\n' "$?" >"$ws/cargo-status"; } | tee "$ws/cargo-stderr" 4>&- >&2
+rc=$(cat "$ws/cargo-status")
+CARGO_TERM_COLOR=never cargo metadata --no-deps --format-version 1"#,
     );
     for arg in args {
         let arg = ShellWord::quote(arg).expect("TargetArgs checked each argument for a NUL byte");
         text.push(' ');
         text.push_str(arg.as_str());
     }
-    text.push_str(r#" >&4 2>&4 4>&-; exit "$rc""#);
+    text.push_str(
+        r#" >&4 2>&4 4>&-
+if [ "$rc" -ne 0 ] && cmp -s "$ws/cargo-stderr" "$ws/metadata"; then
+  : >"$ws/metadata-repeated"
+else
+  rm -f -- "$ws/metadata-repeated"
+fi
+rm -f -- "$ws/cargo-status"
+exit "$rc"
+} 3>&1"#,
+    );
     text
 }
 
@@ -304,17 +320,23 @@ td=$(sed -n 's/.*"resolve":null,"target_directory":"\([^"]*\)".*/\1/p' "$ws/meta
 /// of Cargo is reported relative to it and listed below the remote work
 /// tree `$rt`; any other folder is reported as it is and not listed.
 /// Without a folder, the report holds the output of `cargo metadata`, its
-/// error.
+/// error, or `metadata-repeated` when Cargo already printed the same error
+/// and failed. The temporary output captures are removed.
 const REPORT_TARGET: &str = r#"t=
 if [ -z "$td" ]; then
-  sed 's/^/metadata-error /' "$ws/metadata"
+  if [ -f "$ws/metadata-repeated" ]; then
+    echo metadata-repeated
+  else
+    sed 's/^/metadata-error /' "$ws/metadata"
+  fi
 elif [ -n "$wt" ] && [ "${td#"$wt"/}" != "$td" ]; then
   printf 'target %s\n' "${td#"$wt"/}"
-  t=$rt/${td#"$wt"/}
+  # A call that builds nothing, such as `cargo metadata`, leaves no folder.
+  if [ -d "$rt/${td#"$wt"/}" ]; then t=$rt/${td#"$wt"/}; fi
 else
   printf 'target-outside %s\n' "$td"
 fi
-rm -f -- "$ws/metadata"
+rm -f -- "$ws/metadata" "$ws/cargo-stderr" "$ws/metadata-repeated"
 "#;
 
 /// The call markers, then each profile folder of `$t` with its units since
@@ -354,6 +376,8 @@ pub enum CargoTarget {
     Outside(String),
     /// `cargo metadata` named no folder; its output, which holds the error.
     Unknown(String),
+    /// Cargo and `cargo metadata` failed with identical standard error.
+    Repeated,
 }
 
 impl CargoTarget {
@@ -443,6 +467,13 @@ impl TargetReport {
 
         for line in lines {
             let invalid = || TargetReportError::line(line);
+            if line == "metadata-repeated" {
+                if target.is_some() || !metadata_error.is_empty() {
+                    return Err(invalid());
+                }
+                target = Some(CargoTarget::Repeated);
+                continue;
+            }
             let (kind, rest) = line.split_once(' ').ok_or_else(invalid)?;
             match kind {
                 "target" | "target-outside" => {

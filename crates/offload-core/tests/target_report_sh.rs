@@ -46,9 +46,9 @@ const THIS_CALL: u64 = 30;
 
 /// The tools of the script and of the stand-in command. The command runs
 /// through `env`, so it needs `echo` as a program, not as the builtin.
-const TOOLS: [&str; 20] = [
+const TOOLS: [&str; 23] = [
     "sh", "dd", "echo", "env", "flock", "mkdir", "rm", "find", "sed", "sort", "wc", "sleep",
-    "touch", "cat", "ls", "head", "awk", "xargs", "grep", "mv",
+    "touch", "cat", "ls", "head", "awk", "xargs", "grep", "mv", "tee", "cmp", "readlink",
 ];
 
 fn word(value: &str) -> ShellWord {
@@ -180,6 +180,18 @@ fn run(
     metadata: &Metadata<'_>,
     rsync: RemoteRsync,
 ) -> (String, TargetReport) {
+    run_code(root, command, args, metadata, rsync, 0)
+}
+
+/// [`run`] with the exit code that the command must return.
+fn run_code(
+    root: &Path,
+    command: ScriptCommand,
+    args: TargetArgs,
+    metadata: &Metadata<'_>,
+    rsync: RemoteRsync,
+    expected_code: i32,
+) -> (String, TargetReport) {
     let marker = ReportMarker::new([0x5a; 16]);
     let script = RemoteScript::builder(path_word(&root.join("ws")), path_word(root), command)
         .target_report(TargetReportStep::new(
@@ -202,6 +214,7 @@ fn run(
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .expect("sh runs");
@@ -214,7 +227,12 @@ fn run(
     let output = child.wait_with_output().expect("wait");
     group.disarm();
     drop(stdin);
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("cd: "),
+        "the report enters only folders that exist: {stderr}"
+    );
     let stdout = output.stdout;
     let start = stdout
         .windows(marker.as_bytes().len())
@@ -226,6 +244,9 @@ fn run(
         !root.join("ws/metadata").exists(),
         "the script removes the output of `cargo metadata`"
     );
+    assert!(!root.join("ws/cargo-stderr").exists());
+    assert!(!root.join("ws/cargo-status").exists());
+    assert!(!root.join("ws/metadata-repeated").exists());
     (before, report)
 }
 
@@ -459,7 +480,8 @@ fn the_report_gives_each_unit_the_call_that_wrote_it() {
 }
 
 /// A target folder outside the work tree is named as Cargo named it and not
-/// listed; a failed `cargo metadata` puts its error into the report.
+/// listed; a folder in the work tree that no build made yet is named and
+/// not entered; a failed `cargo metadata` puts its error into the report.
 #[test]
 fn the_report_names_an_outside_folder_or_the_error_of_cargo_metadata() {
     let temp = TempDir::new().expect("temp dir");
@@ -484,6 +506,21 @@ fn the_report_names_an_outside_folder_or_the_error_of_cargo_metadata() {
     assert_eq!(report.target(), &CargoTarget::Outside(named));
     assert!(report.profiles().is_empty(), "the folder is not listed");
 
+    println!("step: a target folder in the work tree that does not exist yet");
+    let fresh = root.join("fresh");
+    fs::create_dir(&fresh).expect("tree");
+    let missing = fresh.join("target");
+    let (_, report) = run(
+        &fresh,
+        echo.clone(),
+        TargetArgs::default(),
+        &Metadata::Target(&missing),
+        RemoteRsync::Present,
+    );
+    assert_eq!(report.target(), &CargoTarget::Worktree("target".to_owned()));
+    assert!(report.profiles().is_empty(), "no folder, no profiles");
+    assert!(!missing.exists(), "the report creates no folder");
+
     println!("step: `cargo metadata` fails");
     fs::create_dir(&other).expect("tree");
     let error = "error: could not find `Cargo.toml` in `/x` or any parent directory";
@@ -495,6 +532,51 @@ fn the_report_names_an_outside_folder_or_the_error_of_cargo_metadata() {
         RemoteRsync::Present,
     );
     assert_eq!(report.target(), &CargoTarget::Unknown(format!("{error}\n")));
+}
+
+/// Cargo's stdout stays out of the stderr capture. Only a failed Cargo
+/// whose stderr exactly matches the metadata error produces the repeated
+/// record; different output, or the same output after Cargo succeeded,
+/// keeps the metadata output in the report.
+#[test]
+fn a_repeated_metadata_error_requires_the_same_bytes_and_a_cargo_failure() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let error = "error: could not find `Cargo.toml`";
+    for (name, cargo_error, cargo_code, repeated) in [
+        ("same-failure", error, 101, true),
+        (
+            "different-failure",
+            "error: another Cargo failure",
+            101,
+            false,
+        ),
+        ("same-success", error, 0, false),
+    ] {
+        println!("step: {name}");
+        let tree = root.join(name);
+        fs::create_dir(&tree).expect("tree");
+        let command = ScriptCommand::new(word("sh"))
+            .arg(word("-c"))
+            .arg(word(&format!(
+                "printf 'cargo stdout\\n'; printf '%s\\n' '{cargo_error}' >&2; exit {cargo_code}"
+            )));
+        let (before, report) = run_code(
+            &tree,
+            command,
+            TargetArgs::default(),
+            &Metadata::Fails(error),
+            RemoteRsync::Present,
+            cargo_code,
+        );
+        assert_eq!(before, "cargo-offload ready\ncargo stdout\n");
+        let expected = if repeated {
+            CargoTarget::Repeated
+        } else {
+            CargoTarget::Unknown(format!("{error}\n"))
+        };
+        assert_eq!(report.target(), &expected);
+    }
 }
 
 /// The arguments of the command that move the target folder or the

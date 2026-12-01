@@ -137,6 +137,9 @@ fn a_report_without_a_target_folder_carries_the_metadata_error() {
         report.target(),
         &CargoTarget::Unknown("error: no Cargo.toml\n\n".to_owned())
     );
+    let repeated = TargetReport::parse(b"rsync yes\nmetadata-repeated\nend\n")
+        .expect("a repeated metadata error");
+    assert_eq!(repeated.target(), &CargoTarget::Repeated);
 }
 
 #[test]

@@ -388,6 +388,7 @@ pub fn sync_target(
             return Ok(TargetSync::Outside(local.worktree.join(path)));
         }
         CargoTarget::Unknown(error) => return Err(TargetSyncError::Metadata(error.clone())),
+        CargoTarget::Repeated => return Err(TargetSyncError::RepeatedMetadata),
     };
     let profiles = report.profiles();
     if report.rsync() == RemoteRsync::Missing || profiles.is_empty() {
@@ -798,6 +799,9 @@ pub enum TargetSyncError {
     /// `cargo metadata` on the remote host named no target folder; its
     /// output, which holds the error.
     Metadata(String),
+    /// Both Cargo and `cargo metadata` failed with the same error, which
+    /// the output of Cargo already showed.
+    RepeatedMetadata,
     /// The remote host has no rsync.
     RemoteRsyncMissing,
     /// A file system step failed.
@@ -854,6 +858,9 @@ impl Display for TargetSyncError {
                 "`cargo metadata` on the remote host named no target folder:\n{}",
                 output.trim_end()
             ),
+            Self::RepeatedMetadata => f.write_str(
+                "`cargo metadata` failed on the remote host with the same error as Cargo",
+            ),
             Self::RemoteRsyncMissing => {
                 f.write_str("the remote host has no rsync; install rsync on the remote host")
             }
@@ -906,6 +913,7 @@ impl Error for TargetSyncError {
             Self::RsyncVersionProbe(error) => Some(error),
             Self::NoReport
             | Self::Metadata(_)
+            | Self::RepeatedMetadata
             | Self::RemoteRsyncMissing
             | Self::MbxAdopt(_)
             | Self::RsyncVersionFailed(_)

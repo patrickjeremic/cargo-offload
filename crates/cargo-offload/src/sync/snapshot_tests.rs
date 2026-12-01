@@ -202,6 +202,77 @@ fn snapshot_leaves_the_user_repository_unchanged() {
     );
 }
 
+/// A file that the user's index tracks goes into every snapshot although
+/// an ignore rule matches it, until the user removes it from that index.
+#[test]
+fn tracked_ignored_files_follow_the_user_index() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(
+        &dir,
+        &[
+            (".gitignore", "*ledger-*/\ntarget/\n"),
+            ("Cargo.toml", "[workspace]\n"),
+        ],
+    );
+    let ledger = dir.join("node/bft/ledger-service");
+    fs::create_dir_all(&ledger).expect("ledger folder");
+    write(&ledger, "Cargo.toml", "[package]\n");
+    cargo_tag(&dir.join("target"));
+    fs::create_dir_all(dir.join("target/debug")).expect("profile folder");
+    write(&dir.join("target"), "debug/output", "build output\n");
+    git(
+        &dir,
+        &[
+            "add",
+            "-f",
+            "node/bft/ledger-service/Cargo.toml",
+            "target/CACHEDIR.TAG",
+            "target/debug/output",
+        ],
+    );
+    git(&dir, &["commit", "-q", "-m", "track ignored files"]);
+    let before = user_state(&dir);
+
+    let repo = open(&dir);
+    let first = commit(&repo, &[]);
+    assert_eq!(
+        snapshot_files(&repo, &first),
+        ".gitignore\nCargo.toml\nnode/bft/ledger-service/Cargo.toml\n"
+    );
+    assert_eq!(user_state(&dir), before, "the user repository is read-only");
+
+    println!("step: an uncommitted edit syncs");
+    write(&ledger, "Cargo.toml", "[package]\n# edited\n");
+    let edited = commit(&repo, &[]);
+    assert_eq!(
+        snapshot_file(&repo, &edited, "node/bft/ledger-service/Cargo.toml"),
+        "[package]\n# edited\n"
+    );
+
+    println!("step: a deletion on disk drops the file");
+    fs::remove_file(ledger.join("Cargo.toml")).expect("delete tracked file");
+    assert_eq!(
+        snapshot_files(&repo, &commit(&repo, &[])),
+        ".gitignore\nCargo.toml\n"
+    );
+
+    println!("step: a recreated file returns, then `git rm --cached` drops it");
+    write(&ledger, "Cargo.toml", "[package]\n# recreated\n");
+    assert_eq!(
+        snapshot_files(&repo, &commit(&repo, &[])),
+        ".gitignore\nCargo.toml\nnode/bft/ledger-service/Cargo.toml\n"
+    );
+    git(
+        &dir,
+        &["rm", "--cached", "node/bft/ledger-service/Cargo.toml"],
+    );
+    assert_eq!(
+        snapshot_files(&repo, &commit(&repo, &[])),
+        ".gitignore\nCargo.toml\n"
+    );
+}
+
 #[test]
 fn snapshot_takes_the_content_and_not_the_lfs_pointer() {
     let temp = TempDir::new().expect("temp dir");
@@ -1109,7 +1180,14 @@ fn submodule_content_reaches_the_remote_work_tree() {
     let inner = temp.path().join("inner");
     user_repo(&inner, &[("inner.txt", "inner 1\n")]);
     let sub = temp.path().join("sub");
-    user_repo(&sub, &[("lib.rs", "committed\n")]);
+    user_repo(
+        &sub,
+        &[(".gitignore", "*ledger-*/\n"), ("lib.rs", "committed\n")],
+    );
+    fs::create_dir_all(sub.join("node/ledger-service")).expect("ledger folder");
+    write(&sub.join("node/ledger-service"), "lib.rs", "ledger 1\n");
+    git(&sub, &["add", "-f", "node/ledger-service/lib.rs"]);
+    git(&sub, &["commit", "-q", "-m", "track an ignored ledger"]);
     add_submodule(&sub, &inner, "inner");
 
     let dir = temp.path().join("user");
@@ -1148,6 +1226,7 @@ fn submodule_content_reaches_the_remote_work_tree() {
     for entry in [
         "blob sub/lib.rs",
         "blob sub/new.rs",
+        "blob sub/node/ledger-service/lib.rs",
         "blob sub/inner/inner.txt",
     ] {
         assert!(
@@ -1169,14 +1248,17 @@ fn submodule_content_reaches_the_remote_work_tree() {
     let read = |name: &str| fs::read_to_string(src.join(name)).expect("synced file");
     assert_eq!(read("sub/lib.rs"), "uncommitted\n");
     assert_eq!(read("sub/new.rs"), "untracked\n");
+    assert_eq!(read("sub/node/ledger-service/lib.rs"), "ledger 1\n");
     assert_eq!(read("sub/inner/inner.txt"), "inner 2\n");
     assert_eq!(mtime_nanos(&src.join("sub/lib.rs")), LOCAL_TIME);
     assert_eq!((state(&dir), state(&dir.join("sub"))), before);
 
-    println!("step: an edit in the nested submodule");
+    println!("step: edits in the nested submodule and its tracked ignored file");
     write(&dir.join("sub/inner"), "inner.txt", "inner 3\n");
+    write(&dir.join("sub/node/ledger-service"), "lib.rs", "ledger 2\n");
     remote.sync(&repo).expect("a changed tree sends a pack");
     assert_eq!(read("sub/inner/inner.txt"), "inner 3\n");
+    assert_eq!(read("sub/node/ledger-service/lib.rs"), "ledger 2\n");
     assert_eq!(remote.sync(&repo), None, "an unchanged tree sends no pack");
 }
 
@@ -1260,12 +1342,21 @@ fn sha256_repositories_and_plain_outside_paths_sync_end_to_end() {
     let other = root.join("other");
     user_repo_format(
         &other,
-        &[(".gitignore", "*.secret\n"), ("README", "other\n")],
+        &[
+            (".gitignore", "*.secret\n*ledger-*/\n"),
+            ("README", "other\n"),
+        ],
         "sha256",
     );
-    fs::create_dir_all(other.join("crates/dep")).expect("dep in a repository");
+    fs::create_dir_all(other.join("crates/dep/ledger-service")).expect("dep in a repository");
     write(&other.join("crates/dep"), "Cargo.toml", "[package]\n");
     write(&other.join("crates/dep"), "token.secret", "never leaves\n");
+    write(
+        &other.join("crates/dep/ledger-service"),
+        "lib.rs",
+        "outside 1\n",
+    );
+    git(&other, &["add", "-f", "crates/dep/ledger-service/lib.rs"]);
 
     let mut paths = OutsidePaths::new(&dir);
     let json = |root: &Path, folder: &Path, deps: &[&Path]| {
@@ -1325,6 +1416,8 @@ fn sha256_repositories_and_plain_outside_paths_sync_end_to_end() {
         git(&plain_git, &["rev-parse", "--show-object-format"]),
         "sha256\n"
     );
+
+    println!("step: the outside source content");
     let synced = |path: &Path| {
         let relative = path.strip_prefix("/").expect("absolute path");
         remote
@@ -1336,6 +1429,11 @@ fn sha256_repositories_and_plain_outside_paths_sync_end_to_end() {
     assert_eq!(read(&plain.join("src/lib.rs")), "plain 1\n");
     assert_eq!(mtime_nanos(&synced(&plain.join("src/lib.rs"))), LOCAL_TIME);
     assert_eq!(read(&dep.join("Cargo.toml")), "[package]\n");
+    assert_eq!(
+        read(&dep.join("ledger-service/lib.rs")),
+        "outside 1\n",
+        "an outside repository uses its own index"
+    );
     assert!(!synced(&plain.join("target")).exists(), "no target folder");
     assert!(
         !synced(&dep.join("token.secret")).exists(),
@@ -1350,13 +1448,15 @@ fn sha256_repositories_and_plain_outside_paths_sync_end_to_end() {
         "main\n"
     );
 
-    println!("step: an edit in the outside folder");
+    println!("step: edits in the outside folders");
     write(&plain.join("src"), "lib.rs", "plain 2\n");
+    write(&dep.join("ledger-service"), "lib.rs", "outside 2\n");
     remote
         .sync_with(&repo, &outside)
         .0
         .expect("a changed tree sends a pack");
     assert_eq!(read(&plain.join("src/lib.rs")), "plain 2\n");
+    assert_eq!(read(&dep.join("ledger-service/lib.rs")), "outside 2\n");
 
     println!("step: a sync without outside paths removes them");
     remote.sync(&repo).expect("another snapshot");

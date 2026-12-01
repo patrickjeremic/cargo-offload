@@ -158,7 +158,69 @@ impl<'r> Walk<'r> {
         ])
         .args(scope_specs(source));
         let listing = run(Step::ListFiles, list, None)?;
-        let listed = listed_files(&listing)?;
+
+        // An ignore rule does not exclude a file that the user's index
+        // tracks. Read that set without replacing GIT_INDEX_FILE, then
+        // reconcile it with the files that the tool index tracks and an
+        // ignore rule matches. Both listings read only indexes and ignore
+        // rules; `git add` below still hashes only changed content.
+        let (previous_listing, current_listing) = match source.git {
+            SourceGit::Tool(_) => (Vec::new(), Vec::new()),
+            SourceGit::Found => {
+                let mut previous = self.git(source);
+                let mut current = (self.repository.git_fn())();
+                current.current_dir(&source.root);
+                for list in [&mut previous, &mut current] {
+                    list.args([
+                        "ls-files",
+                        "-z",
+                        "-t",
+                        "-s",
+                        "--cached",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--",
+                    ])
+                    .args(scope_specs(source));
+                }
+                (
+                    run(Step::ListFiles, previous, None)?,
+                    run(Step::ListFiles, current, None)?,
+                )
+            }
+        };
+        // git sorts by bytes, `Path` by components ("a-b" against "a/b"),
+        // so the searches below need their own order.
+        let previous = listed_files(&previous_listing)?;
+        let mut current = listed_files(&current_listing)?;
+        current.sort_unstable_by_key(|file| file.path);
+        let mut stale: Vec<&Path> = previous
+            .iter()
+            .filter(|file| {
+                current
+                    .binary_search_by_key(&file.path, |current| current.path)
+                    .is_err()
+            })
+            .map(|file| file.path)
+            .collect();
+        stale.sort_unstable();
+        if !stale.is_empty() {
+            let mut unstage = self.git(source);
+            unstage
+                .args(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--"])
+                .args(stale.iter().map(|path| pathspec(":(top,literal)", path)));
+            run(Step::Unstage, unstage, None)?;
+        }
+
+        let mut listed = listed_files(&listing)?;
+        listed.retain(|file| {
+            stale.binary_search(&file.path).is_err()
+                && current
+                    .binary_search_by_key(&file.path, |current| current.path)
+                    .is_err()
+        });
+        listed.extend(current.iter().copied());
+        listed.sort_unstable_by_key(|file| file.path);
         let folders = target_folders(&source.root, &listed, known_targets);
         let nested = self.nested(source, &listed, &folders);
         self.file_times(source, &listed, &folders, prefix, times)?;
@@ -201,6 +263,24 @@ impl<'r> Walk<'r> {
                     .map(|folder| pathspec(":(top,exclude,literal)", folder)),
             );
         run(Step::Add, add, None)?;
+        let forced: Vec<&Path> = current
+            .iter()
+            .map(|file| file.path)
+            .filter(|path| {
+                fs::symlink_metadata(source.root.join(path)).is_ok()
+                    && !folders.iter().any(|folder| path.starts_with(folder))
+                    && !nested.iter().any(|(nested, _)| *path == nested)
+            })
+            .collect();
+        if !forced.is_empty() {
+            let mut add = self.git(source);
+            add.args(["add", "-A", "-f", "--"]).args(
+                forced
+                    .into_iter()
+                    .map(|path| pathspec(":(top,literal)", path)),
+            );
+            run(Step::Add, add, None)?;
+        }
         let indexed = holding(true);
         if !indexed.is_empty() {
             let mut unstage = self.git(source);
@@ -516,6 +596,7 @@ fn holds_profile(dir: &Path) -> bool {
 }
 
 /// One record of `git ls-files -z -t -s --cached --others`.
+#[derive(Clone, Copy)]
 struct ListedFile<'a> {
     path: &'a Path,
     kind: Listed,

@@ -56,8 +56,8 @@ Run the command from the folder where you would run Cargo; the remote Cargo star
 
 The sources go as a git snapshot of the files on disk:
 
-- Synced: tracked files and untracked files that git does not ignore, with uncommitted changes; initialized submodules and other nested repositories; path dependencies outside the worktree, including `[patch]` entries with a `path`.
-- Not synced: files that git ignores (for example `.env`), Cargo target folders, and submodules without a checkout. A file that the build needs must therefore not be ignored.
+- Synced: tracked files, including those that an ignore rule matches, and untracked files that git does not ignore, with uncommitted changes; initialized submodules and other nested repositories; path dependencies outside the worktree, including `[patch]` entries with a `path`.
+- Not synced: untracked files that git ignores (for example an untracked `.env`), Cargo target folders, and submodules without a checkout. A file that the build needs must therefore be tracked or not ignored.
 - The git refs, the index, and the staging area of the repository stay unchanged.
 
 After the command, the profile folders of the remote target (`debug/`, `release/`, ...), `doc/`, and the outputs sync into the local `target/`. `incremental/` does not sync. A target folder outside the worktree stays on the host. When the host has another system than this machine, the target stays on the host and `run` is refused.

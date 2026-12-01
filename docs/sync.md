@@ -4,11 +4,11 @@ The tool syncs the sources as git snapshots (D-009).
 
 ## Requirements
 
-1. The remote work tree holds exactly the files that git tracks or would add. It holds no ignored file.
+1. The remote work tree holds exactly the files that git tracks or would add. A tracked file goes even when an ignore rule matches it; an untracked ignored file does not.
 2. The sync never rewrites an unchanged file. Cargo decides a rebuild from file times.
 3. Deletions and renames reach the remote host.
 4. A sync without changes costs almost nothing.
-5. Ignored files, for example `.env`, never leave the local machine.
+5. Untracked ignored files, for example an untracked `.env`, never leave the local machine.
 
 ## Snapshot
 
@@ -32,12 +32,14 @@ For each snapshot, the tool runs git with these variables:
 
 Then it runs `git ls-files`, `git add -A` without the Cargo target folders and the nested repositories, `git write-tree`, and `git commit-tree`. A nested repository and the path dependencies outside the repository are sources of their own, each with its own index, whose trees join the snapshot (see [Submodules](#submodules) and [Path dependencies outside the repository](#path-dependencies-outside-the-repository)).
 
-- The index persists between calls. git hashes only the files with changed file status, so the cost is close to `git status`.
+For each source in a repository, `git ls-files -z -t -s --cached --ignored --exclude-standard` with the user's own index lists exactly the tracked files that an ignore rule matches. This command has no `GIT_INDEX_FILE` override and writes nothing. The snapshot force-adds the existing files from disk to the tool index on every call. Comparing that list with the same ignored-tracked list of the tool index removes a path that is no longer tracked and ignored; the ordinary `git add -A` then takes it if it is now untracked but not ignored. Deleted files leave through the same ordinary deletion path as every other tracked file. Nested repositories and outside repositories each use their own user's index in the same way. Cargo target folders and nested repository folders are still excluded after this reconciliation.
+
+- Both ignored-tracked listings read only indexes and ignore rules. The index persists between calls, and git hashes only the files with changed file status, so the cost is close to `git status`; there is no full re-hash.
 - New objects go to the folder of the tool. The refs, the index, and the object store of the user stay unchanged.
 - The client runs only git commands that write no ref: `add`, `rm --cached`, `write-tree`, `commit-tree`, `pack-objects`, and read-only commands. `GIT_OBJECT_DIRECTORY` redirects objects only. A command such as `update-ref` or `commit` still writes into the refs of the user repository. The client keeps snapshot IDs in its own state file.
 - The client sets the git variables for each child process only, never in its own environment.
-- The snapshot reads the files on disk. Staged and unstaged changes, staged renames, unstaged deletions, and untracked files that git does not ignore are all part of it. The staging area of the user stays unchanged.
-- The snapshot never holds a Cargo target folder, ignored or not, because the remote checkout would then replace the remote target folder with the local one. `git ls-files -t -s --cached --others --exclude-standard` lists the files, and the client leaves out (D-040):
+- The snapshot reads the files on disk. Tracked files, including those that an ignore rule matches, their staged and unstaged changes, staged renames, unstaged deletions, and untracked files that git does not ignore are all part of it. The staging area of the user stays unchanged.
+- The snapshot never holds a Cargo target folder, tracked or untracked, ignored or not, because the remote checkout would then replace the remote target folder with the local one. `git ls-files -t -s --cached --others --exclude-standard` lists the files, and the client leaves out (D-040):
   1. each folder whose `CACHEDIR.TAG` starts with the signature of the Cache Directory Tagging Specification. Cargo writes it into a target folder that Cargo itself creates, and the target sync writes it into every local target folder (see [Local target folder](target-sync.md#local-target-folder));
   2. each symbolic link to a folder with such a tag or with a profile folder (a folder one or two levels below it that holds `.cargo-lock`). mbx keeps `target` as a link to a folder that mbx creates, so Cargo writes no tag into it;
   3. the folder that the last target report named in the worktree, which the client records for each worktree in `target-folder/<worktree key>` of its state folder;
@@ -127,7 +129,7 @@ Checked on 2026-11-27 with git 2.54.0, after `git add`, `git reset`, and `git gc
 
 - A nested repository is a folder that is the top of a work tree of its own: an initialized submodule, or another repository inside the worktree. `git ls-files --others` lists it as `<folder>/`, or the tool index holds it as a gitlink from a snapshot before; `git rev-parse --show-toplevel` in the folder names the folder itself.
 - `git add` of the parent leaves it out with an excluding pathspec, and `git rm --cached` removes a gitlink of it from the tool index. git therefore never needs a commit of it, so a nested repository without a commit works as well.
-- The nested repository is a source of its own: git hashes its files on disk with its own index, `<git dir>/cargo-offload/v1/sources/<key>/index`, its ignore rules, its target folders, and its uncommitted and untracked files, as for the worktree. The key hashes its absolute path. Its own nested repositories follow in the same way, so submodules of submodules work.
+- The nested repository is a source of its own: git hashes its files on disk with its own index, `<git dir>/cargo-offload/v1/sources/<key>/index`, its ignore rules, its target folders, and its uncommitted and untracked files, as for the worktree. Its own user index also decides which tracked files an ignore rule matches. The key hashes its absolute path. Its own nested repositories follow in the same way, so submodules of submodules work.
 - The client joins the tree of each source into the tree of its parent with an index of its own (`<git dir>/cargo-offload/v1/join-index`): `git read-tree <parent tree>`, then `git read-tree --prefix=<folder>/ <tree>` for each nested repository, then `git write-tree`. A repository without a nested repository needs no join.
 - The object folder of each nested repository is an alternate of every git call of the snapshot and of the pack, so a blob that it holds is never copied into the tool objects.
 - The times of its files carry their path below the worktree (D-043).
@@ -149,7 +151,7 @@ Known limit: `include =` in a Cargo configuration file is not followed. A `[patc
 
 The outside paths go into the snapshot as sources of their own, so they take part in the file times of D-043 and in the rules for target folders:
 
-- The outside paths in one repository form one source: the root of the repository, its ignore rules, and the outside paths as pathspecs, with an index for each repository and set of paths. Its nested repositories join as for the worktree.
+- The outside paths in one repository form one source: the root of the repository, its own user index (including tracked files that an ignore rule matches), its ignore rules, and the outside paths as pathspecs, with an index for each repository and set of paths. Its nested repositories join as for the worktree.
 - The outside paths in no repository form one source for each folder that holds them, with an empty bare repository of the tool in `sources/<key>/git` as `GIT_DIR` and the folder as `GIT_WORK_TREE`. Only the ignore files in the folder and the global ignore file of the user apply.
 - The client joins the trees of these sources into the outside tree, each one at its absolute path without the leading `/`, and writes a commit of it, with the fixed identity and time of the snapshot. The snapshot commit names that commit as its only parent. One snapshot ID therefore still names all content: the confirmed state, `stale tree`, and the pack stay as they are, and a pack of the snapshot carries the outside tree. The helper commit also gets the parents of the assumed snapshots as parents, so a changed outside file goes as a delta.
 - On the remote host, `ws/<worktree key>/outside/` gets the outside tree with its own index, `ws/<worktree key>/git/outside-index`, in the same way as the work tree, with the times of its files. A snapshot without outside paths removes both.

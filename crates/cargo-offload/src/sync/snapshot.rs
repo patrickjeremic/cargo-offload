@@ -223,9 +223,10 @@ impl Repository {
         ConfirmedSnapshots::new(&self.common_git_dir.join(TOOL_DIR), host)
     }
 
-    /// Takes a snapshot of the files on disk: tracked files with their
-    /// staged and unstaged changes, and untracked files that git does not
-    /// ignore, with the files of each nested repository joined in as
+    /// Takes a snapshot of the files on disk: tracked files, also those
+    /// that an ignore rule matches, with their staged and unstaged changes,
+    /// and untracked files that git does not ignore, with the files of each
+    /// nested repository joined in as
     /// regular files (see `source`). The refs, the index, and the object
     /// folder of the user stay unchanged.
     ///
