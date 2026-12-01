@@ -4,6 +4,7 @@ mod cargo_command;
 mod cli;
 mod dashboard;
 mod doctor;
+mod gc;
 mod local_state;
 mod nix;
 mod plain;
@@ -33,48 +34,46 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let name = match invocation {
-        Invocation::Dashboard => {
-            return match dashboard::show() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    report(&error);
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        Invocation::Skill => {
-            return match io::stdout().lock().write_all(SKILL.as_bytes()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    report(&error);
-                    ExitCode::FAILURE
-                }
-            };
-        }
+    match invocation {
+        Invocation::Dashboard => match dashboard::show() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                report(&error);
+                ExitCode::FAILURE
+            }
+        },
+        Invocation::Skill => match io::stdout().lock().write_all(SKILL.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                report(&error);
+                ExitCode::FAILURE
+            }
+        },
         Invocation::Remote {
             host,
             command: RemoteCommand::Cargo(args),
-        } => {
-            return match cargo_command::run(host, &args) {
-                Ok(code) => ExitCode::from(code),
-                Err(error) => {
-                    report(&error);
-                    ExitCode::from(error.exit_code())
-                }
-            };
-        }
+        } => match cargo_command::run(host, &args) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                report(&error);
+                ExitCode::from(error.exit_code())
+            }
+        },
         Invocation::Remote {
             host,
             command: RemoteCommand::Doctor,
-        } => return ExitCode::from(doctor::run(&host)),
+        } => ExitCode::from(doctor::run(&host)),
         Invocation::Remote {
-            command: RemoteCommand::Gc,
-            ..
-        } => "gc",
-    };
-    eprintln!("error: `cargo offload {name}` is not implemented yet");
-    ExitCode::FAILURE
+            host,
+            command: RemoteCommand::Gc(run),
+        } => match gc::run(host, run) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                report(&error);
+                ExitCode::from(error.exit_code())
+            }
+        },
+    }
 }
 
 /// Prints `error` and its causes on standard error.

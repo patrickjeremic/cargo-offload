@@ -82,9 +82,9 @@ The remote script indexes the pack into the shared `repo.git` and updates `refs/
 - `read-tree --reset -u` writes only the files with changed content. Unchanged files keep their file times and inodes, so Cargo does not rebuild them.
 - It deletes the files that the snapshot removed and restores tracked files that changed on the remote host. Untracked files, for example `target/`, stay.
 - It touches no shared ref. `git reset --hard` is rejected: it updates `HEAD` and `ORIG_HEAD` of the shared repository, so parallel worktrees fail.
-- Applying needs no repository lock. `index-pack` and `update-ref` on separate refs are safe in parallel.
+- Syncs apply in parallel. `index-pack` and `update-ref` on separate refs are safe in parallel, so each sync takes the repository lock only shared, from before its guard to the end of the apply; only the prune of `cargo offload gc` takes it exclusive (see [Shared and exclusive locks](transport.md#shared-and-exclusive-locks)).
 - The script creates `repo.git` when it is absent. Two parallel `git init` calls on one folder fail: 195 of 200 parallel pairs failed locally on 2026-11-27, with `cannot mkdir`, `cannot copy`, or `could not lock config file`. Each call therefore initialises its own folder and renames it into place, and the first rename wins. 300 rounds of 3 parallel calls gave 0 failures and no leftover folder.
-- Each sync adds one pack file. The remote script runs `git gc --auto` in `repo.git` after the apply, with the built-in thresholds of git: a repack above 50 pack files, and removal of unreachable objects after 2 weeks (D-024). The 2 weeks keep a pack safe until its ref update in a parallel sync.
+- Each sync adds one pack file. The remote script runs `git gc --auto` in `repo.git` after the apply, with the built-in thresholds of git: a repack above 50 pack files, and removal of unreachable objects after 2 weeks (D-024). The 2 weeks keep a pack safe until its ref update in a parallel sync. `cargo offload gc` prunes with `--prune=now` under the exclusive lock (see [Housekeeping](architecture.md#housekeeping)).
 - git hashes the content, so an edit that keeps the size and the file time still syncs.
 
 Measured on `hetzner` on 2026-11-27, two worktrees applying at the same time, 20 rounds each:

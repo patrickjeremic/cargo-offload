@@ -308,6 +308,14 @@ exit "$(cat '{ctl}'/exit)"
         // Refuses user namespaces, so the tests do not depend on the test
         // host; the direct method then gives Cargo the local CARGO_HOME.
         executable(&rbin.join("unshare"), "exit 1\n");
+        // A disk with plenty of free space, so the free-space floor check
+        // after each call deletes nothing, whatever the disk of the test
+        // host holds.
+        executable(
+            &rbin.join("df"),
+            "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n\
+             fake 1000000000 0 1000000000 0%% /\\n'\n",
+        );
         // The local `cargo metadata`: a workspace without path dependencies.
         executable(
             &self.path("lcargo"),

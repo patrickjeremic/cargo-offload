@@ -39,11 +39,11 @@ Each remote call runs one generated POSIX `sh` script (D-005).
 
 The script runs these steps in this order:
 
-1. Exit trap: set the single `EXIT` trap for the cleanups of the steps.
-2. Lock: open the lock file on descriptor 9 and lock it.
+1. Exit trap: set the single `EXIT` trap for the cleanups of the steps, and the traps of `SIGHUP`, `SIGINT`, and `SIGTERM`.
+2. Lock: open the lock file on descriptor 9 and lock it. A call with a source sync then takes the repository lock shared on descriptor 6 (see [Shared and exclusive locks](#shared-and-exclusive-locks)).
 3. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host). In plain mode, a guard finds rustup or answers `missing rustup`. See [Plain mode](environment.md#plain-mode).
 4. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
-5. After-pack steps: for example, apply the pack to the work tree. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
+5. After-pack steps: first the source apply, which writes the snapshot into the work tree; the script releases the repository lock after it. Then the other steps. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
 6. Path method: select how Cargo sees the local paths, by an attempt in a throwaway namespace. See [Same paths](target-sync.md#same-paths). Its standard output goes to `/dev/null`.
 7. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
 8. `ready`: reset the heartbeat count and print the status line `ready` with the path method.
@@ -51,7 +51,8 @@ The script runs these steps in this order:
 10. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method. With a target report, a wrapper `sh` runs the command with descriptor 4 closed, then `cargo metadata --no-deps --format-version 1` with both outputs on descriptor 4, and exits with the exit code of the command (D-040).
 11. Watcher: stop the call at end of standard input.
 12. Watchdog: stop the call when the heartbeat stops (D-027).
-13. Target report: after the command exits, print the [target report](#target-report), then exit with the exit code of the command.
+13. Target report: after the command exits, print the [target report](#target-report).
+14. After-command steps: the start of the [free-space floor](target-sync.md#free-space-floor) check, detached, and the warning of an earlier check that could not reach the floor. Then exit with the exit code of the command; a failure of these steps does not change it.
 
 - The guards, the after-pack steps, and the path method selection run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
 - The script makes the workspace path absolute right after it creates the folder, with `ws=$(CDPATH= cd -- "$ws" && pwd -P)`. The lock file and the heartbeat file then stay the same files after the change to the work folder. The client can therefore pass the workspace relative to the home folder. On `hetzner` on 2026-11-27, a relative workspace without this rule stopped each call before `ready` with `heartbeats: No such file or directory`.
@@ -59,6 +60,7 @@ The script runs these steps in this order:
 - The guards and the after-pack steps can write phase lines that start with `cargo-offload: ` to standard error. Standard output carries only the status line before `ready`.
 - The client reads two phase lines of standard error as phases of the dashboard: the lines of the rustup and of the toolchain installation of plain mode give the phases `rustup` and `toolchain` (D-042). Only a whole line that equals the fixed text counts, and only until the call reaches the phase `build` at `ready`; a later equal line is output of Cargo. The client reads no other text of the script or of Cargo for this.
 - The script builder owns the only `EXIT` trap. A step can carry a cleanup; the trap runs the cleanups of all steps in the reverse order of their steps, each once and with descriptor 9 closed, and then exits with the exit code of the script exit. The trap is set before the first step, so a cleanup checks the state that its step left. A failing cleanup does not stop the others. Subshells reset the trap, but not at once: bash catches the terminating signals while an `EXIT` trap is set, and a subshell keeps that handler from its fork until it resets it, so a signal in between runs the trap in the subshell. The script sends such signals right after the starts of the watcher and the watchdog when the command ends at once; a test on `hetzner` saw the cleanups run twice. The trap therefore runs the cleanups only in the script shell: `sh -c 'echo "$PPID"'`, started with `exec` from a command substitution, prints the process ID of the shell that runs the trap, and the cleanups run only when it is `$$`.
+- The cleanups also run on `SIGHUP`, `SIGINT`, and `SIGTERM`. dash and busybox sh end on such a signal without the `EXIT` trap, so a call that a signal stopped left its `TMPDIR` in `/var/tmp` behind (D-038). The cleanup function first resets the `EXIT` trap and the three signal traps, so the cleanups run once, also when the shell runs the `EXIT` trap after a signal trap as bash does. A signal trap then sends its signal again to the process that runs it, the script shell or a subshell in the window above, which ends by that signal as without the trap: the exit status stays the one of the signal, and `ssh` reports it as before. The trap holds an `exit` with 128 plus the signal number after the `kill`, for a shell that the signal does not end. `SIGKILL` cannot be trapped.
 - In Nix mode, the cleanup of the guard stops the dev shell build job and its running child and waits for them, when the script ends before the job ends, for example at the end of standard input during the pack read. No process of the call outlives the script. The wait in the after-pack step clears the job, so the cleanup then does nothing.
 - A command of a step that fails ends the script with its exit code (`set -e`). The script then prints no status line.
 - The watcher and the watchdog stop the prefix and the command together, also in the mount namespace.
@@ -113,6 +115,7 @@ The script opens the file with `exec 9>>"$ws/lock"` before the lock step.
 - The lock stays while any process has descriptor 9 open. The kernel releases it when the last such process exits, also after `SIGKILL`. No stale lock can stay.
 - Cargo, the input watcher, and all other children start with `9>&-`. A background child that keeps descriptor 9 holds the lock after the script exits.
 - A `mkdir` lock and `shlock` are rejected. Both need a stale-owner check with process IDs, and the system can reuse a process ID.
+- After the lock, the script checks that it locked the file at the path: `[ ! -e /dev/fd/9 ] || [ "$ws/lock" -ef /dev/fd/9 ]`. `cargo offload gc` can delete the workspace with its lock file while the script waits between the open and the lock; the script then creates the folder again, opens the new lock file, and locks it. bash reads `/dev/fd/9` from the descriptor itself, dash and busybox sh through the `/dev/fd` of the system; a host without `/dev/fd` keeps the first lock. The loop ends without a retry count, because gc deletes only a workspace unused for 30 days, and the folder that the script creates is new. The dev shell lock `envs/<hash>/lock` on descriptor 8 does the same.
 
 Evidence on `hetzner`, 2026-11-27, two calls 0.3 to 0.5 s apart, each holding the lock for 2 s:
 
@@ -133,6 +136,27 @@ macOS was not tested. No macOS remote host was available. The macOS rows rest on
 - macOS includes perl for compatibility, but Apple marks the scripting runtimes as deprecated: <https://developer.apple.com/documentation/macos-release-notes/macos-catalina-10_15-release-notes>.
 
 When none of the three tools exists, the script stops with an error that names the missing tools.
+
+### Shared and exclusive locks
+
+The repository lock `repos/<repository key>/lock` keeps the prune of `cargo offload gc` away from the syncs. Syncs take it shared, so they still run in parallel; the prune takes it exclusive, so it waits until no sync holds it, and no sync starts while it prunes.
+
+- A Cargo call takes it on descriptor 6 right after the workspace lock and releases it after the source apply, the first after-pack step. It thus covers the check of the assumed snapshots in the guard, the pack read with its thin-pack bases, and the ref update. A prune in between would remove the snapshot that the pack builds on.
+- The guards close descriptor 6, so a dev shell build job does not hold it. The pack reader and the source apply keep it: `git gc --auto` of the source apply can detach, and the detached gc then holds the lock shared until it ends, so the prune never runs beside a gc of git.
+- The lock order is the workspace lock, then the repository lock. `cargo offload gc` takes the workspace locks only without a wait, so the order cannot deadlock.
+- Linux `flock(2)` does not prefer a waiting exclusive holder: a new sync can take the shared lock while the prune waits. The prune waits for the syncs, never the other way round.
+
+Each lock step takes its lock in one of three kinds, with the tools of the workspace lock:
+
+| Kind | `flock` | macOS `lockf` | perl |
+|---|---|---|---|
+| Exclusive, waits | `flock 6` | `lockf -s 6` | `flock($h, LOCK_EX)` |
+| Shared, waits | `flock -s 6` | none | `flock($h, LOCK_SH)` |
+| Exclusive, no wait | `flock -n 6` | `lockf -s -t 0 6` | `flock($h, LOCK_EX \| LOCK_NB)` |
+
+- The shared kind works with `flock` on Linux, and tested so. macOS `lockf` has no shared mode: its `-s` means silent. On a host without `flock`, the shared kind therefore uses perl, which macOS still includes. macOS hosts are a later follow-up (D-025 amendment); no macOS host was available, so the macOS rows are untested.
+- The kind without a wait serves the housekeeping: a workspace whose lock another process holds is in use, and the housekeeping skips it.
+- Evidence: the test `syncs_share_the_repository_lock_and_the_prune_waits_for_them` holds two syncs inside their shared locks at once, sees the prune wait in `/proc/locks`, and sees the prune run after both syncs ended.
 
 ## Status line
 
@@ -220,7 +244,7 @@ exit "$rc"
 - The source of that `setsid()` call is `do_exec_no_pty` in OpenSSH `session.c`: <https://github.com/openssh/openssh-portable/blob/master/session.c>.
 - The script sends `SIGTERM` and not `SIGINT`. POSIX `sh` starts an asynchronous list with `SIGINT` ignored when job control is off.
 - The script does not use `set -m`. bash and dash accept it without a TTY, but zsh and busybox sh refuse it.
-- The script does not use `setsid`. macOS has no `setsid` command: <https://stackoverflow.com/questions/36590905/is-setsid-command-missing-on-os-x>.
+- The script does not run Cargo with `setsid`. macOS has no `setsid` command: <https://stackoverflow.com/questions/36590905/is-setsid-command-missing-on-os-x>. Only the detached [free-space floor](target-sync.md#free-space-floor) check uses `setsid` when the host has it, and `nohup` otherwise.
 - When Cargo exits, the script stops the watcher and the watchdog (see below) and exits with the exit code of Cargo. The open standard input does not delay the exit.
 
 The watcher is necessary. sshd sends no signal to a session without a TTY when the client stops. A child that writes output stops on `SIGPIPE`, but a silent child continues. A long rustc step writes nothing.

@@ -300,9 +300,12 @@ impl SourceSync {
     /// guard that creates the bare repository, checks the assumed
     /// snapshots, and answers `stale times` when the work tree needs the
     /// times of all files; the pack reader when the plan [needs a
-    /// pack](SyncPlan::needs_pack); and the steps that write the snapshot
-    /// into the work tree, and its `outside` tree, the parent of the
-    /// snapshot commit, into the folder of the outside paths.
+    /// pack](SyncPlan::needs_pack); and the [source
+    /// apply](ScriptBuilder::source_apply) that writes the snapshot into the
+    /// work tree, and its `outside` tree, the parent of the snapshot
+    /// commit, into the folder of the outside paths. The script holds the
+    /// lock of the repository shared from the guard to the ref update, so
+    /// the pruning of `cargo offload gc` never runs in between.
     pub fn apply_to(
         &self,
         builder: ScriptBuilder,
@@ -316,7 +319,10 @@ impl SourceSync {
         } else {
             builder
         };
-        builder.after_pack(self.apply(plan.snapshot(), times, outside))
+        builder.source_apply(
+            self.repo_parent.clone(),
+            self.apply(plan.snapshot(), times, outside),
+        )
     }
 
     /// Creates `repo.git` when it is absent, then answers `stale tree` when

@@ -20,7 +20,7 @@ description: Run Cargo commands of a Rust workspace on a remote build host over 
 | `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the host with its arguments unchanged, then syncs the target state into the local `target/`. |
 | `cargo offload run [args] [-- program args]` | Builds on the host, syncs, checks that this machine can start the program, then runs `cargo run` locally. |
 | `cargo offload tui` | Shows the running and recently finished calls of this machine in a full-screen view. Needs a terminal. |
-| `cargo offload gc` | Deletes the remote workspaces that no call used for 30 days, and their unused dev shells. |
+| `cargo offload gc [--dry-run]` | Deletes the remote workspaces and dev shells that no call used for 30 days, prunes the remote repositories, and frees disk space when the host is low on it. `--dry-run` only lists what it would delete. |
 | `cargo offload doctor` | Checks this machine, the SSH connection, and the host, one line for each check. |
 | `cargo offload skill` | Prints this guide. |
 

@@ -11,7 +11,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::MetadataExt,
+        fs::{MetadataExt, PermissionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -645,4 +645,174 @@ fn the_exit_trap_runs_every_cleanup_once_in_reverse_order() {
             (expected_output, expected_log, Some(code))
         );
     }
+}
+
+/// The shells that run the script: `sh` of the host, and dash and busybox
+/// sh when the host has them. dash and busybox sh end on a signal without
+/// the `EXIT` trap unless the script traps the signal itself.
+fn script_shells() -> Vec<Vec<&'static str>> {
+    [vec!["sh"], vec!["dash"], vec!["busybox", "sh"]]
+        .into_iter()
+        .filter(|shell| {
+            Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", "exit 0"])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .collect()
+}
+
+/// Kills the process group of a call when the test ends: after the script
+/// shell died, its command, watcher, and watchdog still wait.
+struct Group(u32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0)])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// A `SIGHUP`, `SIGINT`, or `SIGTERM` to the script shell runs every
+/// cleanup once, also in a shell such as dash that skips the `EXIT` trap
+/// on a signal, and the script then ends by that signal, as without the
+/// trap (D-038).
+#[test]
+fn a_signal_to_the_script_runs_every_cleanup_once_and_ends_it_by_the_signal() {
+    let bootstrap = BOOTSTRAP_COMMAND
+        .strip_prefix("sh -c '")
+        .and_then(|body| body.strip_suffix('\''))
+        .expect("the bootstrap runs one single-quoted body with sh -c");
+    for shell in script_shells() {
+        for (signal, number) in [("HUP", 1), ("INT", 2), ("TERM", SIGTERM)] {
+            println!("step: {shell:?} with SIG{signal}");
+            let fixture = Fixture::new();
+            let ticks = fixture.ticks("ticks");
+            let (log, never) = (fixture.root.join("log"), fixture.fifo("never"));
+            let cleanup = |entry: &str| ScriptCleanup::command(log_entry(&log, entry));
+            let script = fixture
+                .builder(sh(r#"echo started; read -r _ <"$1""#, &[never.as_path()]))
+                .guard(
+                    ScriptStep::command(log_entry(&log, "guard")).with_cleanup(cleanup("clean 1")),
+                )
+                .after_pack(
+                    ScriptStep::command(log_entry(&log, "after")).with_cleanup(cleanup("clean 2")),
+                )
+                .watchdog_tick(ticks.command())
+                .build();
+            let mut child = Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", bootstrap])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("shell runs");
+            let _group = Group(child.id());
+            let mut stdin = child.stdin.take().expect("piped");
+            stdin
+                .write_all(&script.stdin_prefix())
+                .expect("write script");
+            let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+            let mut lines = String::new();
+            for _ in 0..2 {
+                stdout.read_line(&mut lines).expect("read stdout");
+            }
+            assert_eq!(lines, "cargo-offload ready\nstarted\n");
+
+            let status = Command::new("kill")
+                .args(["-s", signal, &child.id().to_string()])
+                .status()
+                .expect("kill runs");
+            assert!(status.success());
+            let status = child.wait().expect("wait");
+            assert_eq!(status.signal(), Some(number), "{shell:?}: {status}");
+            assert_eq!(
+                fs::read_to_string(&log).expect("read log"),
+                "guard\nafter\nclean 2\nclean 1\n",
+                "{shell:?} with SIG{signal}"
+            );
+            drop(stdin);
+        }
+    }
+}
+
+/// A fake `flock` first on `PATH`: for the workspace lock it logs `lock`,
+/// and with the control file `$FAKE_GC`, which it removes, it first
+/// deletes the workspace `$FAKE_WS` with its lock file, as `cargo offload
+/// gc` does between the open of the lock file and the lock.
+const GC_FLOCK: &str = r#"#!/bin/sh
+if [ "$1" = 9 ]; then
+  echo lock >>"$FAKE_LOG"
+  if [ -e "$FAKE_GC" ]; then rm -f -- "$FAKE_GC"; rm -rf -- "$FAKE_WS"; fi
+fi
+PATH=${PATH#*:} exec flock "$@"
+"#;
+
+/// When gc deletes the workspace between the open of its lock file and the
+/// lock, the script creates the folder again and locks the new file, so a
+/// later call of the worktree waits for this call.
+#[test]
+fn a_call_locks_again_when_gc_deleted_its_workspace_before_the_lock() {
+    let fixture = Fixture::new();
+    let ticks = fixture.ticks("ticks");
+    let bin = fixture.root.join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let flock = bin.join("flock");
+    fs::write(&flock, GC_FLOCK).expect("fake flock");
+    fs::set_permissions(&flock, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (gc, log) = (fixture.root.join("gc"), fixture.root.join("log"));
+    fs::write(&gc, b"").expect("control file");
+    let lock = fixture.workspace.join(RemoteScript::LOCK_FILE);
+    let script = fixture
+        .builder(sh(
+            r#"if flock -n "$1" true; then echo free; else echo held; fi"#,
+            &[lock.as_path()],
+        ))
+        .watchdog_tick(ticks.command())
+        .build();
+
+    let mut search = bin.into_os_string();
+    search.push(":");
+    search.push(std::env::var_os("PATH").expect("PATH names the shell tools"));
+    let mut child = Command::new("sh")
+        .args(["-c", BOOTSTRAP_COMMAND])
+        .env("PATH", search)
+        .env("FAKE_GC", &gc)
+        .env("FAKE_WS", &fixture.workspace)
+        .env("FAKE_LOG", &log)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("sh runs");
+    let _group = Group(child.id());
+    let mut stdin = child.stdin.take().expect("piped");
+    stdin
+        .write_all(&script.stdin_prefix())
+        .expect("write script");
+    let mut output = String::new();
+    child
+        .stdout
+        .take()
+        .expect("piped")
+        .read_to_string(&mut output)
+        .expect("read stdout");
+    let status = child.wait().expect("wait");
+    drop(stdin);
+
+    assert_eq!(
+        (output.as_str(), status.code()),
+        ("cargo-offload ready\nheld\n", Some(0))
+    );
+    assert!(!gc.exists(), "the deletion ran");
+    assert_eq!(
+        fs::read_to_string(&log).expect("log"),
+        "lock\nlock\n",
+        "the script locked a second time"
+    );
 }

@@ -1,5 +1,6 @@
-//! Agreed limits of the transport, of the dashboard, and of the rustup
-//! download of plain mode.
+//! Agreed limits of the transport, of the dashboard, of the rustup
+//! download of plain mode, and of the housekeeping of the remote host
+//! (`cargo offload gc` and the free-space floor).
 //!
 //! Each value cites its entry in `docs/decisions.md`. A new limit needs an
 //! agreed ledger entry before it goes in here.
@@ -9,6 +10,10 @@ use std::time::Duration;
 /// The shared SSH connection closes after this time without a call
 /// (`ControlPersist`, D-013).
 pub const CONTROL_PERSIST: Duration = Duration::from_secs(60 * 60);
+
+/// `cargo offload gc` deletes a remote workspace, and a dev shell profile,
+/// whose last use is longer ago than this (D-014).
+pub const GC_UNUSED_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// `ssh` gives up a new connection after this time (`ConnectTimeout`, D-029).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

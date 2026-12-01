@@ -30,9 +30,9 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, ClientId, MARKER_NONCE_LEN, ManifestScope, NixSteps, PathMethod, PlainSteps,
-    ProgressWidth, RemoteScript, Repair, ReportMarker, RepositoryKey, ScriptCommand, ScriptStep,
-    ShellWord, SourceSync, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
+    CallTime, ClientId, Housekeeping, MARKER_NONCE_LEN, ManifestScope, NixSteps, PathMethod,
+    PlainSteps, ProgressWidth, RemoteScript, Repair, ReportMarker, RepositoryKey, ScriptCommand,
+    ScriptStep, ShellWord, SourceSync, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
     dashboard::{Phase, Transfer},
 };
 
@@ -66,6 +66,14 @@ use crate::{
 /// The remote state folder, relative to the home folder of the remote user
 /// (`docs/architecture.md`, section "Remote layout").
 pub const REMOTE_ROOT: &str = ".cache/cargo-offload";
+
+/// The housekeeping of the remote state folder: `cargo offload gc`, and the
+/// free-space floor after each Cargo call (D-048).
+pub fn remote_housekeeping() -> Housekeeping {
+    Housekeeping::new(
+        ShellWord::home_path(REMOTE_ROOT).expect("REMOTE_ROOT is a fixed relative path"),
+    )
+}
 
 /// Runs `cargo <args>` on `host` in the folder that matches the current
 /// folder, syncs the target, and returns the exit code of Cargo. For `run`
@@ -595,7 +603,8 @@ impl CargoCommand {
         };
         let builder = builder
             .same_paths(sync.same_paths.clone())
-            .progress_width(self.progress);
+            .progress_width(self.progress)
+            .after_command(remote_housekeeping().floor_step());
         match target {
             TargetPlan::Sync {
                 marker,

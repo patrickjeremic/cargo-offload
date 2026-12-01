@@ -48,7 +48,7 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 |---|---|
 | `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host. Streams the output, syncs the target state, and returns the exit code of Cargo. `test` and `nextest` run the tests on the remote host (D-016). |
 | `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, checks that this machine has the ELF interpreter of the program (D-054, see [Plain mode on NixOS clients](environment.md#plain-mode-on-nixos-clients)), and runs `cargo run` locally. |
-| `cargo offload gc` | Deletes remote workspaces that are unused for 30 days (D-014). |
+| `cargo offload gc [--dry-run]` | Deletes remote workspaces and dev shell profiles that are unused for 30 days (D-014), prunes the remote repositories, and applies the free-space floor (D-048). Prints each deletion and the freed size; `--dry-run` only lists. See [Housekeeping](#housekeeping). |
 | `cargo offload doctor` | Checks this machine, the SSH connection, and the remote host, and prints one line for each check with a mark and a fix hint. See [Doctor](#doctor). |
 | `cargo offload skill` | Prints a usage guide for coding agents in skill format (D-036): one Markdown file with front matter, `crates/cargo-offload/src/skill.md`, embedded in the binary. It needs no host. |
 | `cargo offload tui` | Shows the running and recently finished calls of this machine in a full-screen view (D-042). See [Dashboard](#dashboard). |
@@ -67,7 +67,7 @@ What works now, during the rewrite:
 - `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
 - `cargo offload tui`: the dashboard.
 - `cargo offload doctor` and `cargo offload skill`.
-- `gc` stops with an error.
+- `cargo offload gc [--dry-run]`, and the free-space floor after each Cargo call.
 
 ## Doctor
 
@@ -144,7 +144,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 ~/.cache/cargo-offload/
   repos/<repository key>/
     repo.git/               bare repository: snapshot objects of all worktrees
-    lock                    held by pruning; syncs take it shared
+    lock                    syncs take it shared, the prune of gc exclusive
   ws/<worktree key>/
     git/                    git folder of the work tree: index, HEAD at the snapshot, objects of repo.git through alternates (D-043)
     src/                    work tree; Cargo runs here
@@ -163,6 +163,9 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
   envs/<derivation hash>/
     profile                 Nix profile of the dev shell (GC root)
     last-use                time of the last call that used it
+    lock                    held by the build of the profile
+  floor-lock                held by the free-space floor check
+  below-floor               free space and floor of the last check that could not reach the floor (D-048)
   cargo-home/               crate folder at the local CARGO_HOME path (D-026)
   rustup/                   plain-mode rustup of the tool, only after a yes (D-012)
     home/                   RUSTUP_HOME: toolchains, settings, downloads
@@ -176,8 +179,21 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 - The client ID is random. The client stores it in its local state folder.
 - mbx keeps compiled results in the mbx store of the remote user. All workspaces share them. When two builds start at the same time, dependency units compile once; build scripts and workspace crates can compile twice. Measured on `hetzner` on 2026-11-27: two parallel cold builds of a 43-unit project compiled 47 units, against 43 for one build.
 - Cargo runs with two parts of mbx turned off: managed targets (`MBX_TARGET_VIEWS=0`) and the shared `OUT_DIR` (`MBX_SHARE_OUT_DIR=0`). The target folder of a workspace is a plain folder of the work tree, so the collection of mbx, which removes a managed target whose checkout path does not exist, never removes it; the checkout path exists only in the namespace (D-045). The compile cache and the scheduler of mbx stay on. See [Target folder](target-sync.md#target-folder).
-- `cargo offload gc` deletes a worktree when its `last-use` is older than 30 days (D-014). It deletes an environment profile that no call used for 30 days. It prunes repository objects that no remaining worktree ref reaches. The mbx store keeps its own budget.
+- `cargo offload gc` deletes what is unused for 30 days and prunes the repositories, and each Cargo call keeps the free-space floor; see [Housekeeping](#housekeeping). The mbx store keeps its own budget.
 - All calls to one host share one SSH connection. Beyond the session limit of the SSH server, `ssh` opens an extra connection (D-023). See [SSH session](transport.md#ssh-session).
+
+### Housekeeping
+
+`cargo offload gc` runs one remote script over a transfer call, which forwards no agent (D-010). It prints one line for each thing that it deletes and the freed size last; `cargo offload gc --dry-run` prints the same list with `would`, takes no lock that waits, and changes no file. The script prints its own lines, and the tool passes them through and exits with the exit code of the script, or with 255 when the connection fails.
+
+1. Workspaces: each `ws/<worktree key>` whose `last-use` is more than 30 days old by the clock of the host (D-014), the least recently used first. A workspace without `last-use` counts from the time of its folder. The script takes the workspace lock without a wait and holds it while it deletes the folder; a workspace whose lock another process holds stays, with a line that says it is in use.
+2. Dev shell profiles: each `envs/<derivation hash>` whose `last-use` is more than 30 days old, unless a build holds its lock. Each call that enters a profile updates its `last-use`, so this is a profile that no workspace used for 30 days. The deletion removes the Nix GC root; the Nix garbage collection of the host then frees the store paths.
+3. Repositories: for each `repos/<repository key>`, the script takes the repository lock exclusive and so waits for the running syncs (see [Shared and exclusive locks](transport.md#shared-and-exclusive-locks)). It removes the ref `refs/offload/<worktree key>` of each workspace that is gone, then runs `git gc --prune=now`, which removes every object that no remaining worktree ref reaches. The syncs run `git gc --auto` with the two weeks of git (D-024), because a pack stays unreferenced until the ref update of its sync; under the exclusive lock no sync is in flight, so the full prune is safe. A repository without a ref goes whole, except its lock file. The next sync of a worktree whose snapshot went answers `stale tree` and gets a full pack.
+4. The free-space floor, as after a Cargo call, with no current workspace (see [Free-space floor](target-sync.md#free-space-floor)). gc waits for a floor check that runs.
+
+The script touches only folders whose name is a key or a derivation hash of the tool, and uses GNU `find -printf`, as the target report does.
+
+gc deletes a workspace or a profile folder with its lock file. A call that waited for that lock in the moment would then hold the lock of a deleted file, and a later call would not wait for it. Each call therefore checks, after it took the workspace lock or the dev shell lock, that the locked file is still the file at its path (`[ "$ws/lock" -ef /dev/fd/9 ]`); if not, it creates the folder again and locks the new file. The loop needs no retry count: gc deletes only a folder unused for 30 days, and the folder that the call creates is new (see [Workspace lock](transport.md#workspace-lock)). A call that enters a profile in the moment that gc deletes it, after the lock, fails once; the next call builds the profile again.
 
 ## Local layout
 

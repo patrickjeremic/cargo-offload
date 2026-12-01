@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     QuoteError, Repair, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
-    transport::{lock_exec_step, lock_step},
+    transport::{lock_exec_step, lock_holds_file, lock_step},
 };
 
 /// Length of the hash part of a store path name, in nix-base32 characters
@@ -210,6 +210,13 @@ impl NixSteps {
     /// `nix develop --profile` creates the profile link only after success,
     /// so a failed build leaves no profile behind.
     ///
+    /// `cargo offload gc` deletes a profile folder unused for 30 days with
+    /// its lock file, holding the lock. A job that waited for that lock
+    /// then holds the lock of a deleted file, so after the lock it checks
+    /// that the lock file is still the one at its path; if not, it creates
+    /// the folder again and locks the new file, as [`realise`](Self::realise)
+    /// does. The loop ends, because gc never deletes a folder that is new.
+    ///
     /// When the script ends before the wait, for example because the pack
     /// read failed at the end of standard input, the
     /// [cleanup](ScriptCleanup) of this step sends `SIGUSR1` to the job
@@ -241,9 +248,14 @@ if [ ! -e \"$nix_env/profile\" ]; then
   nix_start=$(date +%s)
   (
     trap 'kill -s TERM \"${{!:-}}\" 2>/dev/null || :; wait \"${{!:-}}\" 2>/dev/null || :; exit 1' USR1
-    (
-{lock}    ) &
-    wait \"$!\"
+    while :; do
+      (
+{lock}      ) &
+      wait \"$!\"
+      if {holds}; then break; fi
+      mkdir -p -- \"$nix_env\"
+      exec 8>>\"$nix_env/lock\"
+    done
     if [ -e \"$nix_env/profile\" ]; then exit 0; fi
     nix develop {drv} --profile \"$nix_env/profile\" -c true </dev/null 8>&- &
     wait \"$!\"
@@ -254,6 +266,7 @@ fi
             env = self.env_dir,
             drv = self.drv,
             lock = lock_exec_step(8, "dev shell"),
+            holds = lock_holds_file(8, "\"$nix_env/lock\""),
         ))
         .with_cleanup(ScriptCleanup::trusted(
             "if [ -n \"${nix_job:-}\" ]; then\n  kill -s USR1 \"$nix_job\" 2>/dev/null || :\n  \
@@ -291,7 +304,12 @@ fi
 if [ ! -e \"$nix_env/profile\" ]; then
   mkdir -p -- \"$nix_env\"
   {{
-{lock}    if [ ! -e \"$nix_env/profile\" ]; then
+    while :; do
+{lock}      if {holds}; then break; fi
+      mkdir -p -- \"$nix_env\"
+      exec 8>>\"$nix_env/lock\"
+    done
+    if [ ! -e \"$nix_env/profile\" ]; then
       nix develop {drv} --profile \"$nix_env/profile\" -c true </dev/null 8>&-
     fi
   }} 8>>\"$nix_env/lock\"
@@ -302,6 +320,7 @@ ln -s -- {target} {link}
 ",
             env = self.env_dir,
             lock = lock_step(8, "dev shell"),
+            holds = lock_holds_file(8, "\"$nix_env/lock\""),
             drv = self.drv,
             link = self.env_link,
             target = self.link_target,
