@@ -180,7 +180,10 @@ The host keeps the state of cargo-offload in `~/.cache/cargo-offload/`. Each wor
 - Nix cannot evaluate a flake in a SHA-256 git repository because libgit2 reports `unknown object format 'sha256'`. A SHA-256 repository therefore works in plain mode only until Nix supports it.
 - One call runs at a time in one worktree. A second call waits for the first.
 - A new SSH connection gives up after 30 seconds. A connection that stops answering ends the call after 60 seconds with exit 255. The host stops the remote build 60 seconds after the last heartbeat.
-- No remote run, port forwarding, or generic `exec` command is available.
+- No remote run, port forwarding, or generic `exec` command is available yet.
+- Ignored files never reach the host, `include =` in a Cargo configuration file is not followed, and a worktree path with `,` or `:` falls back to the direct path method.
+
+Planned after version 1, among others: `cargo offload run-remote` with port forwarding, named hosts in a configuration file, macOS clients (with a Linux host for checks and tests, with a remote Mac for local binaries), and rust-analyzer integration. The full list is in [plans/002-after-version-1.md](plans/002-after-version-1.md).
 
 ## Troubleshooting
 

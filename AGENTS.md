@@ -4,7 +4,7 @@
 
 - Architecture: [`docs/`](docs/). Start with [`docs/architecture.md`](docs/architecture.md).
 - Decision ledger: [`docs/decisions.md`](docs/decisions.md). Its decisions are binding.
-- Plans: [`plans/`](plans/). The active plan is [`plans/001-cleanroom-rewrite.md`](plans/001-cleanroom-rewrite.md).
+- Plans: [`plans/`](plans/). Plan [`001`](plans/001-cleanroom-rewrite.md) (the cleanroom rewrite, version 1) is done. The backlog after version 1 is [`plans/002-after-version-1.md`](plans/002-after-version-1.md); the user selects its items after the test drive.
 
 ## dlint
 

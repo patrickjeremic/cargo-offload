@@ -226,14 +226,4 @@ Target workflow: agent-orchestration
 
 ## Open Items / Follow-ups
 
-- `cargo offload run-remote`: build on the remote host and run the program there, with output and input through the local terminal and optional port forwarding (as `-L` of the old `offload`); a generic `exec` command (D-008 amendment). When `run` cannot start the program locally because the systems differ, its error names `run-remote` with the same arguments.
-- A user configuration file with named hosts.
-- rust-analyzer integration: `cargo offload check --message-format=json` as the check command. With the same paths of D-026, the diagnostics need no path rewrite.
-- macOS clients (D-025 amendments): with a remote Mac, the same system, for local binaries and `run`; with a Linux host for `check`, `clippy`, `test`, `nextest`, and `run-remote`, without a target sync. Gate: a macOS client to test on, and for a remote Mac a remote script without Linux namespaces.
-- A first path method that uses `profile.trim-paths` when a project turns it on and Cargo removes absolute paths from fingerprints (rust-lang/cargo#17556).
-- An include list for ignored files that a build needs.
-- Opt-in push of the local dev shell closure for fast upload links (D-035).
-- The dashboard for all calls on a remote host, also from other machines, through the workspace heartbeats (D-042).
-- Keep the sharing of build-script output (`OUT_DIR`) across checkouts on the remote host, which D-044 turns off for calls of the tool.
-- Take the ideas of mbx that fit the use case of the tool, for example sharing build content between workspaces on the remote host, without depending on mbx in the dev shell and without full vertical integration (D-045).
-- Think through build hosts with several users: a size budget for the targets, a system configuration file, and how users share the disk (D-048 keeps only the free-space floor).
+- All follow-ups after version 1 moved into the backlog [plan 002](002-after-version-1.md), with their origin, gate, and open questions.
