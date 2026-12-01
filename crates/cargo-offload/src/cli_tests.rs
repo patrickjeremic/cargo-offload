@@ -56,12 +56,32 @@ fn parses_host_with_equals_sign() {
 
 #[test]
 fn parses_reserved_subcommands() {
-    assert_eq!(parse(&["--host", "h", "gc"]).unwrap().command, Command::Gc);
+    assert_eq!(
+        parse(&["--host", "h", "gc"]).unwrap().command,
+        Command::Gc(GcArgs { dry_run: false })
+    );
     assert_eq!(
         parse(&["--host", "h", "doctor"]).unwrap().command,
         Command::Doctor
     );
     assert_eq!(parse(&["tui"]).unwrap().command, Command::Tui);
+}
+
+#[test]
+fn gc_dry_run_resolves_to_a_dry_run() {
+    for (args, run) in [
+        (&["--host", "h", "gc"][..], GcRun::Delete),
+        (&["--host", "h", "gc", "--dry-run"][..], GcRun::DryRun),
+    ] {
+        let invocation = parse(args).unwrap().resolve().unwrap();
+        assert_eq!(
+            invocation,
+            Invocation::Remote {
+                host: Host("h".to_owned()),
+                command: RemoteCommand::Gc(run),
+            }
+        );
+    }
 }
 
 #[test]
@@ -93,7 +113,7 @@ fn resolves_host_and_command() {
 fn missing_host_is_an_error_except_for_the_dashboard() {
     let args = OffloadArgs {
         host: None,
-        command: Command::Gc,
+        command: Command::Gc(GcArgs { dry_run: false }),
     };
     assert_eq!(args.resolve(), Err(CliError::MissingHost));
     let args = OffloadArgs {

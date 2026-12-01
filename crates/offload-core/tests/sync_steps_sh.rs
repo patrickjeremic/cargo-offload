@@ -121,11 +121,13 @@ fn parallel_first_calls_create_one_repository() {
         assert_eq!(output.stdout, b"cargo-offload stale tree\n");
     }
     let parent = home.path().join("repos").join(repository.as_str());
-    let entries: Vec<_> = fs::read_dir(&parent)
+    let mut entries: Vec<_> = fs::read_dir(&parent)
         .expect("repository folder")
         .map(|entry| entry.expect("entry").file_name())
         .collect();
-    assert_eq!(entries, ["repo.git"], "no leftover init folder");
+    entries.sort();
+    // `lock` is the repository lock that each sync takes shared.
+    assert_eq!(entries, ["lock", "repo.git"], "no leftover init folder");
     let bare = Command::new("git")
         .arg("--git-dir")
         .arg(parent.join("repo.git"))

@@ -10,6 +10,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
+use offload_core::GcRun;
 
 /// Top level as Cargo calls the binary.
 #[derive(Debug, Parser)]
@@ -35,8 +36,10 @@ pub struct OffloadArgs {
 /// What `cargo offload` runs.
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Delete remote workspaces that are unused for 30 days.
-    Gc,
+    /// Delete remote workspaces and dev shell profiles that are unused for
+    /// 30 days, prune the remote repositories, and keep the free-space
+    /// floor of the remote disk.
+    Gc(GcArgs),
     /// Check the SSH connection and the tools on the remote host.
     Doctor,
     /// Show the running and recently finished calls of this machine.
@@ -47,10 +50,18 @@ pub enum Command {
     Cargo(Vec<OsString>),
 }
 
+/// Arguments of `cargo offload gc`.
+#[derive(Debug, PartialEq, Eq, Args)]
+pub struct GcArgs {
+    /// Only list what gc would delete.
+    #[arg(long)]
+    dry_run: bool,
+}
+
 /// A command that works on the remote host.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RemoteCommand {
-    Gc,
+    Gc(GcRun),
     Doctor,
     /// The Cargo subcommand and its arguments.
     Cargo(Vec<OsString>),
@@ -93,7 +104,8 @@ impl OffloadArgs {
     pub fn resolve(self) -> Result<Invocation, CliError> {
         let command = match self.command {
             Command::Tui => return Ok(Invocation::Dashboard),
-            Command::Gc => RemoteCommand::Gc,
+            Command::Gc(GcArgs { dry_run: true }) => RemoteCommand::Gc(GcRun::DryRun),
+            Command::Gc(GcArgs { dry_run: false }) => RemoteCommand::Gc(GcRun::Delete),
             Command::Doctor => RemoteCommand::Doctor,
             Command::Cargo(args) => RemoteCommand::Cargo(args),
         };

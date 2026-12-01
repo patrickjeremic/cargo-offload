@@ -74,7 +74,7 @@ The namespace needs unprivileged user namespaces. Arch, Debian, and Fedora allow
 
 The script selects the method by an attempt, not by a system setting. Before `ready`, it runs the whole setup in a throwaway namespace that ends with `unshare --map-user ... true`, so the status line can carry the method; after `ready`, it runs the same setup again and starts Cargo. Any failed step of the attempt selects the next method. On Ubuntu 24.04, `unshare` succeeds and the mount calls fail, so a check of `/proc/sys` alone gives a wrong answer. The attempt discards the error text of the setup; the reason word carries the result.
 
-The setup creates no temporary folder on the host besides `TMPDIR`: the new root uses the fixed folder `ws/<worktree key>/root`, which the workspace lock serializes, and the old root needs no folder. A call that a signal stops can leave its `TMPDIR` behind when the remote `sh` runs no exit trap on that signal.
+The setup creates no temporary folder on the host besides `TMPDIR`: the new root uses the fixed folder `ws/<worktree key>/root`, which the workspace lock serializes, and the old root needs no folder. The exit trap of the script removes `TMPDIR` also when `SIGHUP`, `SIGINT`, or `SIGTERM` stops the call, in shells such as dash that skip the `EXIT` trap on a signal (see [Remote script](transport.md#remote-script)); only `SIGKILL` of the script leaves it behind.
 
 Fallback tests on `hetzner` on 2026-11-27:
 
@@ -320,6 +320,19 @@ cargo-offload: `CPATH` differs between the remote host and this environment, so 
 - A fingerprint that the client cannot read gives one line with the reason; the sync stays valid.
 - A variable that the `[env]` table of a Cargo configuration sets is compared with the environment of the client, so it can give a line although local Cargo takes the same value from the configuration.
 - `BuildScriptEnv` in `offload-core` holds the comparison, so `cargo offload doctor` can show the same check.
+
+## Free-space floor
+
+The remote targets of the workspaces of a user can fill the disk of the host. After each Cargo call, the remote host keeps a free-space floor (D-048):
+
+- The floor is 10 % of the capacity of the disk that holds `~/.cache/cargo-offload`, at least 5 GiB and at most 50 GiB, the rule of `gc.min_free_size` of mbx. The script reads the capacity and the free space for the user (`Available`) with POSIX `df -P -k`. On `hetzner`, a 1.5 TiB disk, the floor is 50 GiB.
+- After Cargo and the target report, the script starts the check detached and exits at once: `setsid sh -c <check>`, else `nohup sh -c <check>` on a host without `setsid`, with standard input, output, and error on `/dev/null` and descriptors 3 to 9 closed. The check therefore delays neither the exit code nor the end of the SSH session, holds no lock of the call, and runs in its own session, so neither a stop of the call nor the watcher of a later call reaches it.
+- One check runs at a time: the check takes `floor-lock` without a wait and ends when another check holds it.
+- While the free space is below the floor, the check deletes whole target folders of other workspaces of the same user, the least recently used first by `last-use`, and measures the free space again after each one. The target folder of a workspace is the folder that its last report named (`ws/<worktree key>/target`), only when it lies inside its work tree. The check never deletes the target of the current call, and never the target of a workspace whose lock another process holds: it takes the lock without a wait and holds it while it deletes, so no call of that workspace starts during the deletion. A later call of that workspace builds its target again.
+- When the check cannot reach the floor, for example because other data fills the disk, it writes the free space and the floor into `below-floor`. The next Cargo call then prints one warning line on standard error after the output of Cargo: `cargo-offload: the disk of the remote host has 3.2 GiB free, below the floor of 50.0 GiB; deleting the target folders of the other workspaces did not free enough`. A check that finds the floor held removes the record.
+- `cargo offload gc` applies the same rule at once, with no current workspace, and prints each target folder that it deletes (see [Housekeeping](architecture.md#housekeeping)).
+
+The check deletes only folders of the tool, so the floor cannot always hold. On a disk that other data fills, each call deletes the other targets of the user and prints the warning (D-048).
 
 ## Cross-system use
 

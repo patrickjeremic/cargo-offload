@@ -68,9 +68,11 @@ fn guard_starts_the_build_in_the_background_under_the_env_lock() {
     let text = script_with(steps(".cache/cargo-offload").guard());
     for expected in [
         &format!(
-            "    (\n{}    ) &\n    wait \"$!\"\n    if [ -e \"$nix_env/profile\" ]; then exit 0; fi\n",
-            lock_exec_step(8, "dev shell")
+            "      (\n{}      ) &\n      wait \"$!\"\n      if {}; then break; fi\n",
+            lock_exec_step(8, "dev shell"),
+            lock_holds_file(8, "\"$nix_env/lock\"")
         ),
+        "    done\n    if [ -e \"$nix_env/profile\" ]; then exit 0; fi\n",
         "  exec flock 8\n",
         &format!(
             "    nix develop '{DRV}' --profile \"$nix_env/profile\" -c true </dev/null 8>&- &\n    \
@@ -93,9 +95,11 @@ fn realise_waits_for_the_build_job_then_links_the_workspace() {
          nix_job=\n",
         "    exit \"$nix_rc\"\n",
         &format!(
-            "  {{\n{}    if [ ! -e \"$nix_env/profile\" ]; then\n",
-            lock_step(8, "dev shell")
+            "  {{\n    while :; do\n{}      if {}; then break; fi\n",
+            lock_step(8, "dev shell"),
+            lock_holds_file(8, "\"$nix_env/lock\"")
         ),
+        "    done\n    if [ ! -e \"$nix_env/profile\" ]; then\n",
         "  flock 8\n",
         &format!(
             "      nix develop '{DRV}' --profile \"$nix_env/profile\" -c true </dev/null 8>&-\n"

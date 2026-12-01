@@ -9,6 +9,8 @@
 //!   repository and of a worktree.
 //! - [`RemoteScript`] generates the remote script from [`ScriptStep`]
 //!   values, and [`BOOTSTRAP_COMMAND`] starts it under any login shell.
+//! - [`Housekeeping`] gives the script of `cargo offload gc` and the
+//!   free-space floor that each Cargo call checks.
 //! - [`SamePaths`] lets the remote Cargo see the local paths, and
 //!   [`OutsidePaths`] finds the path dependencies outside the worktree.
 //! - [`NixSteps`] and [`PlainSteps`] enter the environment of the project
@@ -65,4 +67,5 @@ pub use transport::{
     ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions,
     Status, StatusError,
 };
+pub use transport::{GcRun, HostClock, Housekeeping};
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, SourceKey, WorktreeKey};

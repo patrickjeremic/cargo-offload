@@ -5,7 +5,7 @@
 //! "Workspace lock", and "Terminal". Every value goes into the script text
 //! as a [`ShellWord`]; the fixed parts below hold no value of the caller.
 
-use std::num::NonZeroU16;
+use std::{num::NonZeroU16, slice};
 
 use super::status::{Repair, Status};
 use crate::{
@@ -326,12 +326,22 @@ pub(crate) fn push_command_line(
 /// is `$$`: `sh -c 'echo "$PPID"'`, started with `exec` from a command
 /// substitution, prints the ID of the process that runs the trap. When
 /// that `sh` cannot run, the cleanups run.
+///
+/// The cleanups also run on `SIGHUP`, `SIGINT`, and `SIGTERM`, because
+/// dash and busybox sh end on such a signal without the `EXIT` trap, and a
+/// call would then leave its `TMPDIR` behind (D-038). The function resets
+/// all four traps first, so the cleanups run once; a signal trap then
+/// sends its signal again to the process that runs it, so the script, or a
+/// subshell in the window above, ends by that signal as without the trap.
+/// The `exit` after the `kill` only runs when the signal did not end the
+/// shell.
 fn push_exit_trap(text: &mut String, cleanups: &[&ScriptCleanup]) {
     if cleanups.is_empty() {
         return;
     }
     text.push_str(
         "exit_cleanup() {\n  \
+         trap - EXIT HUP INT TERM\n  \
          if exit_pid=$(exec sh -c 'echo \"$PPID\"') && [ \"$exit_pid\" != \"$$\" ]; then\n    \
          return 0\n  fi\n",
     );
@@ -341,15 +351,28 @@ fn push_exit_trap(text: &mut String, cleanups: &[&ScriptCleanup]) {
         text.push_str("  } 9>&- || :\n");
     }
     text.push_str("}\ntrap 'exit_rc=$?; exit_cleanup; exit \"$exit_rc\"' EXIT\n");
+    for (signal, code) in [("HUP", "129"), ("INT", "130"), ("TERM", "143")] {
+        push_line(
+            text,
+            &[
+                "trap 'exit_cleanup; kill -s ",
+                signal,
+                " \"${exit_pid:-$$}\"; exit ",
+                code,
+                "' ",
+                signal,
+            ],
+        );
+    }
 }
 
-/// Locks descriptor `fd` with the first tool the host has
+/// Locks descriptor `fd` exclusively with the first tool the host has
 /// (`docs/transport.md`, section "Workspace lock"). All three call
 /// `flock(2)` on the open file of `fd`, so they exclude each other. The lock
 /// tools themselves keep `fd`; every other child closes it. `lock` names
 /// the lock in the error when the host has none of the tools.
 pub(crate) fn lock_step(fd: u8, lock: &str) -> String {
-    lock_text(fd, lock, LockLaunch::Child)
+    lock_text(fd, lock, LockLaunch::Child, LockKind::Exclusive)
 }
 
 /// [`lock_step`] for a subshell of its own: the subshell becomes the lock
@@ -357,7 +380,39 @@ pub(crate) fn lock_step(fd: u8, lock: &str) -> String {
 /// and no tool waits on after the subshell is gone. The lock stays on the
 /// open file of `fd`, which the parent of the subshell shares.
 pub(crate) fn lock_exec_step(fd: u8, lock: &str) -> String {
-    lock_text(fd, lock, LockLaunch::Replace)
+    lock_text(fd, lock, LockLaunch::Replace, LockKind::Exclusive)
+}
+
+/// [`lock_step`] with a lock of `kind`.
+pub(crate) fn lock_kind_step(fd: u8, lock: &str, kind: LockKind) -> String {
+    lock_text(fd, lock, LockLaunch::Child, kind)
+}
+
+/// A condition that holds when the lock on descriptor `fd` is on the file
+/// that the path `file`, a shell expression, names now. It fails when
+/// `cargo offload gc` deleted the folder of the lock file between the open
+/// and the lock: the lock is then on a deleted file, which no later call
+/// opens. bash reads `/dev/fd/<fd>` from the descriptor itself, other
+/// shells through the `/dev/fd` of the system; a host without it cannot
+/// check and keeps the lock.
+pub(crate) fn lock_holds_file(fd: u8, file: &str) -> String {
+    debug_assert!((3..=9).contains(&fd), "a single-digit descriptor");
+    format!("[ ! -e /dev/fd/{fd} ] || [ {file} -ef /dev/fd/{fd} ]")
+}
+
+/// How a lock step takes its lock (`docs/transport.md`, section "Shared
+/// and exclusive locks").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockKind {
+    /// Exclusive; the step waits for it.
+    Exclusive,
+    /// Shared with the other shared holders and exclusive against an
+    /// exclusive holder; the step waits for it. macOS `lockf` has no shared
+    /// mode (its `-s` means silent), so only `flock` and perl take it.
+    Shared,
+    /// Exclusive without a wait: the status of the step is not 0 when
+    /// another process holds the lock.
+    Try,
 }
 
 /// How the lock tool starts.
@@ -378,7 +433,7 @@ impl LockLaunch {
     }
 }
 
-fn lock_text(fd: u8, lock: &str, launch: LockLaunch) -> String {
+fn lock_text(fd: u8, lock: &str, launch: LockLaunch, kind: LockKind) -> String {
     debug_assert!(
         (3..=9).contains(&fd),
         "a single-digit descriptor above standard error: `9>&-` and `>&=` take one digit"
@@ -390,12 +445,23 @@ fn lock_text(fd: u8, lock: &str, launch: LockLaunch) -> String {
 
     let launch = launch.prefix();
     let fd = fd.to_string();
+    let (flock, lockf, perl) = match kind {
+        LockKind::Exclusive => ("flock ", Some("lockf -s "), "LOCK_EX) or die \"$!\""),
+        LockKind::Shared => ("flock -s ", None, "LOCK_SH) or die \"$!\""),
+        LockKind::Try => (
+            "flock -n ",
+            Some("lockf -s -t 0 "),
+            "LOCK_EX | LOCK_NB) or exit 1",
+        ),
+    };
     let mut text = String::new();
 
     push_line(&mut text, &["if command -v flock >/dev/null 2>&1; then"]);
-    push_line(&mut text, &["  ", launch, "flock ", &fd]);
-    push_line(&mut text, &["elif command -v lockf >/dev/null 2>&1; then"]);
-    push_line(&mut text, &["  ", launch, "lockf -s ", &fd]);
+    push_line(&mut text, &["  ", launch, flock, &fd]);
+    if let Some(lockf) = lockf {
+        push_line(&mut text, &["elif command -v lockf >/dev/null 2>&1; then"]);
+        push_line(&mut text, &["  ", launch, lockf, &fd]);
+    }
 
     push_line(&mut text, &["elif command -v perl >/dev/null 2>&1; then"]);
     push_line(
@@ -405,7 +471,9 @@ fn lock_text(fd: u8, lock: &str, launch: LockLaunch) -> String {
             launch,
             "perl -MFcntl=:flock -e 'open(my $h, \">&=\", ",
             &fd,
-            ") or die \"$!\"; flock($h, LOCK_EX) or die \"$!\"'",
+            ") or die \"$!\"; flock($h, ",
+            perl,
+            "'",
         ],
     );
 
@@ -443,8 +511,9 @@ w=$!
 /// the command as an asynchronous list. A watcher stops the call at end of
 /// standard input, and a watchdog stops it after
 /// [`WATCHDOG_QUIET_TICKS`](crate::limits::WATCHDOG_QUIET_TICKS) ticks
-/// without a heartbeat line (D-027). The script exits with the exit code of
-/// the command.
+/// without a heartbeat line (D-027). After the command and its target
+/// report, the [after-command steps](Self::after_command) run. The script
+/// exits with the exit code of the command.
 ///
 /// ```
 /// use offload_core::{RemoteScript, ScriptCommand, ShellWord};
@@ -473,6 +542,16 @@ pub struct ScriptBuilder {
     progress: ProgressWidth,
     watchdog_tick: ScriptCommand,
     target_report: Option<TargetReportStep>,
+    source_apply: Option<SourceApply>,
+    after_command: Vec<ScriptStep>,
+}
+
+/// The step that applies the source pack, and the folder of the repository
+/// lock that the script holds shared around the source sync.
+#[derive(Clone, Debug)]
+struct SourceApply {
+    repository: ShellWord,
+    step: ScriptStep,
 }
 
 impl ScriptBuilder {
@@ -543,18 +622,55 @@ impl ScriptBuilder {
         self
     }
 
+    /// Runs `apply` as the first after-pack step, under the repository lock
+    /// `<repository>/lock` (`docs/transport.md`, section "Shared and
+    /// exclusive locks"). The script creates the folder `repository`, takes
+    /// the lock shared on descriptor 6 right after the workspace lock, and
+    /// releases it after `apply`. The pruning of `cargo offload gc` takes
+    /// it exclusive, so it never runs between the check of the assumed
+    /// snapshots in a guard, the pack read, and the ref update in `apply`.
+    ///
+    /// The guards close descriptor 6, so a background job that a guard
+    /// starts, such as a dev shell build, does not hold the lock. The pack
+    /// reader and `apply` keep it: a `git gc --auto` that detaches from
+    /// `apply` holds the lock shared until it ends, so the pruning of
+    /// `cargo offload gc` never runs beside it.
+    pub fn source_apply(mut self, repository: ShellWord, apply: ScriptStep) -> Self {
+        self.source_apply = Some(SourceApply {
+            repository,
+            step: apply,
+        });
+        self
+    }
+
+    /// Adds a step that runs after the command and its target report,
+    /// after the steps added before it. It runs with `set -e` off, so a
+    /// failure does not change the exit code of the script. Its standard
+    /// output goes to `/dev/null`, so it never mixes with the output of the
+    /// command and the report; its standard error passes through.
+    pub fn after_command(mut self, step: ScriptStep) -> Self {
+        self.after_command.push(step);
+        self
+    }
+
     /// Generates the script text.
     pub fn build(self) -> RemoteScript {
         let mut text = String::from("set -eu\n");
         // The path method selection runs after the after-pack steps, so its
-        // cleanup comes last and runs first.
+        // cleanup comes after theirs and runs before them.
         let paths_cleanup = self.same_paths.as_ref().and_then(SamePaths::cleanup);
         let cleanups: Vec<&ScriptCleanup> = self
             .guards
             .iter()
+            .chain(self.source_apply.as_ref().map(|source| &source.step))
             .chain(&self.after_pack)
             .filter_map(|step| step.cleanup.as_ref())
             .chain(paths_cleanup.as_ref())
+            .chain(
+                self.after_command
+                    .iter()
+                    .filter_map(|step| step.cleanup.as_ref()),
+            )
             .collect();
         push_exit_trap(&mut text, &cleanups);
 
@@ -567,18 +683,49 @@ impl ScriptBuilder {
         push_line(&mut text, &["ws=", self.workspace.as_str()]);
         text.push_str("mkdir -p -- \"$ws\"\n");
         text.push_str("ws=$(CDPATH= cd -- \"$ws\" && pwd -P)\n");
+        // `cargo offload gc` can delete the workspace with its lock file
+        // between the open and the lock; the loop then locks the file of a
+        // new folder. It ends: gc deletes only a workspace whose last use
+        // is older than 30 days (D-014), and the folder that the loop
+        // creates is new, so it needs no retry count.
+        text.push_str("while :; do\nmkdir -p -- \"$ws\"\n");
         push_line(
             &mut text,
             &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""],
         );
         text.push_str(&lock_step(9, "workspace"));
-        push_steps(&mut text, &self.guards, " 9>&-");
+        push_line(
+            &mut text,
+            &[
+                "if ",
+                &lock_holds_file(9, &format!("\"$ws/{}\"", RemoteScript::LOCK_FILE)),
+                "; then break; fi\ndone",
+            ],
+        );
+        let guard_redirects = match &self.source_apply {
+            Some(source) => {
+                let repository = source.repository.as_str();
+                push_line(&mut text, &["mkdir -p -- ", repository]);
+                push_line(
+                    &mut text,
+                    &["exec 6>>", repository, "/", RemoteScript::LOCK_FILE],
+                );
+                text.push_str(&lock_kind_step(6, "repository", LockKind::Shared));
+                " 6>&- 9>&-"
+            }
+            None => " 9>&-",
+        };
+        push_steps(&mut text, &self.guards, guard_redirects);
 
         // Read the pack; nothing else may write to standard output before
         // the status line.
         if let Some(reader) = &self.pack_reader {
             reader.push_to(&mut text);
             text.push_str(" >/dev/null 9>&-\n");
+        }
+        if let Some(source) = &self.source_apply {
+            push_steps(&mut text, slice::from_ref(&source.step), " >/dev/null 9>&-");
+            text.push_str("exec 6>&-\n");
         }
         push_steps(&mut text, &self.after_pack, " >/dev/null 9>&-");
         if let Some(paths) = &self.same_paths {
@@ -646,6 +793,7 @@ impl ScriptBuilder {
                 .and_then(SamePaths::namespace_worktree);
             report.push_report(&mut text, namespace_worktree);
         }
+        push_steps(&mut text, &self.after_command, " >/dev/null 9>&-");
         text.push_str("exit \"$rc\"\n");
         RemoteScript {
             text,
@@ -736,6 +884,20 @@ impl RemoteScript {
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
             target_report: None,
+            source_apply: None,
+            after_command: Vec::new(),
+        }
+    }
+
+    /// A script of `text` of this crate that runs no command of the
+    /// caller and reads no pack, such as the script of `cargo offload gc`.
+    /// The caller makes sure that `text` holds only fixed text and
+    /// [`ShellWord`] values.
+    pub(crate) const fn trusted(text: String) -> Self {
+        Self {
+            text,
+            reads_pack: false,
+            report_marker: None,
         }
     }
 

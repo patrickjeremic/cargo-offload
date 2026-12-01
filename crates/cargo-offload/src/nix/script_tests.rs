@@ -135,12 +135,19 @@ exec "$@"
             ),
         );
         // Reports a call that reached the dev shell lock, then takes it
-        // with the real `flock` from the rest of `PATH`.
+        // with the real `flock` from the rest of `PATH`. With the control
+        // file `gc-envs`, which it removes, it first deletes the profile
+        // folder with its lock file, as `cargo offload gc` does between the
+        // open of the lock file and the lock.
+        let (gc_envs, env_dir) = (path("gc-envs"), path(Self::ROOT).join("envs").join(HASH));
+        let (gc_envs, env_dir) = (path_str(&gc_envs), path_str(&env_dir));
         fake(
             &bin,
             "flock",
             &format!(
                 "if [ \"$1\" = 8 ]; then printf 'arrive\\n' >'{events_str}'; fi\n\
+                 if [ \"$1\" = 8 ] && [ -e '{gc_envs}' ]; then rm -f -- '{gc_envs}'; \
+                 rm -rf -- '{env_dir}'; fi\n\
                  PATH=${{PATH#*:}} exec flock \"$@\"\n"
             ),
         );
@@ -522,4 +529,33 @@ fn an_end_of_input_during_the_pack_read_stops_the_build() {
     );
     assert!(!remote.log().contains(" -c env "), "{}", remote.log());
     assert!(!remote.profile().exists());
+}
+
+/// `cargo offload gc` deletes the profile folder with its lock file after
+/// the build job opened the lock file and before it locks it: the job then
+/// creates the folder again, locks the new file, and builds the profile.
+#[test]
+fn a_build_locks_again_when_gc_deleted_the_profile_folder_before_the_lock() {
+    let (remote, mut fifos) = Remote::new(true);
+    fs::write(remote.path("gc-envs"), b"").expect("control file");
+    // A second answer keeps a wrong second build from blocking the test.
+    fifos.gate.write_all(b"go\ngo\n").expect("gate");
+
+    let (outcome, output) = remote.run(&remote.script("/w/main"));
+
+    assert_eq!(finished_code(outcome), Some(0));
+    assert_eq!(output, b"ran\n");
+    assert!(!remote.path("gc-envs").exists(), "the deletion ran");
+    let events: Vec<String> = (0..5)
+        .map(|_| {
+            let mut line = String::new();
+            fifos.events.read_line(&mut line).expect("event");
+            line
+        })
+        .collect();
+    assert_eq!(
+        events,
+        ["arrive\n", "arrive\n", "develop\n", "built\n", "command\n"]
+    );
+    assert!(remote.profile().is_dir());
 }

@@ -85,6 +85,15 @@ impl SshSession {
         command
     }
 
+    /// The `ssh` command of a housekeeping script such as `cargo offload
+    /// gc`: the bootstrap as in [`Self::script_command`], as a transfer
+    /// call that does not forward the agent (D-010).
+    pub fn housekeeping_command(&self) -> Command {
+        let mut command = self.ssh(SshCall::Transfer);
+        command.arg(BOOTSTRAP_COMMAND);
+        command
+    }
+
     /// The host name that rsync sees in a remote path, for example
     /// `offload:dir/`. [`RSYNC_SHELL`] drops it and connects to the real
     /// host, so it holds no `@` and no `:`.

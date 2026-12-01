@@ -3,6 +3,7 @@
 mod cargo_command;
 mod cli;
 mod dashboard;
+mod gc;
 mod local_state;
 mod nix;
 mod plain;
@@ -48,9 +49,17 @@ fn main() -> ExitCode {
             };
         }
         Invocation::Remote {
-            command: RemoteCommand::Gc,
-            ..
-        } => "gc",
+            host,
+            command: RemoteCommand::Gc(run),
+        } => {
+            return match gc::run(host, run) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    report(&error);
+                    ExitCode::from(error.exit_code())
+                }
+            };
+        }
         Invocation::Remote {
             command: RemoteCommand::Doctor,
             ..
