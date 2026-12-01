@@ -461,7 +461,10 @@ fn a_tracked_variable_that_differs_is_named_with_its_package() {
             r#"{"RerunIfEnvChanged":{"var":"SAME","val":"x"}},
                {"RerunIfEnvChanged":{"var":"OTHER","val":"remote"}},
                {"RerunIfEnvChanged":{"var":"REMOTE_ONLY","val":"x"}},
-               {"RerunIfEnvChanged":{"var":"LOCAL_ONLY","val":null}}"#,
+               {"RerunIfEnvChanged":{"var":"LOCAL_ONLY","val":null}},
+               {"RerunIfEnvChanged":{"var":"CI","val":"remote"}},
+               {"RerunIfEnvChanged":{"var":"CARGO_INCREMENTAL","val":"1"}},
+               {"RerunIfEnvChanged":{"var":"CARGO_PROFILE_DEV_DEBUG","val":"2"}}"#,
         ),
         at(2_000),
     );

@@ -70,6 +70,7 @@ After the command, the profile folders of the remote target (`debug/`, `release/
 - A project without a flake runs Cargo through rustup with the toolchain of `rust-toolchain.toml` (plain mode). Pin an exact version there, so both machines use the same release; `stable` can differ.
 - `+toolchain` arguments are refused in both modes: the project owns the toolchain.
 - Remote Cargo sees the local `CARGO_HOME` path and the local worktree path in a mount namespace on Linux hosts. Without it, `cargo offload doctor` names the reason, and local Cargo can rebuild.
+- Remote Cargo receives local `CI`, `CARGO_INCREMENTAL`, and `CARGO_PROFILE_*` values; names unset locally are unset remotely.
 
 ## Limits
 

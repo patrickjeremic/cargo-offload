@@ -9,7 +9,7 @@ use std::{
     process::ExitStatus,
 };
 
-use offload_core::{KeyError, LocalPathError, QuoteError, Repair};
+use offload_core::{CargoBuildEnvError, KeyError, LocalPathError, QuoteError, Repair};
 
 use super::{check_lane::CheckLaneError, local_run::MissingInterpreter, target::TargetSyncError};
 use crate::{
@@ -67,6 +67,8 @@ pub enum CargoError {
         argument: String,
         source: QuoteError,
     },
+    /// A local build setting cannot go into the remote script (D-059).
+    BuildEnvironment(CargoBuildEnvError),
     /// A key of the remote layout cannot be derived.
     Key(KeyError),
     /// Neither `CARGO_HOME` nor `HOME` names the local `CARGO_HOME`.
@@ -168,6 +170,7 @@ impl Display for CargoError {
                     "the Cargo argument {argument:?} cannot go to the remote host"
                 )
             }
+            Self::BuildEnvironment(error) => error.fmt(f),
             Self::Key(error) => error.fmt(f),
             Self::NoCargoHome => f.write_str("no local CARGO_HOME: set CARGO_HOME or HOME"),
             Self::LocalPath(error) => error.fmt(f),
@@ -201,6 +204,7 @@ impl Error for CargoError {
         match self {
             Self::CurrentDir(error) => Some(error),
             Self::Argument { source, .. } => Some(source),
+            Self::BuildEnvironment(error) => error.source(),
             // These display as the inner error, so the chain skips it.
             Self::LocalState(error) => error.source(),
             Self::Snapshot(error) | Self::SnapshotAfterReset(error) => error.source(),
@@ -250,6 +254,12 @@ impl From<ConfirmedError> for CargoError {
 impl From<ToolchainRefused> for CargoError {
     fn from(error: ToolchainRefused) -> Self {
         Self::Toolchain(error)
+    }
+}
+
+impl From<CargoBuildEnvError> for CargoError {
+    fn from(error: CargoBuildEnvError) -> Self {
+        Self::BuildEnvironment(error)
     }
 }
 

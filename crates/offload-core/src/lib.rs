@@ -66,11 +66,11 @@ pub use sync::{
     WrittenUnit, output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use transport::{
-    AgentKeys, BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, DiskSpace,
-    DoctorProbe, HostFacts, HostLoader, PlainOutput, ProbeError, ProgressWidth, QuoteError,
-    RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript, RemoteTool, Repair,
-    ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions,
-    Status, StatusError, ToolState,
+    AgentKeys, BOOTSTRAP_COMMAND, CargoBuildEnv, CargoBuildEnvError, ControlDir, ControlDirError,
+    ControlDirProblem, DiskSpace, DoctorProbe, HostFacts, HostLoader, PlainOutput, ProbeError,
+    ProgressWidth, QuoteError, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript,
+    RemoteTool, Repair, ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord,
+    SshCall, SshOptions, Status, StatusError, ToolState,
 };
 pub use transport::{GcRun, HostClock, Housekeeping};
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, SourceKey, WorktreeKey};

@@ -9,8 +9,8 @@ use std::{
 
 use super::{NamespaceRefusal, PathMethod};
 use crate::{
-    ProgressWidth, QuoteError, ScriptCleanup, ScriptCommand, ShellWord, Status, WorktreeKey,
-    transport::push_command_line,
+    CargoBuildEnv, ProgressWidth, QuoteError, ScriptCleanup, ScriptCommand, ShellWord, Status,
+    WorktreeKey, transport::push_command_line,
 };
 
 /// Exit code of the namespace setup when an existing part of a local path
@@ -464,11 +464,12 @@ fi
         text: &mut String,
         prefix: Option<&ScriptCommand>,
         progress: ProgressWidth,
+        build_env: &CargoBuildEnv,
         command: &ScriptCommand,
         redirects: &str,
     ) {
         let push_command = |text: &mut String, env: Option<&ShellWord>| {
-            push_command_line(text, prefix, progress, env, command);
+            push_command_line(text, prefix, progress, build_env, env, command);
             text.push_str(redirects);
             text.push_str(" & ;;\n");
         };

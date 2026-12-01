@@ -68,6 +68,8 @@ The snapshot includes tracked files and untracked files that git does not ignore
 
 A project with a top-level `flake.nix` runs Cargo in the default dev shell of the flake. A project without a flake uses rustup and the toolchain of `rust-toolchain.toml` or `rust-toolchain`.
 
+Remote Cargo receives the local values of `CI`, `CARGO_INCREMENTAL`, and every `CARGO_PROFILE_*` variable. Names that are unset locally are cleared from the remote login environment, so Cargo computes the same build settings on both sides.
+
 On Linux hosts, a mount namespace gives remote Cargo the local worktree path and local `CARGO_HOME` path. The local fingerprints of Cargo then agree with the remote build. For `run`, the tool syncs the build and then runs `cargo run` locally.
 
 ## Requirements

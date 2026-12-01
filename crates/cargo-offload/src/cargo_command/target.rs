@@ -17,9 +17,9 @@ use std::{
 };
 
 use offload_core::{
-    BuildScriptEnv, CallTime, CargoTarget, CopySet, EnvDifference, FingerprintJsonError,
-    HASHED_OUTPUT_FOLDERS, ManifestScope, ProfileDir, RemoteRsync, RepositoryKey, TargetReport,
-    TargetReportError, TargetUnit, WorktreeKey, WrittenUnit,
+    BuildScriptEnv, CallTime, CargoBuildEnv, CargoTarget, CopySet, EnvDifference,
+    FingerprintJsonError, HASHED_OUTPUT_FOLDERS, ManifestScope, ProfileDir, RemoteRsync,
+    RepositoryKey, TargetReport, TargetReportError, TargetUnit, WorktreeKey, WrittenUnit,
     dashboard::{RsyncProgress, RsyncRecord},
     output_name_hashes,
 };
@@ -921,7 +921,8 @@ impl Error for TargetSyncError {
 /// from the value that `local_env` gives (D-046). It reads the JSON
 /// fingerprints of the build-script runs among these units in the target
 /// folder of the worktree of `local`, after their sync. A target folder
-/// outside the worktree has nothing to compare.
+/// outside the worktree has nothing to compare. The variables of D-059 are
+/// excluded: the client forwards them, so D-046 does not warn about them.
 pub fn tracked_env_differences(
     report: &TargetReport,
     local: &LocalTarget,
@@ -952,7 +953,11 @@ pub fn tracked_env_differences(
                 .map_err(|source| TrackedEnvError::Fingerprint { path, source })?;
         }
     }
-    Ok(env.differences(local_env))
+    Ok(env
+        .differences(local_env)
+        .into_iter()
+        .filter(|difference| !CargoBuildEnv::forwards(difference.var()))
+        .collect())
 }
 
 /// A synced fingerprint that the comparison of the tracked environment

@@ -5,11 +5,17 @@
 //! "Workspace lock", and "Terminal". Every value goes into the script text
 //! as a [`ShellWord`]; the fixed parts below hold no value of the caller.
 
-use std::{num::NonZeroU16, slice};
+use std::{
+    error::Error,
+    ffi::OsString,
+    fmt::{self, Display, Formatter},
+    num::NonZeroU16,
+    slice,
+};
 
 use super::status::{Repair, Status};
 use crate::{
-    SamePaths, ShellWord,
+    QuoteError, SamePaths, ShellWord,
     limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
     sync::{ReportMarker, TargetReportStep},
 };
@@ -30,6 +36,123 @@ pub const BOOTSTRAP_COMMAND: &str =
 /// shells then split it the same way.
 fn is_fish_safe(command: &str) -> bool {
     command.matches('\'').count() == 2 && !command.contains('\\')
+}
+
+/// The fixed variable names of D-059 whose local values remote Cargo must
+/// see. `CARGO_PROFILE_*` is the variable family of the same decision.
+const CARGO_BUILD_SETTING_NAMES: [&str; 2] = ["CI", "CARGO_INCREMENTAL"];
+const CARGO_PROFILE_SETTING_PREFIX: &str = "CARGO_PROFILE_";
+
+/// The local Cargo build settings of D-059, quoted for every remote Cargo
+/// call of a script.
+#[derive(Clone, Debug, Default)]
+pub struct CargoBuildEnv {
+    assignments: Vec<ShellWord>,
+}
+
+impl CargoBuildEnv {
+    /// Collects `CI`, `CARGO_INCREMENTAL`, and every `CARGO_PROFILE_*`
+    /// variable from `env`, in order of their names.
+    ///
+    /// # Errors
+    ///
+    /// [`CargoBuildEnvError`] when a selected name has a value that is not
+    /// UTF-8 or contains a control character, including NUL. The error names
+    /// the variable, never its value.
+    pub fn from_env<K, V>(env: impl IntoIterator<Item = (K, V)>) -> Result<Self, CargoBuildEnvError>
+    where
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        let mut values: Vec<(String, OsString)> = env
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let name = name.into();
+                let name = name.to_str()?;
+                Self::forwards(name).then(|| (name.to_owned(), value.into()))
+            })
+            .collect();
+        values.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let assignments = values
+            .into_iter()
+            .map(|(name, value)| {
+                let value = value.to_str().ok_or_else(|| CargoBuildEnvError::Quote {
+                    variable: name.clone(),
+                    source: QuoteError::NotUtf8,
+                })?;
+                if value.chars().any(char::is_control) {
+                    return Err(CargoBuildEnvError::Control { variable: name });
+                }
+                ShellWord::quote(&format!("{name}={value}")).map_err(|source| {
+                    CargoBuildEnvError::Quote {
+                        variable: name,
+                        source,
+                    }
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { assignments })
+    }
+
+    /// Whether D-059 forwards the variable `name` instead of warning about
+    /// it as a differing tracked variable of D-046.
+    #[must_use]
+    pub fn forwards(name: &str) -> bool {
+        CARGO_BUILD_SETTING_NAMES.contains(&name) || name.starts_with(CARGO_PROFILE_SETTING_PREFIX)
+    }
+
+    /// Clears settings inherited from the remote login environment. The
+    /// forwarded values are assignments of the command line after the dev
+    /// shell prefix, so they override that environment as well.
+    fn push_unsets(text: &mut String) {
+        text.push_str(
+            "unset CI CARGO_INCREMENTAL\n\
+             while IFS= read -r cargo_offload_env; do\n\
+             case $cargo_offload_env in\n\
+             CARGO_PROFILE_*=*) unset \"${cargo_offload_env%%=*}\" ;;\n\
+             esac\n\
+             done <<CARGO_OFFLOAD_ENV\n\
+             $(env)\n\
+             CARGO_OFFLOAD_ENV\n",
+        );
+    }
+}
+
+/// A local Cargo build setting that cannot go into the remote script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CargoBuildEnvError {
+    /// The value failed shell quoting or UTF-8 validation.
+    Quote {
+        variable: String,
+        source: QuoteError,
+    },
+    /// The value contains a control character.
+    Control { variable: String },
+}
+
+impl Display for CargoBuildEnvError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let variable = match self {
+            Self::Quote { variable, .. } | Self::Control { variable } => variable,
+        };
+        write!(
+            f,
+            "the environment variable `{variable}` cannot go to remote Cargo: "
+        )?;
+        match self {
+            Self::Quote { source, .. } => source.fmt(f),
+            Self::Control { .. } => f.write_str("the value contains a control character"),
+        }
+    }
+}
+
+impl Error for CargoBuildEnvError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Quote { source, .. } => Some(source),
+            Self::Control { .. } => None,
+        }
+    }
 }
 
 /// One command of the script: a program and its arguments, each a quoted
@@ -291,11 +414,13 @@ const COMMAND_ENV: [&str; 4] = [
 ];
 
 /// The words of the command: `prefix`, then `env` with [`COMMAND_ENV`],
-/// `progress`, and `assignment`, then `command`.
+/// `progress`, the Cargo build settings of D-059, and `assignment`, then
+/// `command`.
 pub(crate) fn push_command_line(
     text: &mut String,
     prefix: Option<&ScriptCommand>,
     progress: ProgressWidth,
+    build_env: &CargoBuildEnv,
     assignment: Option<&ShellWord>,
     command: &ScriptCommand,
 ) {
@@ -310,6 +435,10 @@ pub(crate) fn push_command_line(
     }
     text.push_str(progress.setting().as_str());
     text.push(' ');
+    for setting in &build_env.assignments {
+        text.push_str(setting.as_str());
+        text.push(' ');
+    }
     if let Some(assignment) = assignment {
         text.push_str(assignment.as_str());
         text.push(' ');
@@ -546,6 +675,7 @@ pub struct ScriptBuilder {
     command_prefix: Option<ScriptCommand>,
     same_paths: Option<SamePaths>,
     progress: ProgressWidth,
+    cargo_build_env: CargoBuildEnv,
     watchdog_tick: ScriptCommand,
     target_report: Option<TargetReportStep>,
     source_apply: Option<SourceApply>,
@@ -609,6 +739,14 @@ impl ScriptBuilder {
     /// [`ProgressWidth::WITHOUT_TERMINAL`].
     pub const fn progress_width(mut self, progress: ProgressWidth) -> Self {
         self.progress = progress;
+        self
+    }
+
+    /// Gives every Cargo call of the script the local build settings of
+    /// D-059. The script clears the inherited settings before the command
+    /// prefix, then applies these values after it.
+    pub fn cargo_build_env(mut self, env: CargoBuildEnv) -> Self {
+        self.cargo_build_env = env;
         self
     }
 
@@ -753,6 +891,7 @@ impl ScriptBuilder {
             paths.push_selection(&mut text);
         }
         push_line(&mut text, &["cd -- ", self.work_dir.as_str()]);
+        CargoBuildEnv::push_unsets(&mut text);
 
         // Reset the heartbeat count, then report `ready`. The client starts
         // the heartbeat only after this line.
@@ -784,6 +923,7 @@ impl ScriptBuilder {
                     &mut text,
                     self.command_prefix.as_ref(),
                     self.progress,
+                    &self.cargo_build_env,
                     &command,
                     redirects,
                 );
@@ -793,6 +933,7 @@ impl ScriptBuilder {
                     &mut text,
                     self.command_prefix.as_ref(),
                     self.progress,
+                    &self.cargo_build_env,
                     None,
                     &command,
                 );
@@ -902,6 +1043,7 @@ impl RemoteScript {
             command_prefix: None,
             same_paths: None,
             progress: ProgressWidth::WITHOUT_TERMINAL,
+            cargo_build_env: CargoBuildEnv::default(),
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
             target_report: None,

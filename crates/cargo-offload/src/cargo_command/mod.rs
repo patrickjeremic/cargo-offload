@@ -30,9 +30,10 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, ClientId, Housekeeping, MARKER_NONCE_LEN, ManifestScope, NixSteps, PathMethod,
-    PlainSteps, ProgressWidth, RemoteScript, Repair, ReportMarker, RepositoryKey, ScriptCommand,
-    ScriptStep, ShellWord, SourceSync, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
+    CallTime, CargoBuildEnv, ClientId, Housekeeping, MARKER_NONCE_LEN, ManifestScope, NixSteps,
+    PathMethod, PlainSteps, ProgressWidth, RemoteScript, Repair, ReportMarker, RepositoryKey,
+    ScriptCommand, ScriptStep, ShellWord, SourceSync, TargetArgs, TargetReport, TargetReportStep,
+    WorktreeKey,
     dashboard::{Phase, Transfer},
 };
 
@@ -93,6 +94,7 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
         state_dir: state_dir(env::var_os("XDG_STATE_HOME"), home)?,
         system: NixSystem::local(),
         target_creation: TargetCreation::from_mbx_target_dir(env::var_os("MBX_TARGET_DIR")),
+        build_env: CargoBuildEnv::from_env(env::vars_os())?,
         // The Cargo that started this subcommand, as for the check lane.
         cargo: env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")),
     };
@@ -224,6 +226,8 @@ pub struct LocalContext {
     pub system: NixSystem,
     /// How a missing local `target/` is created.
     pub target_creation: TargetCreation,
+    /// The local build settings that remote Cargo sees (D-059).
+    pub build_env: CargoBuildEnv,
     /// The local Cargo, which finds the path dependencies outside the
     /// worktree with `cargo metadata`.
     pub cargo: OsString,
@@ -271,6 +275,8 @@ pub struct CargoCommand {
     target_args: TargetArgs,
     /// The width of Cargo's progress bar (D-052).
     progress: ProgressWidth,
+    /// The local build settings that every remote Cargo call sees (D-059).
+    build_env: CargoBuildEnv,
     /// `ws/<worktree key>/src`, the remote work tree, relative to the
     /// remote home. The target folder that Cargo names syncs from below it
     /// (D-040).
@@ -386,6 +392,7 @@ impl CargoCommand {
             cargo: ScriptCommand::new(fixed_word("cargo")).args(words),
             target_args,
             progress,
+            build_env: local.build_env.clone(),
             remote_tree,
             local_system: local.system.clone(),
         })
@@ -616,6 +623,7 @@ impl CargoCommand {
         let builder = builder
             .same_paths(sync.same_paths.clone())
             .progress_width(self.progress)
+            .cargo_build_env(self.build_env.clone())
             .after_command(remote_housekeeping().floor_step());
         match target {
             TargetPlan::Sync {

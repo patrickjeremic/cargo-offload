@@ -265,6 +265,9 @@ exec "$@"
             &format!(
                 r#"t=$(cat '{ctl}'/target-dir 2>/dev/null || echo '{target}')
 case $t in /*) ;; *) t=$(pwd -P)/$t ;; esac
+printf 'environment %s CI=%s CARGO_INCREMENTAL=%s CARGO_PROFILE_DEV_DEBUG=%s CARGO_PROFILE_REMOTE_ONLY=%s\n' \
+  "$1" "${{CI-unset}}" "${{CARGO_INCREMENTAL-unset}}" \
+  "${{CARGO_PROFILE_DEV_DEBUG-unset}}" "${{CARGO_PROFILE_REMOTE_ONLY-unset}}" >>'{log}'
 if [ "$1" = metadata ]; then
   printf '%s\n' "$*" >>'{log}'
   if [ -e '{ctl}'/metadata-fail ]; then
@@ -360,6 +363,7 @@ fi
             state_dir: self.path("state"),
             system: local_system,
             target_creation: TargetCreation::Plain,
+            build_env: CargoBuildEnv::default(),
             cargo: self.path("lcargo").into_os_string(),
         };
         CargoCommand::new(
@@ -558,6 +562,11 @@ impl RemoteHost for Fixture {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(self.path("home"))
             .process_group(0);
+        if self.path("ctl/remote-login-env").exists() {
+            command
+                .env("CI", "remote")
+                .env("CARGO_PROFILE_REMOTE_ONLY", "remote");
+        }
         command
     }
 
@@ -591,6 +600,65 @@ impl RemoteHost for Fixture {
             source,
         }
     }
+}
+
+#[test]
+fn local_build_settings_reach_cargo_and_its_target_metadata() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    fixture.control("remote-login-env", "");
+    let mut command = fixture
+        .command(&fixture.user(), &["check"])
+        .expect("command");
+    command.build_env = CargoBuildEnv::from_env([
+        ("CI", "local value"),
+        ("CARGO_INCREMENTAL", "0"),
+        ("CARGO_PROFILE_DEV_DEBUG", "2"),
+    ])
+    .expect("valid settings");
+
+    let (result, _) = fixture.run_command(&command);
+    assert_eq!(result.expect("call"), 0);
+
+    let environments: Vec<String> = fixture
+        .log()
+        .into_iter()
+        .filter(|line| line.starts_with("environment "))
+        .collect();
+    assert_eq!(
+        environments,
+        [
+            "environment check CI=local value CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=2 \
+             CARGO_PROFILE_REMOTE_ONLY=unset",
+            "environment metadata CI=local value CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=2 \
+             CARGO_PROFILE_REMOTE_ONLY=unset",
+        ]
+    );
+}
+
+#[test]
+fn remote_login_build_settings_are_unset_without_local_values() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    fixture.control("remote-login-env", "");
+
+    let (result, _) = fixture.run(&fixture.user(), &["build"]);
+    assert_eq!(result.expect("call"), 0);
+
+    let environments: Vec<String> = fixture
+        .log()
+        .into_iter()
+        .filter(|line| line.starts_with("environment "))
+        .collect();
+    assert_eq!(
+        environments,
+        [
+            "environment build CI=unset CARGO_INCREMENTAL=unset CARGO_PROFILE_DEV_DEBUG=unset \
+             CARGO_PROFILE_REMOTE_ONLY=unset",
+            "environment metadata CI=unset CARGO_INCREMENTAL=unset CARGO_PROFILE_DEV_DEBUG=unset \
+             CARGO_PROFILE_REMOTE_ONLY=unset",
+        ]
+    );
 }
 
 #[test]

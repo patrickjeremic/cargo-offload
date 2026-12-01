@@ -309,6 +309,12 @@ Remaining risks:
 - A path that is not UTF-8, a file that is no regular file, and a time before 1970 carry no time; such a file keeps the time of its remote checkout.
 - The units of an interrupted call get their T in the target folder of the last report; a call that used another target folder and ended before its report keeps the remote build times in that folder.
 
+### Cargo build settings
+
+Remote Cargo sees the client's `CI`, `CARGO_INCREMENTAL`, and every `CARGO_PROFILE_*` variable, with the same value (D-059). The fixed names and the profile family are defined together in `CargoBuildEnv` in `offload-core`. These settings apply to the Cargo command, the `cargo metadata` of its target report, the mbx check lane, and the remote build of `run`, in both Nix and plain mode.
+
+The remote script first clears `CI`, `CARGO_INCREMENTAL`, and every inherited `CARGO_PROFILE_*` variable, so the login environment of the host cannot add a setting that is unset locally. It then applies each forwarded value with the same shell quoting as the other command values. A selected value that is not UTF-8 or contains a control character, including NUL, stops the call with an error that names the variable but not its value. D-046 does not warn about these names as differing tracked variables.
+
 ### Tracked environment
 
 A build script that prints `cargo:rerun-if-env-changed=<name>` makes Cargo record the value of that variable in the fingerprint of the build-script run; local Cargo runs the build script again when its own value differs. The dev shell is the same on both sides, but an outer environment, for example a global `CPATH` from the home-manager configuration, reaches the local Cargo and not the remote one (D-046).

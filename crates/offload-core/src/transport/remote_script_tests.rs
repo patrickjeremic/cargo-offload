@@ -57,6 +57,49 @@ fn command_always_gets_colors_and_a_progress_bar_after_the_dev_shell() {
 }
 
 #[test]
+fn cargo_build_settings_are_cleared_and_forwarded_in_both_modes() {
+    let env = CargoBuildEnv::from_env([
+        ("CARGO_PROFILE_DEV_DEBUG", "0"),
+        ("CI", "true"),
+        ("CARGO_INCREMENTAL", "1"),
+        ("UNRELATED", "not forwarded"),
+    ])
+    .expect("valid build settings");
+    let nix = ScriptCommand::new(word("nix")).arg(word("develop"));
+    for prefix in [None, Some(nix)] {
+        let mut builder = builder().cargo_build_env(env.clone());
+        if let Some(prefix) = prefix {
+            builder = builder.command_prefix(prefix);
+        }
+        let script = builder.build();
+        let text = script.as_str();
+        assert!(text.contains("unset CI CARGO_INCREMENTAL\n"), "{text}");
+        assert!(
+            text.contains("CARGO_PROFILE_*=*) unset \"${cargo_offload_env%%=*}\" ;;"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "'CARGO_TERM_PROGRESS_WIDTH=100' 'CARGO_INCREMENTAL=1' \
+                 'CARGO_PROFILE_DEV_DEBUG=0' 'CI=true' 'true'"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("UNRELATED"), "{text}");
+    }
+}
+
+#[test]
+fn a_control_character_in_a_build_setting_is_rejected_without_its_value() {
+    let error = CargoBuildEnv::from_env([("CARGO_PROFILE_DEV_DEBUG", "secret\nvalue")])
+        .expect_err("control character");
+    let message = error.to_string();
+    assert!(message.contains("CARGO_PROFILE_DEV_DEBUG"), "{message}");
+    assert!(message.contains("control character"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+}
+
+#[test]
 fn default_watchdog_tick_waits_the_agreed_interval() {
     let script = builder().build();
     assert!(

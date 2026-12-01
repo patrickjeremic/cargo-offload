@@ -18,8 +18,8 @@ pub use doctor_probe::{
 pub use housekeeping::{GcRun, HostClock, Housekeeping};
 pub use plain_output::PlainOutput;
 pub use remote_script::{
-    BOOTSTRAP_COMMAND, ProgressWidth, RemoteScript, ScriptBuilder, ScriptCleanup, ScriptCommand,
-    ScriptStep,
+    BOOTSTRAP_COMMAND, CargoBuildEnv, CargoBuildEnvError, ProgressWidth, RemoteScript,
+    ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep,
 };
 pub(crate) use remote_script::{lock_exec_step, lock_holds_file, lock_step, push_command_line};
 pub use shell_word::{QuoteError, ShellWord};
