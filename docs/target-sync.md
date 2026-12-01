@@ -361,7 +361,7 @@ Gate before cross-system support ships: test on a macOS client whether a synced 
 - In Nix mode, the local dev shell provides the store paths that the binary uses, because both sides use the same `flake.lock`.
 - When the local system differs from the remote system, `run` stops with a clear error before the remote call (D-006).
 
-## Spike results (Slice 1)
+## Spike results
 
 All tests ran on 2026-11-27 from the local machine to `hetzner`, over one ControlMaster. The project was the old root package of this repository: 37 units, debug build.
 

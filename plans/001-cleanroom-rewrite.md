@@ -1,6 +1,6 @@
 # Cleanroom Rewrite of cargo-offload
 
-Status: Approved
+Status: Done
 Target workflow: agent-orchestration
 
 ## User Requirements
@@ -197,7 +197,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 12
   Parallel: no - removes the old code.
 
-- [ ] Slice 14: Closeout and cleanup
+- [x] Slice 14: Closeout and cleanup
   Goal: Release-grade verification and record reconciliation.
   Acceptance: The main agent reviews the full cumulative diff against this plan. The `test-cleanup` skill runs. The files that the plan changed are scanned for implicit state machines, as `rust-style` defines. `docs/` and `docs/decisions.md` match the final implementation. `AGENTS.md` matches the final layout, commands, and dlint rule. The text of `cargo offload skill` matches the final behavior. No test leaves a process behind when nextest kills it at its 60 s limit: two stand-in Cargo processes of `the_copy_waits_for_local_cargo_in_cargo_lock_order` waited on a FIFO for 21 hours after guard-proof runs; tests that start shell helpers kill their process group on drop. The remote workspace migration of the file-time slice (`ws/<wk>/index` moved into `ws/<wk>/git/index`, and the `stale times` repair for a workspace without the version marker) is removed, because no migration is kept before the release (D-052 amendment), unless it also serves a case that is not a migration. An end-to-end run against the test host covers check, clippy, test, nextest, doc, build, and run, and for each, a local `cargo … -v` afterwards reports only `Fresh`, in this setup matrix: a Nix flake with mbx in the dev shell and an mbx-managed local target; a Nix flake without mbx and a plain local target; a plain project without Nix (rustup) with and without local mbx; a repository with a submodule and a path dependency outside it; two worktrees of one repository; the namespace path method and a forced fallback (direct). The dashboard shows each call. Release gate: before the release, decide with the user the compatibility rule for the formats that outlive one binary (the dashboard state file, the local state records, the remote workspace layout and its version marker), because after the release a format change without a rule hides or breaks the data of an older version (D-052 amendment).
   Verification: `nix build`; `nix develop -c cargo clippy --all-targets --all-features --workspace -- -D warnings -D clippy::all`; `nix develop -c cargo nextest run --workspace`; `nix develop -c cargo test --doc --workspace`; the end-to-end run.
