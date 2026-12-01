@@ -26,7 +26,7 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, CommitId, QuoteError, Repair, StoreDerivation, Terminal,
+    BOOTSTRAP_COMMAND, CommitId, NamespaceRefusal, QuoteError, Repair, StoreDerivation, Terminal,
     dashboard::{CallProcess, CallState, ProcessStart},
 };
 use tempfile::TempDir;
@@ -360,6 +360,7 @@ fi
         let local = LocalContext {
             home: Some(self.path("local-home")),
             cargo_home: self.cargo_home(),
+            rustup_home: None,
             state_dir: self.path("state"),
             system: local_system,
             target_creation: TargetCreation::Plain,
@@ -658,6 +659,30 @@ fn remote_login_build_settings_are_unset_without_local_values() {
             "environment metadata CI=unset CARGO_INCREMENTAL=unset CARGO_PROFILE_DEV_DEBUG=unset \
              CARGO_PROFILE_REMOTE_ONLY=unset",
         ]
+    );
+}
+
+#[test]
+fn clippy_warns_only_when_the_driver_paths_cannot_match() {
+    let direct = PathMethod::Direct(NamespaceRefusal::UserNamespace);
+    assert_eq!(clippy_warning_reason(false, false, direct), None);
+    assert_eq!(
+        clippy_warning_reason(true, true, PathMethod::Namespace),
+        None
+    );
+    assert_eq!(
+        clippy_warning_reason(true, true, direct),
+        Some(paths::ClippyWarningReason::NoNamespace(
+            NamespaceRefusal::UserNamespace
+        ))
+    );
+    assert_eq!(
+        clippy_warning_reason(true, false, PathMethod::Namespace),
+        Some(paths::ClippyWarningReason::NoRustup)
+    );
+    assert_eq!(
+        clippy_warning_reason(true, false, direct),
+        Some(paths::ClippyWarningReason::NoRustup)
     );
 }
 

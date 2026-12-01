@@ -129,6 +129,7 @@ impl CargoCommand {
         )?;
         let same_paths = SamePaths::new(
             &self.cargo_home,
+            self.rustup_home.as_deref(),
             self.repository.worktree(),
             outside.binds(),
             &self.relative,

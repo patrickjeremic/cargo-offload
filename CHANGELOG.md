@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replace the old subcommands with pass-through Cargo commands. For example, `offload build --release` becomes `cargo offload --host <host> build --release`.
 - Take the host from `--host` before the Cargo subcommand or from `CARGO_OFFLOAD_HOST`. Pass host names, `user@host`, and aliases from `~/.ssh/config` directly to `ssh`.
 - Sync build state into the target folder that Cargo selects instead of copying selected artifacts to `target/offload/`.
+- Mirror `RUSTUP_HOME` in plain-mode mount namespaces when local Cargo comes from rustup, so a following local `cargo clippy` stays `Fresh`. Warn once per host when the direct method, no namespace, or a non-rustup Cargo prevents that mirror.
 
 ### Removed
 

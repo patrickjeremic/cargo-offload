@@ -49,7 +49,7 @@ use self::{
 pub use self::{
     error::CargoError,
     local_run::provides_loader,
-    paths::{PathMethods, local_cargo_home},
+    paths::{PathMethods, local_cargo_home, local_rustup_home},
     remote::RemoteHost,
     target::{LocalTarget, TargetCreation},
 };
@@ -87,16 +87,25 @@ pub fn remote_housekeeping() -> Housekeeping {
 pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     let current_dir = env::current_dir().map_err(CargoError::CurrentDir)?;
     let home = env::var_os("HOME");
+    // The Cargo that started this subcommand, as for the check lane.
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let rustup_home = local_rustup_home(
+        env::var_os("RUSTUP_HOME"),
+        home.clone(),
+        &cargo,
+        env::var_os("PATH"),
+        &current_dir,
+    );
     let local = LocalContext {
         home: home.as_deref().map(PathBuf::from),
         cargo_home: local_cargo_home(env::var_os("CARGO_HOME"), home.clone(), &current_dir)
             .ok_or(CargoError::NoCargoHome)?,
+        rustup_home,
         state_dir: state_dir(env::var_os("XDG_STATE_HOME"), home)?,
         system: NixSystem::local(),
         target_creation: TargetCreation::from_mbx_target_dir(env::var_os("MBX_TARGET_DIR")),
         build_env: CargoBuildEnv::from_env(env::vars_os())?,
-        // The Cargo that started this subcommand, as for the check lane.
-        cargo: env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")),
+        cargo,
     };
 
     let local_run = LocalRun::split(args);
@@ -220,6 +229,8 @@ pub struct LocalContext {
     pub home: Option<PathBuf>,
     /// The local `CARGO_HOME`, which remote Cargo sees (D-026).
     pub cargo_home: PathBuf,
+    /// The local rustup home when local Cargo comes from rustup.
+    pub rustup_home: Option<PathBuf>,
     /// The local state folder.
     pub state_dir: PathBuf,
     /// The Nix system of this machine.
@@ -266,6 +277,12 @@ pub struct CargoCommand {
     /// The local `CARGO_HOME`, for the same paths of the remote Cargo
     /// (D-026), and the local Cargo.
     cargo_home: PathBuf,
+    /// The local `RUSTUP_HOME` to mirror in plain mode, when rustup
+    /// provides local Cargo.
+    rustup_home: Option<PathBuf>,
+    /// Whether this is plain-mode `clippy`, whose driver path enters each
+    /// unit hash.
+    clippy: bool,
     local_cargo: OsString,
     /// The current folder, and its path relative to the worktree.
     current_dir: PathBuf,
@@ -369,6 +386,13 @@ impl CargoCommand {
                 .map(|arg| arg.to_str().expect("each argument quoted above is UTF-8")),
         )
         .expect("each argument quoted above, and the folder path, hold no NUL byte");
+        let plain = matches!(&env, ProjectEnv::Plain(_));
+        let clippy = plain && args.first().is_some_and(|arg| arg == "clippy");
+        let rustup_home = if plain {
+            local.rustup_home.clone()
+        } else {
+            None
+        };
         Ok(Self {
             confirmed: repository.confirmed(host),
             host: host.clone(),
@@ -386,6 +410,8 @@ impl CargoCommand {
             work_dir,
             home: local.home.clone(),
             cargo_home: local.cargo_home.clone(),
+            rustup_home,
+            clippy,
             local_cargo: local.cargo.clone(),
             current_dir: current_dir.to_path_buf(),
             relative: relative.to_owned(),
@@ -477,6 +503,13 @@ impl CargoCommand {
                         return Err(CargoError::NoPathMethod);
                     };
                     if let Some(warning) = methods.record(&self.host, method)? {
+                        eprintln!("{warning}");
+                    }
+                    let clippy_reason =
+                        clippy_warning_reason(self.clippy, self.rustup_home.is_some(), method);
+                    if let Some(reason) = clippy_reason
+                        && let Some(warning) = methods.record_clippy(&self.host, reason)?
+                    {
                         eprintln!("{warning}");
                     }
                     warn_hidden_outside(&self.host, method, &sync.outside_folders);
@@ -642,6 +675,29 @@ impl CargoCommand {
             TargetPlan::StaysRemote => builder,
         }
         .build()
+    }
+}
+
+/// The rustup-mirror warning that plain-mode `clippy` needs, if any.
+/// Cargo puts the absolute `clippy-driver` path in every unit hash.
+fn clippy_warning_reason(
+    clippy: bool,
+    has_rustup_home: bool,
+    method: PathMethod,
+) -> Option<paths::ClippyWarningReason> {
+    if !clippy {
+        return None;
+    }
+    match (method, has_rustup_home) {
+        (PathMethod::Namespace, true) => None,
+        (_, false) => Some(paths::ClippyWarningReason::NoRustup),
+        (PathMethod::Direct(_) | PathMethod::Unmirrored(_), true) => {
+            Some(paths::ClippyWarningReason::NoNamespace(
+                method
+                    .refusal()
+                    .expect("a method without a namespace has a refusal"),
+            ))
+        }
     }
 }
 

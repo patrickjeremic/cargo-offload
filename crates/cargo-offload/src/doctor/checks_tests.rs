@@ -54,6 +54,7 @@ fn local(project: Project) -> LocalFacts {
 fn plain() -> Project {
     Project::Plain {
         env: EnvCheck::Compared(Vec::new()),
+        rustup_home: None,
     }
 }
 
@@ -181,6 +182,7 @@ fn a_differing_tracked_variable_is_named_without_its_value() {
     let differences = env.differences(|_| Some(format!("{SECRET}-local")));
     let checks = project_checks(&Project::Plain {
         env: EnvCheck::Compared(differences),
+        rustup_home: None,
     });
     let lines = lines(&checks);
     assert_eq!(lines.len(), 1);
@@ -197,6 +199,18 @@ fn a_missing_loader_warns_in_plain_mode() {
     let loader = find(&checks, "program loader");
     assert_eq!(loader.mark, Mark::Warning);
     assert!(loader.finding.contains("/lib64/ld.so"), "{loader}");
+}
+
+#[test]
+fn doctor_reports_a_mirrored_rustup_home() {
+    let project = Project::Plain {
+        env: EnvCheck::NoTarget,
+        rustup_home: Some(PathBuf::from("/home/me/.rustup")),
+    };
+    let checks = remote_checks(&host(), &local(project), &facts(), |_| true);
+    let method = find(&checks, "path method");
+    assert_eq!(method.mark, Mark::Ok);
+    assert!(method.finding.contains("RUSTUP_HOME"), "{method}");
 }
 
 #[test]

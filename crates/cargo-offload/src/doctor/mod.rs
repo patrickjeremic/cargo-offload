@@ -49,7 +49,15 @@ pub fn run(host: &Host) -> u8 {
     let (local, worktree) = local::gather(&current_dir);
     let mut checks = local_checks(&local);
     print(&checks);
-    let probed = probe_host(host, worktree.as_deref().unwrap_or(&current_dir));
+    let rustup_home = match &local.project {
+        checks::Project::Plain { rustup_home, .. } => rustup_home.as_deref(),
+        checks::Project::Nix { .. } | checks::Project::Outside => None,
+    };
+    let probed = probe_host(
+        host,
+        worktree.as_deref().unwrap_or(&current_dir),
+        rustup_home,
+    );
     let remote = match probed {
         Ok(facts) => {
             let mut remote = vec![Check::ok("ssh", format!("connected to {}", host.as_str()))];
@@ -76,7 +84,11 @@ fn print(checks: &[Check]) {
 
 /// Opens the connection to `host` and asks the host for its facts, for a
 /// call from `worktree`. A failure is the error line of the report.
-fn probe_host(host: &Host, worktree: &Path) -> Result<HostFacts, Check> {
+fn probe_host(
+    host: &Host,
+    worktree: &Path,
+    rustup_home: Option<&Path>,
+) -> Result<HostFacts, Check> {
     let cargo_home = local_cargo_home(env::var_os("CARGO_HOME"), env::var_os("HOME"), worktree)
         .ok_or_else(|| {
             Check::error(
@@ -101,13 +113,15 @@ fn probe_host(host: &Host, worktree: &Path) -> Result<HostFacts, Check> {
             "run from a folder with a UTF-8 path",
         )
     })?;
-    let probe = DoctorProbe::new(&cargo_home, worktree, REMOTE_ROOT, &key).map_err(|error| {
-        Check::error(
-            "path method",
-            chain(&error),
-            "use an absolute UTF-8 CARGO_HOME and worktree",
-        )
-    })?;
+    let probe = DoctorProbe::new(&cargo_home, rustup_home, worktree, REMOTE_ROOT, &key).map_err(
+        |error| {
+            Check::error(
+                "path method",
+                chain(&error),
+                "use absolute UTF-8 CARGO_HOME, RUSTUP_HOME, and worktree paths",
+            )
+        },
+    )?;
     let session = SshSession::open(host.clone()).map_err(|error| {
         Check::error(
             "ssh",

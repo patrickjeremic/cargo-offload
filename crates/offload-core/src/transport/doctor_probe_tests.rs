@@ -109,6 +109,7 @@ fn cleanup_uses_the_call_trap_convention() {
         .expect("key");
     let probe = DoctorProbe::new(
         Path::new("/home/me/.cargo"),
+        None,
         Path::new("/home/me/project"),
         ".cache/cargo-offload",
         &key,

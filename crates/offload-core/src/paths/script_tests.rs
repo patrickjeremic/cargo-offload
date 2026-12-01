@@ -10,6 +10,7 @@ fn key() -> WorktreeKey {
 fn same_paths(cargo_home: &str, worktree: &str) -> Result<SamePaths, LocalPathError> {
     SamePaths::new(
         Path::new(cargo_home),
+        None,
         Path::new(worktree),
         &[],
         "crates/app",
@@ -70,10 +71,19 @@ fn local_paths_are_normalized_or_refused() {
         assert_eq!(problem(same_paths(cargo_home, worktree)), expected);
     }
     let not_utf8 = Path::new(OsStr::from_bytes(b"/home/\xff"));
-    let result = SamePaths::new(not_utf8, Path::new("/p"), &[], "", "root", &self::key());
+    let result = SamePaths::new(
+        not_utf8,
+        None,
+        Path::new("/p"),
+        &[],
+        "",
+        "root",
+        &self::key(),
+    );
     assert_eq!(problem(result), LocalPathProblem::NotUtf8);
     let result = SamePaths::new(
         Path::new("/c"),
+        None,
         Path::new("/p"),
         &[],
         "",
@@ -91,6 +101,34 @@ fn values_with_shell_syntax_stay_one_word() {
     let text = script(same_paths("/home/it's $HOME/.cargo", "/p").expect("valid"));
     assert!(text.contains("'CARGO_HOME=/home/it'\\''s $HOME/.cargo' 'cargo'"));
     assert!(text.contains("  paths_dir='/home/it'\\''s $HOME/.cargo'\n"));
+}
+
+#[test]
+fn plain_mode_mirrors_rustup_and_rewrites_its_environment() {
+    let text = script(
+        SamePaths::new(
+            Path::new("/home/me/.cargo"),
+            Some(Path::new("/home/me/.rustup")),
+            Path::new("/home/me/project"),
+            &[],
+            "crates/app",
+            ".cache/cargo-offload",
+            &key(),
+        )
+        .expect("valid paths"),
+    );
+    for expected in [
+        "np=3\n",
+        "paths_rustup_local='\\''/home/me/.rustup'\\''\n",
+        "paths_rustup_remote=${RUSTUP_HOME:-$HOME/.rustup}\n",
+        "l3='\\''/home/me/.rustup'\\''\nr3=$paths_rustup_remote\n",
+        "if [ \"$l\" != \"$r\" ]; then\n    mount --rbind \"$r\" \"$root$l\"\n",
+        "RUSTUP_HOME=$paths_rustup_local\n",
+        "PATH=$paths_rustup_local${paths_first#\"$paths_rustup_remote\"}:$PATH\n",
+        "export RUSTUP_HOME PATH\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
 }
 
 /// The namespace comes first, then the direct method, then none; each

@@ -118,6 +118,7 @@ impl Host {
             .expect("key");
         let probe = DoctorProbe::new(
             &self.path("local/cargo"),
+            None,
             &self.path("local/project"),
             ".cache/cargo-offload",
             &key,

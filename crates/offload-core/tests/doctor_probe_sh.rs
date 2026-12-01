@@ -86,7 +86,8 @@ printf 'Linux x86_64\n'
         );
 
         let key = WorktreeKey::new(ClientId::from_bytes([3; 16]), &worktree).expect("key");
-        let probe = DoctorProbe::new(&cargo_home, &worktree, REMOTE_ROOT, &key).expect("probe");
+        let probe =
+            DoctorProbe::new(&cargo_home, None, &worktree, REMOTE_ROOT, &key).expect("probe");
         let scratch = home.join(REMOTE_ROOT).join("doctor").join(key.as_str());
         let ready = root.path().join("ready");
         let hold = root.path().join("hold");

@@ -28,9 +28,10 @@ const MAP_USER_EXIT: u8 = 81;
 ///
 /// The setup text starts with the mirrored paths: `np` pairs of a local
 /// path `l<i>` and the remote folder `r<i>` that the namespace shows
-/// there: the local `CARGO_HOME`, the local worktree, and each folder of
-/// the outside paths. `pair <i>` reads pair `i` into `l`, `r`, and `d`,
-/// its deepest existing folder.
+/// there: the local `CARGO_HOME`, the local worktree, optionally the local
+/// `RUSTUP_HOME` in plain mode, and each folder of the outside paths.
+/// `pair <i>` reads pair `i` into `l`, `r`, and `d`, its deepest existing
+/// folder. A rustup path that already equals the remote one is skipped.
 ///
 /// It builds a new root on a `tmpfs` at `<ws>/root`, a folder of the
 /// workspace, so it needs no temporary folder on the host. The root holds
@@ -112,9 +113,13 @@ cover() {
 }
 k=1
 while [ "$k" -le "$np" ]; do
-  eval "l=\$l$k"
-  deepest "$l" || exit HOST_PATH_EXIT
-  eval "d$k=\$deepest"
+  eval "l=\$l$k r=\$r$k"
+  if [ "$l" = "$r" ]; then
+    eval "d$k=\$l"
+  else
+    deepest "$l" || exit HOST_PATH_EXIT
+    eval "d$k=\$deepest"
+  fi
   k=$((k + 1))
 done
 mounts=$(cat /proc/self/mountinfo)
@@ -150,7 +155,7 @@ k=1
 while [ "$k" -le "$np" ]; do
   pair "$k"
   k=$((k + 1))
-  if [ "$d" = / ] || [ "$d" = "$l" ]; then continue; fi
+  if [ "$l" = "$r" ] || [ "$d" = / ] || [ "$d" = "$l" ]; then continue; fi
   j=1
   while [ "$j" -le "$nc" ]; do
     eval "c=\$c$j"
@@ -178,8 +183,20 @@ k=1
 while [ "$k" -le "$np" ]; do
   pair "$k"
   k=$((k + 1))
-  mount --rbind "$r" "$root$l"
+  if [ "$l" != "$r" ]; then
+    mount --rbind "$r" "$root$l"
+  fi
 done
+if [ -n "${paths_rustup_local:-}" ] && [ "$paths_rustup_local" != "$paths_rustup_remote" ]; then
+  RUSTUP_HOME=$paths_rustup_local
+  paths_first=${PATH%%:*}
+  case $paths_first in
+    "$paths_rustup_remote"/*)
+      PATH=$paths_rustup_local${paths_first#"$paths_rustup_remote"}:$PATH
+      ;;
+  esac
+  export RUSTUP_HOME PATH
+fi
 cd -- "$root"
 pivot_root . .
 umount -l .
@@ -212,6 +229,7 @@ exec unshare --user --map-user="$uid" --map-group="$gid" "$@"
 /// let key = WorktreeKey::new(ClientId::from_bytes([7; 16]), Path::new("/home/me/project"))?;
 /// let paths = SamePaths::new(
 ///     Path::new("/home/me/.cargo"),
+///     Some(Path::new("/home/me/.rustup")),
 ///     Path::new("/home/me/project"),
 ///     &[PathBuf::from("/home/me/lib")],
 ///     "crates/app",
@@ -259,7 +277,13 @@ enum Attempt {
 impl SamePaths {
     /// The paths of a command that runs in the folder `relative` of the
     /// local worktree `worktree`, with the local `CARGO_HOME`
-    /// `cargo_home`, and the folders `outside` of the outside paths.
+    /// `cargo_home`, and the folders `outside` of the outside paths. In
+    /// plain mode with a rustup Cargo, `rustup_home` is its local
+    /// `RUSTUP_HOME`; the namespace binds the remote rustup home selected
+    /// by the plain-mode steps there and sets `RUSTUP_HOME` and the
+    /// toolchain `PATH` to the mirrored path. Equal local and remote paths
+    /// need no mount or environment change. Nix mode and a non-rustup
+    /// Cargo pass `None`.
     /// `remote_root` is the remote state folder relative to the home
     /// folder; the namespace shows the work tree
     /// `<remote_root>/ws/<worktree key>/src` at `worktree`, and each
@@ -275,6 +299,7 @@ impl SamePaths {
     /// a home path.
     pub fn new(
         cargo_home: &Path,
+        rustup_home: Option<&Path>,
         worktree: &Path,
         outside: &[PathBuf],
         relative: &str,
@@ -286,6 +311,7 @@ impl SamePaths {
             "the caller strips the worktree from a normalized folder"
         );
         let cargo_home = normalized(cargo_home)?;
+        let rustup_home = rustup_home.map(normalized).transpose()?;
         let worktree = normalized(worktree)?;
         let outside = outside
             .iter()
@@ -307,6 +333,7 @@ impl SamePaths {
         };
         let locals: Vec<&str> = [cargo_home.as_str(), worktree.as_str()]
             .into_iter()
+            .chain(rustup_home.as_deref())
             .chain(outside.iter().map(String::as_str))
             .collect();
         let any_nested = locals.iter().enumerate().any(|(i, inner)| {
@@ -330,13 +357,22 @@ impl SamePaths {
                 .replace("MAP_USER_EXIT", &MAP_USER_EXIT.to_string());
             let mut pairs = format!(
                 "np={}\nl1={}\nr1={tool_home}\nl2={}\nr2={tree}\n",
-                2 + outside.len(),
+                2 + usize::from(rustup_home.is_some()) + outside.len(),
                 quote(&cargo_home),
                 quote(&worktree),
             );
+            if let Some(rustup_home) = &rustup_home {
+                let rustup_home = quote(rustup_home);
+                pairs.push_str(&format!(
+                    "paths_rustup_local={rustup_home}\n\
+                     paths_rustup_remote=${{RUSTUP_HOME:-$HOME/.rustup}}\n\
+                     l3={rustup_home}\nr3=$paths_rustup_remote\n"
+                ));
+            }
+            let first_outside = 3 + usize::from(rustup_home.is_some());
             for (index, folder) in outside.iter().enumerate() {
                 let folder = quote(folder);
-                let number = index + 3;
+                let number = index + first_outside;
                 pairs.push_str(&format!(
                     "l{number}={folder}\nr{number}=$ws/outside{folder}\n"
                 ));

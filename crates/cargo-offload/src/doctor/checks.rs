@@ -2,7 +2,11 @@
 //! of the host become the lines of the report. No I/O; the caller gathers
 //! the facts.
 
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 use offload_core::{
     AgentKeys, DiskSpace, EnvDifference, HostFacts, HostLoader, NamespaceRefusal, PathMethod,
@@ -53,12 +57,11 @@ pub enum Project {
     /// The current folder lies in no git worktree.
     Outside,
     /// `flake.nix` at the top of the worktree.
-    Nix {
-        mbx: MbxFacts,
-        env: EnvCheck,
-    },
+    Nix { mbx: MbxFacts, env: EnvCheck },
     Plain {
         env: EnvCheck,
+        /// The local rustup home when local Cargo comes from rustup.
+        rustup_home: Option<PathBuf>,
     },
 }
 
@@ -158,7 +161,14 @@ pub fn remote_checks(
         ),
     });
     checks.extend(environment_checks(host, local, facts));
-    checks.push(method_check(host, facts.method));
+    let mirrors_rustup = matches!(
+        &local.project,
+        Project::Plain {
+            rustup_home: Some(_),
+            ..
+        }
+    );
+    checks.push(method_check(host, facts.method, mirrors_rustup));
     checks.push(disk_check(host, facts.disk));
     checks.push(agent_check(host, &local.agent, &facts.agent));
     match &local.project {
@@ -272,12 +282,17 @@ fn rustup_check(host: &str, facts: &HostFacts) -> Check {
     }
 }
 
-fn method_check(host: &str, method: PathMethod) -> Check {
+fn method_check(host: &str, method: PathMethod, mirrors_rustup: bool) -> Check {
     let (refusal, consequence) = match method {
         PathMethod::Namespace => {
+            let paths = if mirrors_rustup {
+                "CARGO_HOME, RUSTUP_HOME, and worktree"
+            } else {
+                "CARGO_HOME and worktree"
+            };
             return Check::ok(
                 "path method",
-                "namespace: remote Cargo sees the local CARGO_HOME and worktree paths",
+                format!("namespace: remote Cargo sees the local {paths} paths"),
             );
         }
         PathMethod::Direct(refusal) => (
@@ -472,7 +487,7 @@ pub fn project_checks(project: &Project) -> Vec<Check> {
                 "not in a git repository; the project checks are skipped",
             )];
         }
-        Project::Nix { env, .. } | Project::Plain { env } => env,
+        Project::Nix { env, .. } | Project::Plain { env, .. } => env,
     };
     match env {
         EnvCheck::NoTarget => vec![Check::info(subject, "no local target to compare yet")],

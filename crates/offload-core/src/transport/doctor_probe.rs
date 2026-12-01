@@ -469,6 +469,7 @@ echo end
 /// let key = WorktreeKey::new(ClientId::from_bytes([7; 16]), Path::new("/home/me/project"))?;
 /// let probe = DoctorProbe::new(
 ///     Path::new("/home/me/.cargo"),
+///     Some(Path::new("/home/me/.rustup")),
 ///     Path::new("/home/me/project"),
 ///     ".cache/cargo-offload",
 ///     &key,
@@ -481,8 +482,11 @@ pub struct DoctorProbe(String);
 
 impl DoctorProbe {
     /// The probe for a call from the local worktree `worktree` with the
-    /// local `CARGO_HOME` `cargo_home`. `remote_root` is the remote state
-    /// folder relative to the home folder; the scratch folder is
+    /// local `CARGO_HOME` `cargo_home`. `rustup_home` is the detected local
+    /// rustup home in plain mode, or `None`; the probe binds a scratch
+    /// remote rustup home there without touching either real home.
+    /// `remote_root` is the remote state folder relative to the home
+    /// folder; the scratch folder is
     /// `<remote_root>/doctor/<key>`, with a work tree for the path method
     /// below it. `key` should be unique for each run, so parallel runs do
     /// not share a scratch folder.
@@ -492,12 +496,13 @@ impl DoctorProbe {
     /// [`LocalPathError`] as for [`SamePaths::new`].
     pub fn new(
         cargo_home: &Path,
+        rustup_home: Option<&Path>,
         worktree: &Path,
         remote_root: &str,
         key: &WorktreeKey,
     ) -> Result<Self, LocalPathError> {
         let scratch = format!("{remote_root}/{SCRATCH_DIR}/{}", key.as_str());
-        let paths = SamePaths::new(cargo_home, worktree, &[], "", &scratch, key)?;
+        let paths = SamePaths::new(cargo_home, rustup_home, worktree, &[], "", &scratch, key)?;
         let home_path = |rel: &str| {
             ShellWord::home_path(rel).expect("a relative path under the checked remote root")
         };
@@ -526,6 +531,12 @@ impl DoctorProbe {
             ));
         }
         text.push_str("mkdir -p -- \"$ws/src\"\n");
+        if rustup_home.is_some() {
+            text.push_str(
+                "RUSTUP_HOME=$probe_root/rustup-home\n\
+                 mkdir -p -- \"$RUSTUP_HOME\"\nexport RUSTUP_HOME\n",
+            );
+        }
         paths.push_selection(&mut text);
         text.push_str(&FACTS.replace("INTERP_MAX", &INTERP_MAX.to_string()));
         Ok(Self(text))

@@ -91,7 +91,7 @@ The remote host needs no service and no agent from cargo-offload. Both modes nee
 | Nix mode | `flake.nix` at the top of the worktree | Nix with flakes. The flake supplies the toolchain and native libraries. |
 | Plain mode | No top-level `flake.nix` | A C compiler and `rustup`. Without `rustup`, the tool asks `[y/N]` and can install it. The installation needs `curl` or `wget`. |
 
-For the same paths on the host, the host needs `unshare` from util-linux and unprivileged user namespaces. Without them, the remote build still runs, but local Cargo can build again. Path dependencies outside the worktree also need the mount namespace. `cargo offload doctor` reports the reason.
+For the same paths on the host, the host needs `unshare` from util-linux and unprivileged user namespaces. Without them, the remote build still runs, but local Cargo can build again. Path dependencies outside the worktree also need the mount namespace. In plain mode, the namespace also mirrors `RUSTUP_HOME` when local Cargo comes from rustup; with the direct method or no method, `clippy` warns once per host that a local `cargo clippy` rebuilds the workspace crates because its absolute `clippy-driver` path differs. A local Nix or distribution Cargo has no rustup mirror and gets the same `clippy` warning. `cargo offload doctor` reports the path method and mirrors.
 
 SHA-1 and SHA-256 repositories are supported. The remote git folders use the object format of the local repository. A SHA-256 repository needs git 2.29 or later on both machines and currently works in plain mode only. See [Limits](#limits).
 

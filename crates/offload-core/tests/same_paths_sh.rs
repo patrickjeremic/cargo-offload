@@ -204,9 +204,21 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
 
     /// [`Host::script`] as a builder, with the outside folders `outside`.
     fn builder(&self, cargo_home: &Path, outside: &[PathBuf], command: &str) -> ScriptBuilder {
+        self.builder_with_rustup(cargo_home, None, outside, command)
+    }
+
+    /// A script with an optional local `RUSTUP_HOME`.
+    fn builder_with_rustup(
+        &self,
+        cargo_home: &Path,
+        rustup_home: Option<&Path>,
+        outside: &[PathBuf],
+        command: &str,
+    ) -> ScriptBuilder {
         let home_word = |rel: &str| ShellWord::home_path(rel).expect("home path");
         let paths = SamePaths::new(
             cargo_home,
+            rustup_home,
             &self.path("local/project"),
             outside,
             "crates/app",
@@ -232,8 +244,11 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
     /// Starts a script from its standard input `prefix`, in the framing of
     /// [`RemoteScript::stdin_prefix`].
     fn start_prefix(&self, prefix: &[u8]) -> Call {
+        let toolchain = fs::read_to_string(self.path("ctl/path-prefix"))
+            .map(|path| format!("{path}:"))
+            .unwrap_or_default();
         let path = format!(
-            "{}:{}",
+            "{toolchain}{}:{}",
             path_str(&self.path("bin")),
             std::env::var("PATH").expect("PATH names the shell tools")
         );
@@ -243,6 +258,7 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
             .env("PATH", path)
             .env("HOME", self.path("home"))
             .env_remove("CARGO_HOME")
+            .env_remove("RUSTUP_HOME")
             .env_remove("TMPDIR")
             .env_remove("FAKE_NS")
             .current_dir(self.path("home"))
@@ -334,6 +350,16 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
             "{}/root",
             self.path("home").join(self.workspace()).display()
         )
+    }
+
+    /// A rustup home and its 1.99.1 toolchain bin, with that bin first on
+    /// the fake host's `PATH` as the plain-mode step leaves it.
+    fn rustup_toolchain(&self) -> (PathBuf, PathBuf) {
+        let home = self.path("home/.rustup");
+        let toolchain = home.join("toolchains/1.99.1-x86_64-unknown-linux-gnu/bin");
+        fs::create_dir_all(&toolchain).expect("remote toolchain");
+        fs::write(self.path("ctl/path-prefix"), path_str(&toolchain)).expect("PATH prefix");
+        (home, toolchain)
     }
 }
 
@@ -565,6 +591,59 @@ fn the_namespace_creates_entries_only_in_its_own_mounts() {
         host.entries("local/project"),
         BTreeSet::from(["crates".to_owned()])
     );
+}
+
+/// Plain mode shows the selected remote rustup home at the local path and
+/// puts the toolchain bin below that mirror first on `PATH`.
+#[test]
+fn the_namespace_uses_the_mirrored_rustup_home_and_toolchain() {
+    let host = Host::new();
+    let (remote, _) = host.rustup_toolchain();
+    let local = host.path("local/rustup-home");
+    let command = r#"printf '%s\n%s\n' "$RUSTUP_HOME" "${PATH%%:*}""#;
+    let script = host
+        .builder_with_rustup(
+            &host.path("host/missing/.cargo"),
+            Some(&local),
+            &[],
+            command,
+        )
+        .build();
+    let (status, rest, exit) = host.run(&script);
+    assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
+    let expected_toolchain = local.join("toolchains/1.99.1-x86_64-unknown-linux-gnu/bin");
+    assert_eq!(
+        rest,
+        format!("{}\n{}\n", local.display(), expected_toolchain.display())
+    );
+    assert_eq!(exit.code(), Some(0));
+    let bind = format!(
+        "mount --rbind {} {}{}",
+        remote.display(),
+        host.new_root(),
+        local.display()
+    );
+    let log = host.log();
+    assert!(log.contains(&bind), "missing {bind:?} in {log:#?}");
+    assert!(!local.exists(), "the real local path stays absent");
+}
+
+/// A rustup home whose local and remote paths already agree needs neither
+/// a bind nor an environment override.
+#[test]
+fn equal_rustup_paths_skip_the_mirror_and_environment_override() {
+    let host = Host::new();
+    let (home, toolchain) = host.rustup_toolchain();
+    let command = r#"printf '%s\n%s\n' "${RUSTUP_HOME-unset}" "${PATH%%:*}""#;
+    let script = host
+        .builder_with_rustup(&host.path("host/missing/.cargo"), Some(&home), &[], command)
+        .build();
+    let (status, rest, exit) = host.run(&script);
+    assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
+    assert_eq!(rest, format!("unset\n{}\n", toolchain.display()));
+    assert_eq!(exit.code(), Some(0));
+    let bind = format!("mount --rbind {} ", home.display());
+    assert!(!host.log().iter().any(|line| line.starts_with(&bind)));
 }
 
 /// When the deepest existing folder is the remote home itself, the setup

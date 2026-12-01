@@ -4,6 +4,7 @@
 use std::{
     env,
     error::Error,
+    ffi::OsStr,
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -14,7 +15,7 @@ use offload_core::{AgentKeys, BuildScriptEnv, RepositoryKey, TargetUnit, ToolSta
 
 use super::checks::{EnvCheck, LocalFacts, LocalTool, MbxFacts, Project};
 use crate::{
-    cargo_command::{LocalTarget, TargetCreation},
+    cargo_command::{LocalTarget, TargetCreation, local_rustup_home},
     local_state::{load_or_create_client_id, state_dir},
     nix::{EnvMode, NixSystem},
     sync::snapshot::Repository,
@@ -55,7 +56,18 @@ pub fn gather(current_dir: &Path) -> (LocalFacts, Option<PathBuf>) {
                     },
                     env,
                 },
-                EnvMode::Plain => Project::Plain { env },
+                EnvMode::Plain => Project::Plain {
+                    env,
+                    rustup_home: local_rustup_home(
+                        env::var_os("RUSTUP_HOME"),
+                        env::var_os("HOME"),
+                        env::var_os("CARGO")
+                            .as_deref()
+                            .unwrap_or_else(|| OsStr::new("cargo")),
+                        env::var_os("PATH"),
+                        current_dir,
+                    ),
+                },
             }
         }
         _ => Project::Outside,
