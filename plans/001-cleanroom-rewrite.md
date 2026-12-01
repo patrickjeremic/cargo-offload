@@ -226,10 +226,10 @@ Target workflow: agent-orchestration
 
 ## Open Items / Follow-ups
 
-- Remote run with port forwarding and a generic `exec` command (D-008).
+- `cargo offload run-remote`: build on the remote host and run the program there, with output and input through the local terminal and optional port forwarding (as `-L` of the old `offload`); a generic `exec` command (D-008 amendment). When `run` cannot start the program locally because the systems differ, its error names `run-remote` with the same arguments.
 - A user configuration file with named hosts.
 - rust-analyzer integration: `cargo offload check --message-format=json` as the check command. With the same paths of D-026, the diagnostics need no path rewrite.
-- A macOS client with a remote Mac, the same system (D-025 amendment). Gate: a remote Mac to test on; the remote script needs macOS support without Linux namespaces. A Linux host for a macOS client is dropped, because it cannot produce macOS binaries.
+- macOS clients (D-025 amendments): with a remote Mac, the same system, for local binaries and `run`; with a Linux host for `check`, `clippy`, `test`, `nextest`, and `run-remote`, without a target sync. Gate: a macOS client to test on, and for a remote Mac a remote script without Linux namespaces.
 - A first path method that uses `profile.trim-paths` when a project turns it on and Cargo removes absolute paths from fingerprints (rust-lang/cargo#17556).
 - An include list for ignored files that a build needs.
 - Opt-in push of the local dev shell closure for fast upload links (D-035).

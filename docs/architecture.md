@@ -239,10 +239,12 @@ The old `ws/<worktree key>/index` to `ws/<worktree key>/git/index` move is inten
 
 ## Cross-system use
 
-Version 1 supports a Linux client with a Linux host (D-025). Cross-system use, for example a macOS client with a Linux host, is a deferred follow-up with a gate. See [Cross-system use](target-sync.md#cross-system-use).
+Version 1 supports a Linux client with a Linux host (D-025). macOS clients are a deferred follow-up with a gate: a macOS client to test on. See [Cross-system use](target-sync.md#cross-system-use).
 
+- A macOS client with a remote Mac, the same system, gets local binaries and `run`. The remote script then needs macOS support without Linux namespaces.
+- A macOS client with a Linux host gets `check`, `clippy`, `test`, `nextest`, and `cargo offload run-remote` (D-008 amendment). No target syncs, because the local machine cannot use Linux artifacts.
 - Nix mode can evaluate the dev shell of another system on the local machine. Evaluation does not build.
-- macOS binaries from a Linux host are a non-goal (D-006). A macOS remote host would serve macOS clients as a same-system setup.
+- macOS binaries from a Linux host are a non-goal (D-006).
 
 ## Future Cargo releases
 
@@ -254,7 +256,7 @@ The tool keeps three parts replaceable, because Cargo can take them over (D-020)
 
 ## Non-goals
 
-- Remote run, port forwarding, and a generic `exec` command in version 1 (D-008).
+- `cargo offload run-remote` with port forwarding, and a generic `exec` command, in version 1 (D-008). They are a follow-up after version 1. When `run` cannot start the program locally because the systems differ, its error will name `run-remote` with the same arguments.
 - rustc interception (D-002).
 - Pulling the mbx cache of the remote host to the local machine.
 - A background sync watcher. A snapshot without changes costs about 10 ms, so a watcher saves almost nothing.
