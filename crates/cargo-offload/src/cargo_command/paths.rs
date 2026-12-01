@@ -22,7 +22,7 @@ const METHOD_DIR: &str = "path-method";
 /// The local `CARGO_HOME` as Cargo finds it: `CARGO_HOME` when it is set
 /// and not empty, relative to `current_dir`; else `$HOME/.cargo`. `None`
 /// without both.
-pub(super) fn local_cargo_home(
+pub fn local_cargo_home(
     cargo_home: Option<OsString>,
     home: Option<OsString>,
     current_dir: &Path,

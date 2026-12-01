@@ -22,6 +22,8 @@
 //!   local copy of target content from sibling worktrees (D-019).
 //! - [`run_program`] and [`ElfLayout`] find the program of
 //!   `cargo offload run` and the ELF interpreter that it needs.
+//! - [`DoctorProbe`] asks the host for all facts of `cargo offload doctor`
+//!   in one call, and [`HostFacts`] reads its answer.
 //! - [`dashboard`] holds the state that each call publishes for
 //!   `cargo offload tui`.
 //! - [`limits`] holds the agreed limits of the transport, the dashboard,
@@ -60,9 +62,10 @@ pub use sync::{
     WrittenUnit, output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use transport::{
-    BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, PlainOutput, ProgressWidth,
-    QuoteError, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript, Repair,
+    AgentKeys, BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, DiskSpace,
+    DoctorProbe, HostFacts, HostLoader, PlainOutput, ProbeError, ProgressWidth, QuoteError,
+    RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript, RemoteTool, Repair,
     ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions,
-    Status, StatusError,
+    Status, StatusError, ToolState,
 };
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, SourceKey, WorktreeKey};

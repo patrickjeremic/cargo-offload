@@ -3,12 +3,16 @@
 //! status line that the script answers with, and the plain output for a
 //! local stream that is no terminal.
 
+mod doctor_probe;
 mod plain_output;
 mod remote_script;
 mod shell_word;
 mod ssh_options;
 mod status;
 
+pub use doctor_probe::{
+    AgentKeys, DiskSpace, DoctorProbe, HostFacts, HostLoader, ProbeError, RemoteTool, ToolState,
+};
 pub use plain_output::PlainOutput;
 pub use remote_script::{
     BOOTSTRAP_COMMAND, ProgressWidth, RemoteScript, ScriptBuilder, ScriptCleanup, ScriptCommand,

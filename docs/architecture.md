@@ -49,8 +49,8 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 | `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host. Streams the output, syncs the target state, and returns the exit code of Cargo. `test` and `nextest` run the tests on the remote host (D-016). |
 | `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, checks that this machine has the ELF interpreter of the program (D-054, see [Plain mode on NixOS clients](environment.md#plain-mode-on-nixos-clients)), and runs `cargo run` locally. |
 | `cargo offload gc` | Deletes remote workspaces that are unused for 30 days (D-014). |
-| `cargo offload doctor` | Checks the SSH connection and the tools on the remote host. |
-| `cargo offload skill` | Prints a usage guide for coding agents in skill format (D-036). |
+| `cargo offload doctor` | Checks this machine, the SSH connection, and the remote host, and prints one line for each check with a mark and a fix hint. See [Doctor](#doctor). |
+| `cargo offload skill` | Prints a usage guide for coding agents in skill format (D-036): one Markdown file with front matter, `crates/cargo-offload/src/skill.md`, embedded in the binary. It needs no host. |
 | `cargo offload tui` | Shows the running and recently finished calls of this machine in a full-screen view (D-042). See [Dashboard](#dashboard). |
 
 `gc`, `doctor`, `skill`, and `tui` are reserved names. All other subcommands go to Cargo unchanged.
@@ -66,7 +66,27 @@ What works now, during the rewrite:
 - `cargo offload <cargo subcommand> [args]` in Nix mode and in plain mode: the source sync, the dev shell with the parallel check of D-021 or rustup with the `[y/N]` prompt of D-012, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, with the content that sibling worktrees hold copied locally (D-019), so local Cargo continues from the remote build.
 - `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
 - `cargo offload tui`: the dashboard.
-- `gc` and `doctor` stop with an error.
+- `cargo offload doctor` and `cargo offload skill`.
+- `gc` stops with an error.
+
+## Doctor
+
+`cargo offload doctor` needs a host, as a Cargo command does. It prints one line for each check on standard output: `ok`, `info`, `warning`, or `error`, the subject, the finding, and after `fix:` a hint. It exits with 1 when a check found an error, else with 0; warnings keep 0. No line prints the value of an environment variable or an agent key.
+
+The checks of this machine: `git`, `rsync` (3.1.3 or later, because the local side receives the target sync with `--modify-window=-1`), `ssh`, and `nix` when the project has a flake.
+
+All facts of the host come from one probe script over the connection of a Cargo call, with agent forwarding (D-011, D-010): `uname -s -m`; the first line of `--version` of `git`, `rsync`, `nix`, `rustup`, the rustup of the tool, `cc`, `curl`, and `wget`, or that the tool is missing; the lock tool; the path method of D-026 with its reason, from the same selection as a call, for the current worktree and the local `CARGO_HOME`, without the outside paths; the size and the free space of the disk of `~/.cache/cargo-offload` from `df -Pk`; the key fingerprints of the agent that remote Cargo sees, from `ssh-add -l`; and the ELF interpreter of `/bin/sh`, read with `od` and `dd`, as the loader of a typical program of the host. The probe selects the path method in a scratch folder `~/.cache/cargo-offload/doctor/<random key>/` with its own work tree, which its exit trap removes.
+
+From these facts and the project of the current folder, the client reports:
+
+- The remote system, and that the target stays on the host when it differs from this machine.
+- A missing `git`, `rsync`, or lock tool as an error; in Nix mode a missing `nix` as an error; in plain mode a missing `cc` as an error, and a missing rustup as a warning (the call asks to install it, which needs a terminal), or as an error without `curl` and `wget`. Outside a git worktree, Nix and rustup are information.
+- The path method; without the namespace, a warning with the reason and a fix.
+- The free space against the floor of D-048 as information, and as a warning below the floor.
+- The agent (D-022): the fingerprints of the local agent, which the call forwards, compared with those of the agent that remote Cargo sees. Other keys or no keys there give a warning.
+- In Nix mode without the namespace: a warning when the dev shell uses mbx (`MBX_TARGET_DIR` is set, or a local profile holds `.mbx-launcher-root`) and the local `target` is no link that `mbx adopt` left (D-026).
+- In plain mode, when the systems match: whether this machine provides the loader of the host, with the check of `cargo offload run` (D-054), as a warning when it does not.
+- The variables that the build-script fingerprints of the local target folders track and whose value differs here (D-046), one warning for each variable, by name.
 
 ## Dashboard
 
@@ -148,6 +168,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     home/                   RUSTUP_HOME: toolchains, settings, downloads
     cargo/bin/              rustup and its proxies; CARGO_HOME of the installer only
     lock                    held by the installation
+  doctor/<random key>/      scratch folder of one `cargo offload doctor` run; its exit trap removes it
 ```
 
 - The repository key is a hash of a client ID and the absolute local path of the common git dir. All worktrees of a repository share it.

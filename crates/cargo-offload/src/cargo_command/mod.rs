@@ -41,14 +41,17 @@ use self::{
     dev_shell::{CallEnv, ProjectEnv, Settled},
     error::cargo_exit,
     local_run::{LocalRun, check_interpreter},
-    paths::local_cargo_home,
     remote::SshRemote,
     repair::{PreparedSync, Repairs},
-    target::{
-        LocalTarget, SyncEvent, TargetSync, TargetSyncError, sync_target, tracked_env_differences,
-    },
+    target::{SyncEvent, TargetSync, TargetSyncError, sync_target, tracked_env_differences},
 };
-pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost, target::TargetCreation};
+pub use self::{
+    error::CargoError,
+    local_run::provides_loader,
+    paths::{PathMethods, local_cargo_home},
+    remote::RemoteHost,
+    target::{LocalTarget, TargetCreation},
+};
 use crate::{
     cli::Host,
     dashboard::{CallInfo, Publisher},
@@ -62,7 +65,7 @@ use crate::{
 
 /// The remote state folder, relative to the home folder of the remote user
 /// (`docs/architecture.md`, section "Remote layout").
-const REMOTE_ROOT: &str = ".cache/cargo-offload";
+pub const REMOTE_ROOT: &str = ".cache/cargo-offload";
 
 /// Runs `cargo <args>` on `host` in the folder that matches the current
 /// folder, syncs the target, and returns the exit code of Cargo. For `run`

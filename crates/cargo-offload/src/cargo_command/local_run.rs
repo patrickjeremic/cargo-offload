@@ -104,7 +104,7 @@ pub fn check_interpreter(mut query: Command) -> Result<(), MissingInterpreter> {
     };
     let program = PathBuf::from(program);
     match interpreter_of(&program) {
-        Ok(Some(interpreter)) if !provides(&interpreter) => Err(MissingInterpreter {
+        Ok(Some(interpreter)) if !provides_loader(&interpreter) => Err(MissingInterpreter {
             program,
             interpreter,
         }),
@@ -115,7 +115,7 @@ pub fn check_interpreter(mut query: Command) -> Result<(), MissingInterpreter> {
 /// Whether this machine provides `interpreter` as a working loader: the
 /// path resolves through its links, and not to the stub loader of NixOS. A
 /// loader of `programs.nix-ld` passes.
-fn provides(interpreter: &Path) -> bool {
+pub fn provides_loader(interpreter: &Path) -> bool {
     fs::canonicalize(interpreter).is_ok_and(|resolved| !is_stub_loader(&resolved))
 }
 

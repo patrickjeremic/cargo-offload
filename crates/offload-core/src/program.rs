@@ -62,7 +62,7 @@ const PN_XNUM: u16 = 0xffff;
 /// refuses a `PT_INTERP` segment longer than `PATH_MAX` (4096) or shorter
 /// than 2 bytes (`load_elf_binary` in `fs/binfmt_elf.c`). A longer segment
 /// is no program that could start anywhere, so the reader gives up.
-const INTERP_MAX: usize = 4096;
+pub(crate) const INTERP_MAX: usize = 4096;
 
 /// The word size of an ELF file (`EI_CLASS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

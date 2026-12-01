@@ -39,6 +39,8 @@ pub enum Command {
     Gc,
     /// Check the SSH connection and the tools on the remote host.
     Doctor,
+    /// Print a usage guide for coding agents.
+    Skill,
     /// Show the running and recently finished calls of this machine.
     Tui,
     /// Any other Cargo subcommand, with all its arguments unchanged. The
@@ -83,6 +85,8 @@ impl Host {
 pub enum Invocation {
     /// `cargo offload tui`, which reads only local files.
     Dashboard,
+    /// `cargo offload skill`, which prints the embedded guide.
+    Skill,
     /// A command on the remote host `host`.
     Remote { host: Host, command: RemoteCommand },
 }
@@ -93,6 +97,7 @@ impl OffloadArgs {
     pub fn resolve(self) -> Result<Invocation, CliError> {
         let command = match self.command {
             Command::Tui => return Ok(Invocation::Dashboard),
+            Command::Skill => return Ok(Invocation::Skill),
             Command::Gc => RemoteCommand::Gc,
             Command::Doctor => RemoteCommand::Doctor,
             Command::Cargo(args) => RemoteCommand::Cargo(args),

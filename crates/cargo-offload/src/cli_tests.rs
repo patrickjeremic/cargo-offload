@@ -90,7 +90,7 @@ fn resolves_host_and_command() {
 }
 
 #[test]
-fn missing_host_is_an_error_except_for_the_dashboard() {
+fn missing_host_is_an_error_except_for_the_local_commands() {
     let args = OffloadArgs {
         host: None,
         command: Command::Gc,
@@ -101,6 +101,9 @@ fn missing_host_is_an_error_except_for_the_dashboard() {
         command: Command::Tui,
     };
     assert_eq!(args.resolve(), Ok(Invocation::Dashboard));
+    let args = parse(&["skill"]).unwrap();
+    assert_eq!(args.command, Command::Skill);
+    assert_eq!(args.resolve(), Ok(Invocation::Skill));
 }
 
 #[test]
