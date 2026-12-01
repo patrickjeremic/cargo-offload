@@ -9,7 +9,7 @@
 
 use std::{collections::BTreeMap, ffi::OsStr};
 
-use crate::{QuoteError, ShellWord};
+use crate::{QuoteError, ShellWord, limits::TOUCH_PATH_BYTES_MAX};
 
 /// The time `nanos` nanoseconds after the Unix epoch in the form that the
 /// POSIX `touch -d` takes: `YYYY-MM-DDThh:mm:SS.frac` and `Z` for UTC
@@ -77,7 +77,7 @@ pub struct FileTimes {
     scope: TimeScope,
     /// The paths relative to the work tree, quoted, by their time in
     /// nanoseconds since the Unix epoch. Files that one write wrote in the
-    /// same clock tick share a time, so one `touch` sets them together.
+    /// same clock tick share a time, so the script sets them in batches.
     groups: BTreeMap<u64, Vec<ShellWord>>,
 }
 
@@ -135,14 +135,26 @@ impl FileTimes {
         text.push_str(work_dir.as_str());
         text.push('\n');
         for (nanos, paths) in &self.groups {
-            text.push_str("  touch -c -m -d ");
-            text.push_str(&touch_stamp(*nanos));
-            text.push_str(" --");
+            let stamp = touch_stamp(*nanos);
+            let mut batch_bytes = 0;
             for path in paths {
+                let path_bytes = 1 + path.as_str().len();
+                if batch_bytes > 0 && batch_bytes + path_bytes > TOUCH_PATH_BYTES_MAX {
+                    text.push('\n');
+                    batch_bytes = 0;
+                }
+                if batch_bytes == 0 {
+                    text.push_str("  touch -c -m -d ");
+                    text.push_str(&stamp);
+                    text.push_str(" --");
+                }
                 text.push(' ');
                 text.push_str(path.as_str());
+                batch_bytes += path_bytes;
             }
-            text.push('\n');
+            if batch_bytes > 0 {
+                text.push('\n');
+            }
         }
         text.push_str(")\n");
     }

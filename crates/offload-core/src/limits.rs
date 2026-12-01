@@ -71,6 +71,10 @@ pub const OUTPUT_LINES_MAX: usize = 1000;
 /// mark. The output of the call stays whole. Agreed with the user (D-051).
 pub const OUTPUT_LINE_BYTES_MAX: usize = 4096;
 
+/// One `touch` call takes at most this many bytes of quoted path arguments,
+/// including their leading spaces. Agreed with the user (D-056).
+pub const TOUCH_PATH_BYTES_MAX: usize = 128 * 1024;
+
 /// The plain output of a call that goes to no terminal holds back at most
 /// this many bytes of its unfinished line, because a carriage return can
 /// still overwrite it. A longer line goes out at once, and a later

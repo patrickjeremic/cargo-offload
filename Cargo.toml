@@ -11,6 +11,7 @@ sha2 = "0.10"
 
 # Operating system
 rustix = { version = "1.1", features = ["fs", "process", "termios"] }
+signal-hook = "0.3.18"
 
 # Parsing
 serde_json = "1.0"

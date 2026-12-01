@@ -15,7 +15,7 @@ cargo offload --host buildbox run -- --config app.toml
 1. The tool takes a git snapshot of your worktree, with your uncommitted changes. It does not change your git index or refs.
 2. It sends only the git objects that the host does not have yet.
 3. On the host, Cargo runs in the dev shell of your flake (Nix mode), or through rustup with the toolchain of `rust-toolchain.toml` (plain mode).
-4. The output of Cargo comes back while it runs. The tool exits with the exit code of Cargo.
+4. The output of Cargo comes back while it runs. The tool exits with the exit code of Cargo unless the target sync fails (exit 74).
 5. The tool copies the remote target state into your local `target/` with rsync.
 6. For `run`, local Cargo then runs the program. It finds every unit fresh.
 
@@ -56,7 +56,7 @@ The tool supports a Linux client with a Linux host. Support for macOS (a macOS c
 This machine needs:
 
 - `git`.
-- `rsync` 3.1.3 or later.
+- `rsync` 3.1.3 or later. Each call checks the local version once before the target sync; an older version stops the sync with exit 74 and an error naming the found and required versions.
 - The OpenSSH client, with access to the host without a password prompt (an SSH key or an agent).
 - Cargo, for the local part of `run` and for your local builds.
 - Nix with flakes, for projects with a `flake.nix`. The tool finds the dev shell of the host locally.
@@ -67,6 +67,8 @@ The remote host needs almost no setup. The tool installs no service and no agent
 |---|---|
 | With `flake.nix` at the top of the worktree (Nix mode) | An SSH server, `git`, `rsync`, `flock` (util-linux), GNU `find`, and Nix with flakes. The toolchain and the native libraries come from the flake. |
 | Without a flake (plain mode) | An SSH server, `git`, `rsync`, `flock` (util-linux), GNU `find`, a C compiler, and `rustup`. Without `rustup`, the tool asks `[y/N]` and can install it; the installation needs `curl` or `wget`. |
+
+SHA-1 and SHA-256 repositories are supported. The remote git folders use the object format of the local repository; a SHA-256 repository needs git 2.29 or later on both machines and currently works in plain mode only (see [Limits](#limits)).
 
 For the same paths on the host, the host needs `unshare` from util-linux and unprivileged user namespaces. Without them, the remote build still runs, but local Cargo can build again. `cargo offload doctor` tells you the reason. Ubuntu 24.04 and later restrict unprivileged user namespaces by default.
 
@@ -121,6 +123,7 @@ The host keeps all state of the tool in `~/.cache/cargo-offload/`. Each worktree
 ## Limits
 
 - Linux client and Linux host only. A host of another architecture builds, but the target stays on the host and `run` is refused.
+- Nix cannot evaluate a flake in a SHA-256 git repository (libgit2: `unknown object format 'sha256'`). A SHA-256 repository therefore works in plain mode only until Nix supports it.
 - One call at a time in one worktree. A second call waits for the first.
 - No remote run, no port forwarding, and no generic `exec` command.
 

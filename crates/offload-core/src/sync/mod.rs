@@ -20,7 +20,7 @@ mod tracked_env;
 
 pub use call_times::{CallMarker, CallTime, RemoteTime, WrittenUnit, unit_call_times};
 pub use file_times::{FileTimes, TimeScope, touch_stamp};
-pub use steps::{CommitId, CommitIdError, OutsideTree, SourceSync, SyncPlan};
+pub use steps::{CommitId, CommitIdError, ObjectFormat, OutsideTree, SourceSync, SyncPlan};
 pub use target_args::{
     CargoRoots, CargoRootsError, CheckLane, LaneCandidate, LaneEnv, MbxTargetSettings, TargetArgs,
 };

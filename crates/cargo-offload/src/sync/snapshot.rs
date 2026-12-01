@@ -21,8 +21,8 @@ use std::{
 };
 
 use offload_core::{
-    CommitId, CommitIdError, FileTimes, MetadataError, OutsideItems, OutsideTree, SyncPlan,
-    TimeScope,
+    CommitId, CommitIdError, FileTimes, MetadataError, ObjectFormat, OutsideItems, OutsideTree,
+    SyncPlan, TimeScope,
 };
 
 use super::{
@@ -85,11 +85,31 @@ pub struct Repository {
     git_dir: PathBuf,
     common_git_dir: PathBuf,
     user_objects: PathBuf,
-    /// The empty tree of the object format of the repository.
+    object_format: ObjectFormat,
+    /// The empty tree of `object_format`.
     empty_tree: &'static str,
     /// Starts each git child; tests isolate it from the git configuration
     /// of the host.
     git: fn() -> Command,
+}
+
+/// Rejects an outside folder that is the local home or one of its ancestors:
+/// its snapshot would capture the whole home. Descendants of home are allowed.
+pub(super) fn reject_home_capture(
+    home: Option<&Path>,
+    outside: &OutsideItems,
+) -> Result<(), SnapshotError> {
+    let Some(home) = home else {
+        return Ok(());
+    };
+    if let Some(path) = outside
+        .binds()
+        .iter()
+        .find(|folder| home.starts_with(folder))
+    {
+        return Err(SnapshotError::OutsidePathContainsHome(path.clone()));
+    }
+    Ok(())
 }
 
 impl Repository {
@@ -149,9 +169,9 @@ impl Repository {
         let [git_dir, common_git_dir, user_objects, format, worktree] = lines[..] else {
             return Err(SnapshotError::Output(Step::Discover));
         };
-        let empty_tree = match format {
-            b"sha1" => EMPTY_TREE_SHA1,
-            b"sha256" => EMPTY_TREE_SHA256,
+        let (object_format, empty_tree) = match format {
+            b"sha1" => (ObjectFormat::Sha1, EMPTY_TREE_SHA1),
+            b"sha256" => (ObjectFormat::Sha256, EMPTY_TREE_SHA256),
             _ => return Err(SnapshotError::Output(Step::Discover)),
         };
         let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
@@ -160,6 +180,7 @@ impl Repository {
             git_dir: path(git_dir),
             common_git_dir: path(common_git_dir),
             user_objects: path(user_objects),
+            object_format,
             empty_tree,
             git,
         };
@@ -181,6 +202,12 @@ impl Repository {
     #[inline]
     pub fn worktree(&self) -> &Path {
         &self.worktree
+    }
+
+    /// The object format that remote git folders must use (D-057).
+    #[inline]
+    pub const fn object_format(&self) -> ObjectFormat {
+        self.object_format
     }
 
     /// The common git dir, shared by all worktrees. Its path gives the
@@ -215,13 +242,16 @@ impl Repository {
     /// path without the leading `/`.
     ///
     /// The snapshot carries the local times of the files of `scope`
-    /// (D-043), read before `git add` reads their content.
+    /// (D-043), read before `git add` reads their content. `home` is the
+    /// local home folder, used to reject an outside path that contains it.
     pub fn snapshot(
         &self,
         known_targets: &[PathBuf],
         scope: TimeScope,
+        home: Option<&Path>,
         outside: &OutsideItems,
     ) -> Result<Snapshot, SnapshotError> {
+        reject_home_capture(home, outside)?;
         for dir in [self.tool_objects(), self.sources_dir()] {
             fs::create_dir_all(&dir).map_err(|source| SnapshotError::Io {
                 action: "create the snapshot folder",
@@ -677,6 +707,8 @@ pub enum SnapshotError {
     /// The local `cargo metadata` printed an output that the client cannot
     /// read.
     Metadata(MetadataError),
+    /// An outside path is the local home folder or one of its ancestors.
+    OutsidePathContainsHome(PathBuf),
 }
 
 impl Display for SnapshotError {
@@ -699,6 +731,12 @@ impl Display for SnapshotError {
             Self::Io { action, path, .. } => write!(f, "cannot {action} at {}", path.display()),
             Self::LostObject => f.write_str("an object of the snapshot state is gone"),
             Self::Metadata(_) => write!(f, "cannot {}", Step::Metadata.action()),
+            Self::OutsidePathContainsHome(path) => write!(
+                f,
+                "outside path dependency {} is the local home folder or its ancestor; \
+                 snapshotting it would capture the whole home",
+                path.display()
+            ),
         }
     }
 }
@@ -709,7 +747,10 @@ impl Error for SnapshotError {
             Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
             Self::ObjectId { source, .. } => Some(source),
             Self::Metadata(source) => Some(source),
-            Self::Git { .. } | Self::Output(_) | Self::LostObject => None,
+            Self::Git { .. }
+            | Self::Output(_)
+            | Self::LostObject
+            | Self::OutsidePathContainsHome(_) => None,
         }
     }
 }

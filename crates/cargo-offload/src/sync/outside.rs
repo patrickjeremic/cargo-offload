@@ -212,7 +212,13 @@ pub(super) fn outside_sources(
                 let git_dir = index.with_file_name("git");
                 if !git_dir.is_dir() {
                     let mut init = (repository.git_fn())();
-                    init.args(["init", "-q", "--bare", "--"]).arg(&git_dir);
+                    init.args(["init", "-q", "--bare"])
+                        .arg(format!(
+                            "--object-format={}",
+                            repository.object_format().as_str()
+                        ))
+                        .arg("--")
+                        .arg(&git_dir);
                     run(Step::Discover, init, None)?;
                 }
                 SourceGit::Tool(git_dir)

@@ -11,8 +11,8 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, CommitId, FileTimes, RemoteScript, RepositoryKey, ScriptCommand,
-    ScriptStep, ShellWord, SourceSync, SyncPlan, TimeScope, WorktreeKey,
+    BOOTSTRAP_COMMAND, ClientId, CommitId, FileTimes, ObjectFormat, RemoteScript, RepositoryKey,
+    ScriptCommand, ScriptStep, ShellWord, SourceSync, SyncPlan, TimeScope, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -78,7 +78,8 @@ fn parallel_first_calls_create_one_repository() {
         .map(|index| {
             let worktree = WorktreeKey::new(client, Path::new(&format!("/project/wt{index}")))
                 .expect("absolute path");
-            let sync = SourceSync::new(root, &repository, &worktree).expect("no NUL byte");
+            let sync = SourceSync::new(root, &repository, &worktree, ObjectFormat::Sha1)
+                .expect("no NUL byte");
             let builder = RemoteScript::builder(
                 sync.workspace(),
                 sync.work_dir(),

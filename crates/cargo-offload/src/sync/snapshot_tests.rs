@@ -15,13 +15,14 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, ClientId, FileTimes, OutsidePaths, RemoteScript, Repair, RepositoryKey,
-    ScriptCommand, ShellWord, SourceSync, TimeScope, WorktreeKey,
+    BOOTSTRAP_COMMAND, ClientId, FileTimes, ObjectFormat, OutsidePaths, RemoteScript, Repair,
+    RepositoryKey, ScriptCommand, ShellWord, SourceKey, SourceSync, TimeScope, WorktreeKey,
 };
 use tempfile::TempDir;
 
 use super::*;
 use crate::{
+    cargo_command::CargoError,
     dashboard::Publisher,
     runner::{self, CallOutput, CallStop, LocalStreams, RunOutcome},
 };
@@ -60,8 +61,15 @@ fn write(dir: &Path, name: &str, content: &str) {
 
 /// A user repository with one commit of `files`.
 fn user_repo(dir: &Path, files: &[(&str, &str)]) {
+    user_repo_format(dir, files, "sha1");
+}
+
+fn user_repo_format(dir: &Path, files: &[(&str, &str)], object_format: &str) {
     fs::create_dir_all(dir).expect("create user repo");
-    git(dir, &["init", "-q"]);
+    git(
+        dir,
+        &["init", "-q", &format!("--object-format={object_format}")],
+    );
     for (name, content) in files {
         write(dir, name, content);
     }
@@ -75,8 +83,13 @@ fn open(dir: &Path) -> Repository {
 
 /// A snapshot of `repo` with the times of all files and no outside path.
 fn take(repo: &Repository, known_targets: &[PathBuf]) -> Snapshot {
-    repo.snapshot(known_targets, TimeScope::All, &OutsideItems::default())
-        .expect("snapshot")
+    repo.snapshot(
+        known_targets,
+        TimeScope::All,
+        None,
+        &OutsideItems::default(),
+    )
+    .expect("snapshot")
 }
 
 /// The commit of a snapshot of `repo` with the times of all files.
@@ -250,7 +263,8 @@ impl Remote {
         let repository =
             RepositoryKey::new(CLIENT, repo.common_git_dir()).expect("absolute git dir");
         let worktree = WorktreeKey::new(CLIENT, repo.worktree()).expect("absolute worktree");
-        let sync = SourceSync::new(self.root(), &repository, &worktree).expect("no NUL byte");
+        let sync = SourceSync::new(self.root(), &repository, &worktree, repo.object_format())
+            .expect("no NUL byte");
         let command = ScriptCommand::new(ShellWord::quote("true").expect("no NUL byte"));
         let builder = RemoteScript::builder(sync.workspace(), sync.work_dir(), command);
         let script = sync.apply_to(builder, plan, times, outside).build();
@@ -306,7 +320,7 @@ impl Remote {
         } else {
             TimeScope::All
         };
-        let snapshot = repo.snapshot(&[], scope, outside).expect("snapshot");
+        let snapshot = repo.snapshot(&[], scope, None, outside).expect("snapshot");
         let plan = SyncPlan::new(snapshot.commit.clone(), confirmed.load().expect("load"));
         let call = |plan: &SyncPlan, snapshot: &Snapshot| {
             self.call_with(
@@ -322,14 +336,14 @@ impl Remote {
             RunOutcome::Repair(Repair::StaleTree) => {
                 confirmed.forget_all().expect("forget");
                 let full = repo
-                    .snapshot(&[], TimeScope::All, outside)
+                    .snapshot(&[], TimeScope::All, None, outside)
                     .expect("snapshot");
                 let plan = SyncPlan::new(full.commit.clone(), []);
                 (Some(Repair::StaleTree), call(&plan, &full))
             }
             RunOutcome::Repair(Repair::StaleTimes) => {
                 let full = repo
-                    .snapshot(&[], TimeScope::All, outside)
+                    .snapshot(&[], TimeScope::All, None, outside)
                     .expect("snapshot");
                 (Some(Repair::StaleTimes), call(&plan, &full))
             }
@@ -1166,17 +1180,74 @@ fn submodule_content_reaches_the_remote_work_tree() {
     assert_eq!(remote.sync(&repo), None, "an unchanged tree sends no pack");
 }
 
-/// Path dependencies outside the repository: a folder in no repository,
-/// with a target folder, and a folder in another repository, with a file
-/// that it ignores. The snapshot carries them in the parent commit, and the
-/// remote host gets them below `outside/` at their absolute paths, with
-/// their local times, without the target folder and the ignored file.
+/// One path dependency outside the worktree `/worktree`, without touching
+/// the filesystem or the environment of the test host.
+fn outside_dependency(dependency: &Path) -> OutsideItems {
+    let worktree = Path::new("/worktree");
+    let mut paths = OutsidePaths::new(worktree);
+    let metadata = format!(
+        "{{\"workspace_root\":\"/worktree\",\"packages\":[{{\
+         \"manifest_path\":\"/worktree/Cargo.toml\",\"dependencies\":[{{\"path\":\"{}\"}}]}}]}}",
+        dependency.display()
+    );
+    paths
+        .add_metadata(metadata.as_bytes())
+        .expect("valid metadata");
+    paths.finish()
+}
+
+fn assert_home_capture_rejected(dependency: &Path) {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("main.rs", "main\n")]);
+    let repo = open(&dir);
+    let outside = outside_dependency(dependency);
+    let error = repo
+        .snapshot(&[], TimeScope::All, Some(Path::new("/home/me")), &outside)
+        .expect_err("an outside home or its ancestor must not be snapshotted");
+    assert!(
+        matches!(&error, SnapshotError::OutsidePathContainsHome(path) if path == dependency),
+        "{error:?}"
+    );
+    assert!(!repo.tool_objects().exists(), "no snapshot work started");
+    let error = CargoError::from(error);
+    assert_eq!(error.exit_code(), 1);
+    let message = error.to_string();
+    assert!(
+        message.contains(&dependency.display().to_string()),
+        "{message}"
+    );
+    assert!(message.contains("whole home"), "{message}");
+}
+
 #[test]
-fn outside_path_dependencies_reach_the_remote_host_at_their_paths() {
+fn outside_dependency_equal_to_home_is_rejected() {
+    assert_home_capture_rejected(Path::new("/home/me"));
+}
+
+#[test]
+fn outside_dependency_ancestor_of_home_is_rejected() {
+    assert_home_capture_rejected(Path::new("/home"));
+}
+
+#[test]
+fn outside_dependency_below_home_is_allowed() {
+    let outside = outside_dependency(Path::new("/home/me/project"));
+    assert_eq!(outside.binds(), [PathBuf::from("/home/me/project")]);
+    reject_home_capture(Some(Path::new("/home/me")), &outside)
+        .expect("a descendant does not contain the home folder");
+}
+
+/// SHA-256 path dependencies outside the repository: a folder in no
+/// repository, with a target folder, and a folder in another SHA-256
+/// repository, with a file that it ignores. The complete sync, including
+/// a changed second pack, uses SHA-256 for every remote git folder (D-057).
+#[test]
+fn sha256_repositories_and_plain_outside_paths_sync_end_to_end() {
     let temp = TempDir::new().expect("temp dir");
     let root = fs::canonicalize(temp.path()).expect("canonical temp dir");
     let dir = root.join("user");
-    user_repo(&dir, &[("main.rs", "main\n")]);
+    user_repo_format(&dir, &[("main.rs", "main\n")], "sha256");
 
     let plain = root.join("plain");
     fs::create_dir_all(plain.join("src")).expect("plain dep");
@@ -1187,9 +1258,10 @@ fn outside_path_dependencies_reach_the_remote_host_at_their_paths() {
     write(&plain.join("target"), "out.rlib", "build output\n");
 
     let other = root.join("other");
-    user_repo(
+    user_repo_format(
         &other,
         &[(".gitignore", "*.secret\n"), ("README", "other\n")],
+        "sha256",
     );
     fs::create_dir_all(other.join("crates/dep")).expect("dep in a repository");
     write(&other.join("crates/dep"), "Cargo.toml", "[package]\n");
@@ -1225,6 +1297,34 @@ fn outside_path_dependencies_reach_the_remote_host_at_their_paths() {
     let remote = Remote::new();
     println!("step: the first sync");
     remote.sync_with(&repo, &outside).0.expect("a pack");
+    assert_eq!(repo.object_format(), ObjectFormat::Sha256);
+    let repository = RepositoryKey::new(CLIENT, repo.common_git_dir()).expect("repository key");
+    let bare = remote
+        .home
+        .path()
+        .join("repos/v1")
+        .join(repository.as_str())
+        .join("repo.git");
+    assert_eq!(
+        git(&bare, &["rev-parse", "--show-object-format"]),
+        "sha256\n"
+    );
+    let tree_config =
+        fs::read_to_string(remote.work_dir(&repo).with_file_name("git").join("config"))
+            .expect("worktree git config");
+    assert!(tree_config.contains("repositoryformatversion = 1\n"));
+    assert!(tree_config.contains("[extensions]\n\tobjectFormat = sha256\n"));
+    let plain_key = SourceKey::new(&plain, &[PathBuf::new()]).expect("plain source key");
+    let plain_git = repo
+        .common_git_dir()
+        .join(TOOL_DIR)
+        .join("sources")
+        .join(plain_key.as_str())
+        .join("git");
+    assert_eq!(
+        git(&plain_git, &["rev-parse", "--show-object-format"]),
+        "sha256\n"
+    );
     let synced = |path: &Path| {
         let relative = path.strip_prefix("/").expect("absolute path");
         remote

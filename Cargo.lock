@@ -102,6 +102,7 @@ dependencies = [
  "offload-core",
  "ratatui",
  "rustix",
+ "signal-hook",
  "tempfile",
 ]
 

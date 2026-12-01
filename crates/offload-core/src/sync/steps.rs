@@ -96,6 +96,36 @@ impl Display for CommitIdError {
 
 impl Error for CommitIdError {}
 
+/// The object format of a git repository (D-057).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    /// The name that `git init --object-format` and git configuration use.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    /// The `config` file of a worktree git folder in this format.
+    fn worktree_config(self) -> &'static str {
+        match self {
+            Self::Sha1 => "[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n",
+            Self::Sha256 => {
+                "[core]\\n\\trepositoryformatversion = 1\\n\\tbare = false\\n\
+                 [extensions]\\n\\tobjectFormat = sha256\\n"
+            }
+        }
+    }
+}
+
 /// What one call syncs: the new snapshot, and the snapshots that the
 /// client assumes the remote repository has.
 ///
@@ -192,14 +222,19 @@ impl OutsideTree {
 /// use std::path::Path;
 ///
 /// use offload_core::{
-///     ClientId, CommitId, FileTimes, RemoteScript, RepositoryKey, ScriptCommand, ShellWord,
-///     SourceSync, SyncPlan, TimeScope, WorktreeKey,
+///     ClientId, CommitId, FileTimes, ObjectFormat, RemoteScript, RepositoryKey, ScriptCommand,
+///     ShellWord, SourceSync, SyncPlan, TimeScope, WorktreeKey,
 /// };
 ///
 /// let client = ClientId::from_bytes([7; ClientId::LEN]);
 /// let repository = RepositoryKey::new(client, Path::new("/home/me/project/.git"))?;
 /// let worktree = WorktreeKey::new(client, Path::new("/home/me/project"))?;
-/// let sync = SourceSync::new(".cache/cargo-offload", &repository, &worktree)?;
+/// let sync = SourceSync::new(
+///     ".cache/cargo-offload",
+///     &repository,
+///     &worktree,
+///     ObjectFormat::Sha1,
+/// )?;
 /// let snapshot = CommitId::parse("8c0fa1fb714f871705960b82b588a39cc75e2693")?;
 ///
 /// let builder = RemoteScript::builder(
@@ -215,6 +250,7 @@ impl OutsideTree {
 /// ```
 #[derive(Clone, Debug)]
 pub struct SourceSync {
+    object_format: ObjectFormat,
     repo_parent: ShellWord,
     repo: ShellWord,
     git_dir: ShellWord,
@@ -251,6 +287,7 @@ impl SourceSync {
         root: &str,
         repository: &RepositoryKey,
         worktree: &WorktreeKey,
+        object_format: ObjectFormat,
     ) -> Result<Self, QuoteError> {
         assert!(
             !root.is_empty(),
@@ -260,6 +297,7 @@ impl SourceSync {
         let repo = format!("{repo_parent}/repo.git");
         let workspace = format!("{root}/ws/{}", worktree.as_str());
         Ok(Self {
+            object_format,
             git_dir: ShellWord::quote(&format!("--git-dir={repo}"))?,
             repo_parent: ShellWord::quote(&repo_parent)?,
             repo: ShellWord::quote(&repo)?,
@@ -344,9 +382,10 @@ impl SourceSync {
         writeln!(
             text,
             "if [ ! -d {repo} ]; then\n  mkdir -p -- {parent}\n  \
-             git init -q --bare -- {parent}/init.\"$$\"\n  \
+             git init -q --bare --object-format={object_format} -- {parent}/init.\"$$\"\n  \
              mv -- {parent}/init.\"$$\" {repo} 2>/dev/null || :\n  \
-             rm -rf -- {parent}/init.\"$$\" {repo}/init.\"$$\"\nfi"
+             rm -rf -- {parent}/init.\"$$\" {repo}/init.\"$$\"\nfi",
+            object_format = self.object_format.as_str()
         )
         .expect("writing to a String cannot fail");
         let stale =
@@ -441,13 +480,13 @@ impl SourceSync {
              attr_source=$(git {git_dir} hash-object -t tree /dev/null)\n\
              mkdir -p -- {work_dir} {tree_git}/objects/info {tree_git}/refs\n\
              printf '%s\\n' {alternate} >{tree_git}/objects/info/alternates\n\
-             printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n' \
-             >{tree_git}/config\n\
+             printf '{tree_config}' >{tree_git}/config\n\
              printf '%s\\n' {snapshot} >{tree_git}/HEAD\n\
              if [ -L {work_dir}/target ]; then rm -f -- {work_dir}/target; fi\n",
             offload_ref = self.offload_ref,
             work_dir = self.work_dir,
             alternate = self.alternate,
+            tree_config = self.object_format.worktree_config(),
         );
         self.checkout(
             &mut text,

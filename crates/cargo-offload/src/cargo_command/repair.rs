@@ -172,7 +172,9 @@ impl CargoCommand {
             .map(|since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
         let call = CallTime::from_nanos(nanos);
-        let snapshot = self.repository.snapshot(known_targets, scope, outside)?;
+        let snapshot =
+            self.repository
+                .snapshot(known_targets, scope, self.home.as_deref(), outside)?;
         let plan = SyncPlan::new(snapshot.commit, assumed);
         let pack = self.repository.pack(&plan, &snapshot.objects)?;
         Ok(PreparedSync {

@@ -24,10 +24,12 @@ use std::{
     io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Read, Write},
     mem,
     num::NonZeroU16,
+    os::unix::net::UnixStream,
     panic,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, Once, PoisonError,
+        atomic::{AtomicI32, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -40,6 +42,10 @@ use offload_core::{
     limits::HEARTBEAT_INTERVAL,
 };
 use rustix::process::{Pid, Signal, kill_process};
+use signal_hook::{
+    consts::SIGINT,
+    low_level::{emulate_default_handler, pipe},
+};
 
 use crate::dashboard::Publisher;
 
@@ -76,9 +82,9 @@ pub enum RunOutcome {
 /// file, and the watcher of the remote script stops the remote command
 /// (`docs/transport.md`, section "Terminal"). A stop also applies to every
 /// later call that [`run`] starts with the same `CallStop`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CallStop {
-    state: Mutex<StopState>,
+    state: Arc<Mutex<StopState>>,
 }
 
 #[derive(Debug, Default)]
@@ -275,6 +281,120 @@ impl LocalCopy {
     }
 }
 
+// One process-wide monitor stops every live call. The handler only writes to
+// its self-pipe; the monitor takes locks and the ordinary copy paths flush.
+static SIGINT_ONCE: Once = Once::new();
+static SIGINT_INIT_ERROR: AtomicI32 = AtomicI32::new(0);
+static NEXT_CALL: AtomicUsize = AtomicUsize::new(1);
+static CALLS: Mutex<CallRegistry> = Mutex::new(CallRegistry::new());
+
+struct CallRegistry {
+    by_id: Vec<(usize, CallStop)>,
+    interrupted: bool,
+}
+
+impl CallRegistry {
+    const fn new() -> Self {
+        Self {
+            by_id: Vec::new(),
+            interrupted: false,
+        }
+    }
+}
+
+fn calls() -> MutexGuard<'static, CallRegistry> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Restores the default disposition and re-raises SIGINT when no call has
+/// output left to flush.
+fn reinterrupt() {
+    emulate_default_handler(SIGINT).expect("SIGINT has a default handler");
+}
+
+fn install_signal_handler() -> io::Result<()> {
+    SIGINT_ONCE.call_once(|| {
+        let setup = (|| {
+            let (read, write) = UnixStream::pair()?;
+            pipe::register(SIGINT, write)?;
+            Ok::<_, io::Error>(read)
+        })();
+        match setup {
+            Ok(read) => {
+                thread::spawn(|| stop_on_sigint(read));
+            }
+            Err(error) => {
+                SIGINT_INIT_ERROR.store(error.raw_os_error().unwrap_or_default(), Ordering::SeqCst);
+            }
+        }
+    });
+    let error = SIGINT_INIT_ERROR.load(Ordering::SeqCst);
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(error))
+    }
+}
+
+/// Registers one live call. Its drop removes the registration after both of
+/// the call's output streams have finished.
+struct SigintGuard {
+    id: usize,
+}
+
+impl SigintGuard {
+    fn install(stop: &CallStop) -> io::Result<Self> {
+        install_signal_handler()?;
+        let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+        let interrupted = {
+            let mut calls = calls();
+            calls.by_id.push((id, stop.clone()));
+            calls.interrupted
+        };
+        if interrupted {
+            stop.stop();
+        }
+        Ok(Self { id })
+    }
+}
+
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        let mut calls = calls();
+        calls.by_id.retain(|(id, _)| *id != self.id);
+        if calls.interrupted && calls.by_id.is_empty() {
+            // Keep the registry locked so no new call can register between
+            // the empty check and the signal that ends the process.
+            reinterrupt();
+        }
+    }
+}
+
+/// Stops every registered call through `CallStop`, which closes standard
+/// input and kills the transport, then lets the copy paths finish.
+fn stop_on_sigint(mut read: UnixStream) {
+    let mut byte = [0];
+    loop {
+        match read.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                let mut calls = calls();
+                calls.interrupted = true;
+                for (_, stop) in &calls.by_id {
+                    stop.stop();
+                }
+                if calls.by_id.is_empty() {
+                    // As in SigintGuard::drop, registration cannot race the
+                    // empty check with the final signal while this lock is held.
+                    reinterrupt();
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 /// Runs `script` through `transport` and copies the command's standard
 /// output to `output`, and its standard error to the local standard error,
 /// each unchanged or plain as `streams` says.
@@ -287,10 +407,13 @@ impl LocalCopy {
 /// the transport exits (D-027). `publisher` hears of the upload of the
 /// pack, of `ready`, and of both output streams.
 ///
-/// No signal handler is installed. On Ctrl-C, the local `ssh` and this
-/// process stop; standard input of the remote script then closes, and its
-/// watcher stops the remote command. `stop` stops the call the same way
-/// from another thread; the call then ends with [`RunOutcome::Stopped`].
+/// On Ctrl-C, a handler writes to a self-pipe; its monitor calls `stop`,
+/// which closes standard input and kills the local transport. Both copy
+/// paths then finish normally, including held plain lines, before the
+/// restored SIGINT disposition ends this process. The remote script's
+/// watcher stops the remote command. `stop`
+/// stops the call from another thread without raising SIGINT; the call then
+/// ends with [`RunOutcome::Stopped`].
 pub fn run(
     mut transport: Command,
     script: &RemoteScript,
@@ -298,6 +421,7 @@ pub fn run(
     output: &mut CallOutput<'_, impl Write>,
     stop: &CallStop,
 ) -> Result<RunOutcome, RunError> {
+    let _sigint = SigintGuard::install(stop).map_err(RunError::SignalSetup)?;
     let publisher = output.publisher;
     let streams = output.streams;
     debug_assert_eq!(
@@ -636,6 +760,8 @@ impl<'a> ReportSplit<'a> {
 /// A call that failed outside the remote command.
 #[derive(Debug)]
 pub enum RunError {
+    /// The SIGINT self-pipe could not be prepared.
+    SignalSetup(io::Error),
     /// The transport did not start.
     Spawn(io::Error),
     /// Writing the script, the pack, or a heartbeat failed.
@@ -657,6 +783,7 @@ pub enum RunError {
 impl Display for RunError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SignalSetup(_) => f.write_str("cannot prepare SIGINT handling"),
             Self::Spawn(_) => f.write_str("cannot start the remote call"),
             Self::WriteInput(_) => f.write_str("cannot write to the remote call"),
             Self::ReadOutput(_) => f.write_str("cannot read the output of the remote call"),
@@ -670,7 +797,8 @@ impl Display for RunError {
 impl Error for RunError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Spawn(error)
+            Self::SignalSetup(error)
+            | Self::Spawn(error)
             | Self::WriteInput(error)
             | Self::ReadOutput(error)
             | Self::WriteOutput(error)

@@ -355,6 +355,7 @@ fi
     ) -> Result<CargoCommand, CargoError> {
         let repository = Repository::discover_with(dir, isolated_git).expect("discover");
         let local = LocalContext {
+            home: Some(self.path("local-home")),
             cargo_home: self.cargo_home(),
             state_dir: self.path("state"),
             system: local_system,

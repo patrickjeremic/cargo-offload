@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `cargo offload`: run Cargo on a remote host and continue locally.
 
 mod cargo_command;

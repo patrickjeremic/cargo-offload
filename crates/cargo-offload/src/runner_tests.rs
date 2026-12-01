@@ -3,6 +3,7 @@
 //! starts a session without a TTY, so `kill -TERM 0` stays inside the call.
 
 use std::{
+    env,
     fs::{self, OpenOptions},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
@@ -507,4 +508,102 @@ fn standard_error_is_unchanged_on_a_terminal_and_plain_elsewhere() {
             "{stream:?}"
         );
     }
+}
+
+const SIGINT_HELPER_ROOT: &str = "CARGO_OFFLOAD_RUNNER_SIGINT_HELPER_ROOT";
+
+/// Runs alone in a child of `sigint_flushes_held_plain_output_before_exiting`,
+/// so its real SIGINT cannot affect any other test.
+#[test]
+fn sigint_flush_helper() {
+    let Some(root) = env::var_os(SIGINT_HELPER_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let ready = root.join("ready");
+    let never = root.join("never");
+    let script = RemoteScript::builder(
+        path_word(&root.join("ws")),
+        path_word(&root.join("src")),
+        sh(
+            r#"printf '\033[1mheld stdout\033[0m'; printf '\033[1mheld stderr\033[0m' >&2; printf x >"$1"; read -r _ <"$2" || exit 1"#,
+            &[
+                ready.to_str().expect("UTF-8"),
+                never.to_str().expect("UTF-8"),
+            ],
+        ),
+    )
+    .build();
+    let mut output = fs::File::create(root.join("stdout")).expect("stdout file");
+    let outcome = run(
+        local_bootstrap(),
+        &script,
+        None,
+        &mut CallOutput {
+            output: &mut output,
+            publisher: &Publisher::disabled(),
+            streams: LocalStreams {
+                stdout: LocalStream::Plain,
+                stderr: LocalStream::Plain,
+            },
+        },
+        &CallStop::default(),
+    )
+    .expect("run");
+    panic!("SIGINT did not terminate the helper: {outcome:?}");
+}
+
+#[test]
+fn sigint_flushes_held_plain_output_before_exiting() {
+    let fixture = Fixture::new();
+    for name in ["ready", "never"] {
+        assert!(
+            Command::new("mkfifo")
+                .arg(fixture.path(name))
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    // Opening both ends lets the shell publish its event without a second
+    // process whose only job would be to open the other end.
+    let mut ready = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.path("ready"))
+        .expect("open ready FIFO");
+    let stderr = fs::File::create(fixture.path("stderr")).expect("stderr file");
+    let mut helper = Command::new(env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "runner::tests::sigint_flush_helper",
+            "--nocapture",
+        ])
+        .env(SIGINT_HELPER_ROOT, fixture.root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .process_group(0)
+        .spawn()
+        .expect("helper test process");
+    let group = ProcessGroup::new(&helper);
+
+    println!("step: wait until both unfinished lines reach the client");
+    let mut event = [0];
+    ready.read_exact(&mut event).expect("ready event");
+    assert_eq!(event, [b'x']);
+    println!("step: interrupt only the helper test process");
+    kill_process(Pid::from_child(&helper), Signal::INT).expect("SIGINT helper");
+    println!("step: wait for the helper to flush and die by SIGINT");
+    let status = helper.wait().expect("wait for helper");
+    group.disarm();
+
+    assert_eq!(status.signal(), Some(Signal::INT.as_raw()), "{status}");
+    assert_eq!(
+        fs::read(fixture.path("stdout")).expect("stdout"),
+        b"held stdout"
+    );
+    assert_eq!(
+        fs::read(fixture.path("stderr")).expect("stderr"),
+        b"held stderr"
+    );
 }

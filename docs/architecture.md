@@ -46,7 +46,7 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 
 | Command | Effect |
 |---|---|
-| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host. Streams the output, syncs the target state, and returns the exit code of Cargo. `test` and `nextest` run the tests on the remote host (D-016). |
+| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host. Streams the output, syncs the target state, and returns the exit code of Cargo unless the target sync fails (exit 74). `test` and `nextest` run the tests on the remote host (D-016). |
 | `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, checks that this machine has the ELF interpreter of the program (D-054, see [Plain mode on NixOS clients](environment.md#plain-mode-on-nixos-clients)), and runs `cargo run` locally. |
 | `cargo offload gc [--dry-run]` | Deletes remote workspaces and dev shell profiles that are unused for 30 days (D-014), prunes the remote repositories, and applies the free-space floor (D-048). Prints each deletion and the freed size; `--dry-run` only lists. See [Housekeeping](#housekeeping). |
 | `cargo offload doctor` | Checks this machine, the SSH connection, and the remote host, and prints one line for each check with a mark and a fix hint. See [Doctor](#doctor). |
@@ -67,7 +67,7 @@ The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both acc
 
 The checks of this machine: `git`, `rsync` (3.1.3 or later, because the local side receives the target sync with `--modify-window=-1`), `ssh`, and `nix` when the project has a flake.
 
-All facts of the host come from one probe script over the connection of a Cargo call, with agent forwarding (D-011, D-010): `uname -s -m`; the first line of `--version` of `git`, `rsync`, `nix`, `rustup`, the rustup of the tool, `cc`, `curl`, and `wget`, or that the tool is missing; the lock tool; the path method of D-026 with its reason, from the same selection as a call, for the current worktree and the local `CARGO_HOME`, without the outside paths; the size and the free space of the disk of `~/.cache/cargo-offload` from `df -Pk`; the key fingerprints of the agent that remote Cargo sees, from `ssh-add -l`; and the ELF interpreter of `/bin/sh`, read with `od` and `dd`, as the loader of a typical program of the host. The probe selects the path method in a scratch folder `~/.cache/cargo-offload/doctor/<random key>/` with its own work tree, which its exit trap removes.
+All facts of the host come from one probe script over the connection of a Cargo call, with agent forwarding (D-011, D-010): `uname -s -m`; the first line of `--version` of `git`, `rsync`, `nix`, `rustup`, the rustup of the tool, `cc`, `curl`, and `wget`, or that the tool is missing; the lock tool; the path method of D-026 with its reason, from the same selection as a call, for the current worktree and the local `CARGO_HOME`, without the outside paths; the size and the free space of the disk of `~/.cache/cargo-offload` from `df -Pk`; the key fingerprints of the agent that remote Cargo sees, from `ssh-add -l`; and the ELF interpreter of `/bin/sh`, read with `od` and `dd`, as the loader of a typical program of the host. The probe selects the path method in a scratch folder `~/.cache/cargo-offload/doctor/<random key>/` with its own work tree, which its single EXIT/HUP/INT/TERM trap removes.
 
 From these facts and the project of the current folder, the client reports:
 
@@ -185,6 +185,8 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 2. Dev shell profiles: each `envs/v1/<derivation hash>` whose `last-use` is more than 30 days old, unless a build holds its lock. Each call that enters a profile updates its `last-use`, so this is a profile that no workspace used for 30 days. The deletion removes the Nix GC root; the Nix garbage collection of the host then frees the store paths.
 3. Repositories: for each `repos/v1/<repository key>`, the script takes the repository lock exclusive and so waits for the running syncs (see [Shared and exclusive locks](transport.md#shared-and-exclusive-locks)). It removes the ref `refs/offload/<worktree key>` of each workspace that is gone, then runs `git gc --prune=now`, which removes every object that no remaining worktree ref reaches. The syncs run `git gc --auto` with the two weeks of git (D-024), because a pack stays unreferenced until the ref update of its sync; under the exclusive lock no sync is in flight, so the full prune is safe. A repository without a ref goes whole, except its lock file. The next sync of a worktree whose snapshot went answers `stale tree` and gets a full pack.
 4. The free-space floor, as after a Cargo call, with no current workspace (see [Free-space floor](target-sync.md#free-space-floor)). gc waits for a floor check that runs.
+
+Known limit: on a host without `setsid`, the `nohup` fallback leaves the detached floor check in the call's process group, so a signal to that group can reach it. Linux hosts normally provide `setsid`.
 
 The script touches only folders whose name is a key or a derivation hash of the tool, and uses GNU `find -printf`, as the target report does.
 

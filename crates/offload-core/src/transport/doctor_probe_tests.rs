@@ -1,5 +1,5 @@
 use super::*;
-use crate::NamespaceRefusal;
+use crate::{ClientId, NamespaceRefusal};
 
 /// An answer as the probe writes it, with `tools` for the tool lines.
 fn answer(tools: &str, rest: &str) -> String {
@@ -101,4 +101,34 @@ fn the_floor_of_the_disk_follows_d_048() {
     assert_eq!(disk(10 << 30).floor(), 5 << 30);
     assert_eq!(disk(200 << 30).floor(), 20 << 30);
     assert_eq!(disk(1500 << 30).floor(), 50 << 30);
+}
+
+#[test]
+fn cleanup_uses_the_call_trap_convention() {
+    let key = WorktreeKey::new(ClientId::from_bytes([7; 16]), Path::new("/home/me/project"))
+        .expect("key");
+    let probe = DoctorProbe::new(
+        Path::new("/home/me/.cargo"),
+        Path::new("/home/me/project"),
+        ".cache/cargo-offload",
+        &key,
+    )
+    .expect("probe");
+    let expected = r#"probe_cleanup() {
+  trap - EXIT HUP INT TERM
+  if probe_pid=$(exec sh -c 'echo "$PPID"') && [ "$probe_pid" != "$$" ]; then
+    return 0
+  fi
+  rm -rf -- "$probe_root"
+  rmdir -- "$probe_parent" 2>/dev/null || :
+if [ -n "${paths_tmp:-}" ]; then
+  rm -rf -- "$paths_tmp"
+fi
+}
+trap 'probe_rc=$?; probe_cleanup; exit "$probe_rc"' EXIT
+trap 'probe_cleanup; kill -s HUP "${probe_pid:-$$}"; exit 129' HUP
+trap 'probe_cleanup; kill -s INT "${probe_pid:-$$}"; exit 130' INT
+trap 'probe_cleanup; kill -s TERM "${probe_pid:-$$}"; exit 143' TERM
+"#;
+    assert!(probe.as_str().contains(expected), "{}", probe.as_str());
 }

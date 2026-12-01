@@ -9,7 +9,7 @@ use std::{
     error::Error,
     ffi::OsString,
     fmt::{self, Display, Formatter},
-    fs::{self, File, OpenOptions},
+    fs::{self, DirEntry, File, OpenOptions},
     io::{self, BufRead, BufReader, ErrorKind, Write},
     path::{Component, Path, PathBuf},
     process::{ChildStdout, Command, ExitStatus, Stdio},
@@ -35,6 +35,10 @@ use crate::{
     local_state::{read_versioned_state_file, write_versioned_state_file},
     sync::snapshot::{CACHE_TAG, CACHE_TAG_SIGNATURE, is_tagged},
 };
+
+/// The oldest rsync that takes `--modify-window=-1`, which the receiving
+/// side of the target sync needs (D-058).
+const RSYNC_MODIFY_WINDOW: (u32, u32, u32) = (3, 1, 3);
 
 /// The lock files of a profile folder, in the order in which Cargo 1.100
 /// takes them, with the mode Cargo takes each in. Observed with `strace`
@@ -385,15 +389,22 @@ pub fn sync_target(
         }
         CargoTarget::Unknown(error) => return Err(TargetSyncError::Metadata(error.clone())),
     };
-    local.record_folder(folder)?;
-    if report.rsync() == RemoteRsync::Missing {
-        return Err(TargetSyncError::RemoteRsyncMissing);
-    }
     let profiles = report.profiles();
-    if profiles.is_empty() {
+    if report.rsync() == RemoteRsync::Missing || profiles.is_empty() {
+        local.record_folder(folder)?;
+        if report.rsync() == RemoteRsync::Missing {
+            return Err(TargetSyncError::RemoteRsyncMissing);
+        }
         local.record_synced(call)?;
         return Ok(TargetSync::Copied);
     }
+
+    // Outside, profile-free, and remote-rsync-error returns run no local
+    // target sync, so D-058 probes rsync only on this copying path. Probe
+    // once, before recording the folder or doing any other local work.
+    let transfer = transfer(folder);
+    check_rsync_version(&transfer.rsync)?;
+    local.record_folder(folder)?;
 
     let dir = local.worktree.join(folder);
     local.ensure(&dir)?;
@@ -412,7 +423,7 @@ pub fn sync_target(
         local.copy_file,
         &mut on_event,
     )?;
-    copy(transfer(folder), &dir, &copy_set.rules(), |done| {
+    copy(transfer, &dir, &copy_set.rules(), |done| {
         on_event(SyncEvent::Transferred(done));
     })?;
 
@@ -430,6 +441,64 @@ pub fn sync_target(
     Ok(TargetSync::Copied)
 }
 
+/// Checks the local rsync once for this target sync (D-058), using the
+/// program, arguments, environment, and folder of the transfer command.
+fn check_rsync_version(rsync: &Command) -> Result<(), TargetSyncError> {
+    // A Command cannot be cloned or have an argument removed. Build the
+    // probe from the transfer command so `--version` does not remain on
+    // the later transfer, and fake rsync commands keep their injected PATH.
+    let mut probe = Command::new(rsync.get_program());
+    probe.args(rsync.get_args());
+    for (name, value) in rsync.get_envs() {
+        match value {
+            Some(value) => {
+                probe.env(name, value);
+            }
+            None => {
+                probe.env_remove(name);
+            }
+        }
+    }
+    if let Some(dir) = rsync.get_current_dir() {
+        probe.current_dir(dir);
+    }
+    let output = probe
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(TargetSyncError::RsyncVersionProbe)?;
+    if !output.status.success() {
+        return Err(TargetSyncError::RsyncVersionFailed(output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().unwrap_or_default();
+    let Some(found) = rsync_version(line) else {
+        return Err(TargetSyncError::RsyncVersionUnparseable(line.to_owned()));
+    };
+    if found < RSYNC_MODIFY_WINDOW {
+        return Err(TargetSyncError::RsyncTooOld { found });
+    }
+    Ok(())
+}
+
+/// The version of the first line of `rsync --version`, for example
+/// `rsync  version 3.2.7  protocol version 31`.
+fn rsync_version(line: &str) -> Option<(u32, u32, u32)> {
+    let mut words = line.split_whitespace();
+    words.find(|word| *word == "version")?;
+    let mut parts = words.next()?.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    Some((
+        parts.next()??,
+        parts.next().flatten()?,
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
 /// The local units of `profiles` that no reported call wrote.
 fn kept_units(
     target: &Path,
@@ -439,14 +508,14 @@ fn kept_units(
     let mut kept = Vec::new();
     for profile in profiles {
         let build = format!("{profile}/build");
-        for package in child_names(&target.join(&build))? {
+        for package in child_dir_names(&target.join(&build))? {
             let folder = format!("{build}/{package}");
-            for hash in child_names(&target.join(&folder))? {
+            for hash in child_dir_names(&target.join(&folder))? {
                 kept.extend(TargetUnit::parse(&format!("{folder}/{hash}")));
             }
         }
         let fingerprints = format!("{profile}/.fingerprint");
-        for unit in child_names(&target.join(&fingerprints))? {
+        for unit in child_dir_names(&target.join(&fingerprints))? {
             kept.extend(TargetUnit::parse(&format!("{fingerprints}/{unit}")));
         }
     }
@@ -454,9 +523,8 @@ fn kept_units(
     Ok(kept)
 }
 
-/// The UTF-8 names in `dir`; none when it does not exist. A name that is
-/// not UTF-8 is no unit name of Cargo.
-fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
+/// The entries in `dir`; none when it does not exist.
+fn child_entries(dir: &Path) -> Result<Vec<DirEntry>, TargetSyncError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -468,14 +536,39 @@ fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
             });
         }
     };
+    entries
+        .map(|entry| {
+            entry.map_err(|source| TargetSyncError::Io {
+                action: "read the local target",
+                path: dir.to_path_buf(),
+                source,
+            })
+        })
+        .collect()
+}
+
+/// The UTF-8 names in `dir`. A name that is not UTF-8 is no unit name of
+/// Cargo.
+fn child_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
+    Ok(child_entries(dir)?
+        .into_iter()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect())
+}
+
+/// The UTF-8 names of actual directories in `dir`. Other entries and
+/// symbolic links are not units, and symbolic links are not followed.
+fn child_dir_names(dir: &Path) -> Result<Vec<String>, TargetSyncError> {
     let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| TargetSyncError::Io {
+    for entry in child_entries(dir)? {
+        let file_type = entry.file_type().map_err(|source| TargetSyncError::Io {
             action: "read the local target",
             path: dir.to_path_buf(),
             source,
         })?;
-        if let Ok(name) = entry.file_name().into_string() {
+        if file_type.is_dir()
+            && let Ok(name) = entry.file_name().into_string()
+        {
             names.push(name);
         }
     }
@@ -719,6 +812,15 @@ pub enum TargetSyncError {
     MbxSpawn(io::Error),
     /// `mbx adopt` failed.
     MbxAdopt(ExitStatus),
+    /// The local `rsync --version` probe did not start or could not be read.
+    RsyncVersionProbe(io::Error),
+    /// The local `rsync --version` probe failed; it printed the reason on
+    /// standard error.
+    RsyncVersionFailed(ExitStatus),
+    /// The local `rsync --version` output has no recognizable version.
+    RsyncVersionUnparseable(String),
+    /// The local rsync cannot compare file times with nanoseconds.
+    RsyncTooOld { found: (u32, u32, u32) },
     /// rsync did not start, or the client could not talk to it.
     RsyncSpawn(io::Error),
     /// rsync failed; it printed the reason on standard error.
@@ -759,6 +861,33 @@ impl Display for TargetSyncError {
             Self::Lock { path, .. } => write!(f, "cannot lock {}", path.display()),
             Self::MbxSpawn(_) => f.write_str("cannot run `mbx adopt`"),
             Self::MbxAdopt(status) => write!(f, "`mbx adopt` failed ({status})"),
+            Self::RsyncVersionProbe(error) if error.kind() == ErrorKind::NotFound => {
+                f.write_str("rsync is not installed on this machine; install rsync 3.1.3 or later")
+            }
+            Self::RsyncVersionProbe(_) => {
+                f.write_str("cannot run `rsync --version` to check the local rsync version")
+            }
+            Self::RsyncVersionFailed(status) => write!(
+                f,
+                "`rsync --version` failed ({status}); install a working rsync 3.1.3 or later on \
+                 this machine"
+            ),
+            Self::RsyncVersionUnparseable(output) => write!(
+                f,
+                "cannot parse the local rsync version from `rsync --version` output \
+                 {output:?}; install rsync 3.1.3 or later on this machine"
+            ),
+            Self::RsyncTooOld { found } => write!(
+                f,
+                "found local rsync {}.{}.{}; the target sync needs rsync {}.{}.{} or later on \
+                 this machine for --modify-window=-1",
+                found.0,
+                found.1,
+                found.2,
+                RSYNC_MODIFY_WINDOW.0,
+                RSYNC_MODIFY_WINDOW.1,
+                RSYNC_MODIFY_WINDOW.2
+            ),
             Self::RsyncSpawn(error) if error.kind() == ErrorKind::NotFound => {
                 f.write_str("rsync is not installed on this machine")
             }
@@ -774,10 +903,14 @@ impl Error for TargetSyncError {
             Self::Report(error) => Some(error),
             Self::Io { source, .. } | Self::Lock { source, .. } => Some(source),
             Self::MbxSpawn(error) | Self::RsyncSpawn(error) => Some(error),
+            Self::RsyncVersionProbe(error) => Some(error),
             Self::NoReport
             | Self::Metadata(_)
             | Self::RemoteRsyncMissing
             | Self::MbxAdopt(_)
+            | Self::RsyncVersionFailed(_)
+            | Self::RsyncVersionUnparseable(_)
+            | Self::RsyncTooOld { .. }
             | Self::Rsync(_) => None,
         }
     }

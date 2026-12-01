@@ -4,7 +4,7 @@
 //! The probe changes nothing on the host that a Cargo call would not
 //! change: it selects the path method of D-026 with the script text of a
 //! real call, in a scratch folder `doctor/<key>` of the remote state folder
-//! that its exit trap removes.
+//! that its exit and signal traps remove.
 
 use std::{
     collections::BTreeSet,
@@ -508,11 +508,24 @@ impl DoctorProbe {
             home_path(&format!("{scratch}/ws/{}", key.as_str())),
             home_path(&format!("{remote_root}/rustup/cargo/bin/rustup")),
         );
-        text.push_str("probe_cleanup() {\n  rm -rf -- \"$probe_root\"\n  rmdir -- \"$probe_parent\" 2>/dev/null || :\n");
+        text.push_str(
+            "probe_cleanup() {\n  \
+             trap - EXIT HUP INT TERM\n  \
+             if probe_pid=$(exec sh -c 'echo \"$PPID\"') && [ \"$probe_pid\" != \"$$\" ]; then\n    \
+             return 0\n  fi\n  \
+             rm -rf -- \"$probe_root\"\n  \
+             rmdir -- \"$probe_parent\" 2>/dev/null || :\n",
+        );
         if let Some(cleanup) = paths.cleanup() {
             text.push_str(cleanup.as_str());
         }
-        text.push_str("}\ntrap probe_cleanup EXIT\nmkdir -p -- \"$ws/src\"\n");
+        text.push_str("}\ntrap 'probe_rc=$?; probe_cleanup; exit \"$probe_rc\"' EXIT\n");
+        for (signal, code) in [("HUP", "129"), ("INT", "130"), ("TERM", "143")] {
+            text.push_str(&format!(
+                "trap 'probe_cleanup; kill -s {signal} \"${{probe_pid:-$$}}\"; exit {code}' {signal}\n"
+            ));
+        }
+        text.push_str("mkdir -p -- \"$ws/src\"\n");
         paths.push_selection(&mut text);
         text.push_str(&FACTS.replace("INTERP_MAX", &INTERP_MAX.to_string()));
         Ok(Self(text))

@@ -50,7 +50,7 @@ Run the command from the folder where you would run Cargo; the remote Cargo star
 
 - Cargo's standard output and standard error arrive on the same streams as with local Cargo.
 - The tool writes its own lines on standard error, each starting with `cargo-offload: `. They tell the phase, for example that the host builds the dev shell while the sources upload, that rustup or the toolchain installs, that the dev shell changed and the call runs again, or that a lock is held. They are not Cargo output.
-- When a stream is not a terminal, as for an agent or a script, it gets plain output: no color codes and no progress lines, the same text as Cargo without colors. A terminal gets the colors and the progress bar. `--color` still goes to the remote Cargo.
+- When a stream is not a terminal, as for an agent or a script, it gets plain output: no color codes and no progress lines, the same text as Cargo without colors. A terminal gets the colors and the progress bar. `--color` still goes to the remote Cargo. On Ctrl-C, a held unfinished plain line is written before the client exits.
 
 ## What syncs
 
@@ -64,6 +64,8 @@ After the command, the profile folders of the remote target (`debug/`, `release/
 
 ## Environment
 
+- The local machine needs rsync 3.1.3 or later. Each call checks it once before the target sync; an older version stops the sync with exit 74 and an error naming the found and required versions.
+- SHA-1 and SHA-256 repositories are supported. Every remote git folder uses the local repository's object format; SHA-256 needs git 2.29 or later on both machines. Nix cannot evaluate a flake in a SHA-256 git repository, so SHA-256 currently works in plain mode only.
 - A project with `flake.nix` at the top of the worktree runs Cargo in the default dev shell of the flake on the host (Nix mode). The host needs Nix with flakes; it builds the dev shell once.
 - A project without a flake runs Cargo through rustup with the toolchain of `rust-toolchain.toml` (plain mode). Pin an exact version there, so both machines use the same release; `stable` can differ.
 - `+toolchain` arguments are refused in both modes: the project owns the toolchain.

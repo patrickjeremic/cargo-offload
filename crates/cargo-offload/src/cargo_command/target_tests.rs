@@ -3,9 +3,10 @@
 //! cover the rules of both layouts.
 
 use std::{
+    env,
     io::{BufRead, BufReader},
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
+        fs::{MetadataExt, PermissionsExt, symlink},
         process::CommandExt,
     },
     process::Child,
@@ -140,6 +141,61 @@ impl Fixture {
     }
 }
 
+/// Syncs with a fake rsync found only through the transfer command's PATH.
+/// The fake copies local folders for a successful transfer and logs the
+/// first argument of every invocation, separating probes from transfers.
+fn sync_with_fake_rsync(
+    fixture: &Fixture,
+    version_line: &str,
+    version_status: i32,
+) -> (Result<TargetSync, TargetSyncError>, String) {
+    let root = fixture.remote.parent().expect("the temporary folder");
+    let real_rsync = env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("rsync"))
+        .find(|candidate| candidate.is_file())
+        .expect("real rsync for the transfer");
+    let bin = root.join("fake-bin");
+    fs::create_dir(&bin).expect("fake bin");
+    let program = bin.join("rsync");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+printf '%s\n' "$1" >>"$RSYNC_TEST_LOG"
+if [ "$1" = "--version" ]; then
+    printf '%s\n' "$RSYNC_TEST_VERSION_LINE"
+    exit "$RSYNC_TEST_VERSION_STATUS"
+fi
+exec "$RSYNC_TEST_REAL" "$@"
+"#,
+    )
+    .expect("fake rsync");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
+    let log = root.join("rsync-calls");
+    let mut transfer = fixture.transfer();
+    transfer.rsync = Command::new("rsync");
+    transfer
+        .rsync
+        .env("PATH", &bin)
+        .env("RSYNC_TEST_REAL", real_rsync)
+        .env("RSYNC_TEST_LOG", &log)
+        .env("RSYNC_TEST_VERSION_LINE", version_line)
+        .env("RSYNC_TEST_VERSION_STATUS", version_status.to_string());
+    let result = sync_target(
+        &fixture.report("yes"),
+        &fixture.local,
+        CallTime::from_nanos(THIS_CALL),
+        |folder| {
+            assert_eq!(folder, "target");
+            transfer
+        },
+        |event| assert!(matches!(event, SyncEvent::Transferred(_)), "{event:?}"),
+    );
+    let calls = fs::read_to_string(log).expect("rsync calls");
+    (result, calls)
+}
+
 /// T of this call: 3000 s after the Unix epoch, in nanoseconds.
 const THIS_CALL: u64 = 3_000_000_000_000;
 
@@ -194,6 +250,57 @@ fn written_units_get_t_kept_units_stay_and_new_units_keep_the_remote_time() {
         is_tagged(&fixture.dir),
         "the sync tags the local target folder"
     );
+}
+
+/// Stray files at any unit-folder level are not Cargo units. A symbolic
+/// link is not traversed as a local unit directory either (S-02).
+#[test]
+fn stray_files_and_symlinks_do_not_stop_the_sync() {
+    let fixture = Fixture::new();
+    let strays = [
+        "debug/build/stray",
+        "debug/build/app/4444444444444444",
+        "debug/.fingerprint/app-5555555555555555",
+    ];
+    for path in strays {
+        write(&fixture.dir.join(path), "stray", at(1_000));
+    }
+    let root = fixture.remote.parent().expect("the temporary folder");
+    let outside = root.join("outside");
+    let linked_unit = "debug/build/linked/6666666666666666";
+    write(
+        &outside.join("6666666666666666/fingerprint/dep-lib"),
+        "outside",
+        at(1_000),
+    );
+    let link = fixture.dir.join("debug/build/linked");
+    symlink(&outside, &link).expect("unit-folder symlink");
+    let profiles = [ProfileDir::parse("debug").expect("profile")];
+    let kept = kept_units(&fixture.dir, &profiles, &[]).expect("local units");
+    for path in [strays[1], strays[2], linked_unit] {
+        assert!(
+            !kept.iter().any(|unit| unit.folder() == path),
+            "non-directory or linked unit {path} was kept"
+        );
+    }
+
+    assert_eq!(fixture.sync().expect("sync"), TargetSync::Copied);
+
+    for path in strays {
+        assert_eq!(read(&fixture.dir.join(path)), "stray", "{path}");
+    }
+    assert!(
+        fs::symlink_metadata(link)
+            .expect("symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        read(&outside.join("6666666666666666/fingerprint/dep-lib")),
+        "outside"
+    );
+    assert_eq!(read(&fixture.local_file(BUILT, "out/lib.rlib")), "remote");
+    assert_eq!(read(&fixture.local_file(KEPT, "out/lib.rlib")), "local");
 }
 
 /// A file whose content a sibling worktree holds comes from there with the
@@ -512,6 +619,124 @@ fn a_unit_of_an_unsynced_call_syncs_with_the_time_of_that_call() {
         modified(&fixture.local_file(BUILT, "fingerprint/dep-lib")),
         at(3_000)
     );
+}
+
+#[test]
+fn an_old_local_rsync_fails_before_target_work_or_transfer() {
+    let fixture = Fixture::new();
+    let (result, calls) =
+        sync_with_fake_rsync(&fixture, "rsync  version 3.1.2  protocol version 31", 0);
+
+    let error = result.expect_err("old rsync");
+    assert!(
+        matches!(
+            &error,
+            TargetSyncError::RsyncTooOld { found } if *found == (3, 1, 2)
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("found local rsync 3.1.2"), "{message}");
+    assert!(message.contains("needs rsync 3.1.3 or later"), "{message}");
+    assert_eq!(
+        CargoError::from(error).exit_code(),
+        TargetSyncError::EXIT_CODE
+    );
+    assert_eq!(calls, "--version\n", "one probe and no transfer");
+    assert!(!fixture.local_file(BUILT, "out/lib.rlib").exists());
+    assert!(
+        !fixture.dir.join("debug/.cargo-lock").exists(),
+        "the version fails before local target work"
+    );
+    assert!(fixture.local.known_folders().expect("record").is_empty());
+}
+
+#[test]
+fn the_minimum_local_rsync_syncs_after_one_version_probe() {
+    let fixture = Fixture::new();
+    let (result, calls) =
+        sync_with_fake_rsync(&fixture, "rsync  version 3.1.3  protocol version 31", 0);
+
+    assert_eq!(result.expect("sync"), TargetSync::Copied);
+    assert_eq!(calls, "--version\n-a\n", "one probe and one transfer");
+    assert_eq!(read(&fixture.local_file(BUILT, "out/lib.rlib")), "remote");
+    assert_eq!(read(&fixture.local_file(KEPT, "out/lib.rlib")), "local");
+}
+
+#[test]
+fn an_unparseable_local_rsync_version_is_actionable() {
+    let fixture = Fixture::new();
+    let (result, calls) = sync_with_fake_rsync(&fixture, "rsync version unknown", 0);
+
+    let error = result.expect_err("unparseable version");
+    assert!(
+        matches!(&error, TargetSyncError::RsyncVersionUnparseable(_)),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("`rsync --version`"), "{message}");
+    assert!(message.contains("rsync version unknown"), "{message}");
+    assert!(message.contains("rsync 3.1.3 or later"), "{message}");
+    assert_eq!(calls, "--version\n", "one probe and no transfer");
+}
+
+#[test]
+fn a_failed_local_rsync_version_probe_is_actionable() {
+    let fixture = Fixture::new();
+    let (result, calls) = sync_with_fake_rsync(&fixture, "probe failed", 23);
+
+    let error = result.expect_err("failed version probe");
+    assert!(
+        matches!(
+            &error,
+            TargetSyncError::RsyncVersionFailed(status) if status.code() == Some(23)
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("`rsync --version` failed"), "{message}");
+    assert!(
+        message.contains("working rsync 3.1.3 or later"),
+        "{message}"
+    );
+    assert_eq!(calls, "--version\n", "one probe and no transfer");
+}
+
+#[test]
+fn an_unstartable_local_rsync_version_probe_preserves_its_io_source() {
+    let fixture = Fixture::new();
+    let root = fixture.remote.parent().expect("the temporary folder");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir(&empty_bin).expect("empty bin");
+    let mut transfer = fixture.transfer();
+    transfer.rsync = Command::new("rsync");
+    transfer.rsync.env("PATH", &empty_bin);
+
+    let error = sync_target(
+        &fixture.report("yes"),
+        &fixture.local,
+        CallTime::from_nanos(THIS_CALL),
+        |_| transfer,
+        |event| panic!("no sync: {event:?}"),
+    )
+    .expect_err("rsync cannot start");
+
+    assert!(
+        matches!(
+            &error,
+            TargetSyncError::RsyncVersionProbe(source) if source.kind() == ErrorKind::NotFound
+        ),
+        "{error:?}"
+    );
+    let source = Error::source(&error).expect("I/O source");
+    assert_eq!(
+        source
+            .downcast_ref::<io::Error>()
+            .expect("I/O error")
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert!(!fixture.local_file(BUILT, "out/lib.rlib").exists());
 }
 
 #[test]

@@ -1,5 +1,17 @@
 use super::*;
 
+fn one_group_script(paths: &[&str]) -> String {
+    let mut times = FileTimes::new(TimeScope::All);
+    for path in paths {
+        times
+            .insert(OsStr::new(path), 1)
+            .expect("UTF-8 without NUL");
+    }
+    let mut text = String::new();
+    times.push_touches(&mut text, &ShellWord::quote("src").expect("no NUL"));
+    text
+}
+
 #[test]
 fn touch_stamp_gives_the_utc_calendar_time_with_nanoseconds() {
     // Each expected value is what `date -u -d @<secs>` prints.
@@ -33,6 +45,51 @@ fn files_of_one_time_share_one_touch() {
          \x20 touch -c -m -d 1970-01-01T00:00:00.000000001Z -- 'a'\n\
          \x20 touch -c -m -d 1970-01-01T00:00:00.000000002Z -- 'b' 'it'\\''s'\n)\n"
     );
+}
+
+#[test]
+fn touch_combines_paths_exactly_at_the_byte_limit() {
+    let first = "a".repeat(TOUCH_PATH_BYTES_MAX - 8);
+    let arguments = format!(" '{first}' 'é'");
+    assert_eq!(arguments.len(), TOUCH_PATH_BYTES_MAX);
+
+    let script = one_group_script(&[&first, "é"]);
+    let touches: Vec<_> = script
+        .lines()
+        .filter(|line| line.starts_with("  touch "))
+        .collect();
+    assert_eq!(touches.len(), 1);
+    assert!(touches[0].ends_with(&arguments));
+}
+
+#[test]
+fn touch_splits_paths_one_byte_over_the_byte_limit() {
+    let first = "a".repeat(TOUCH_PATH_BYTES_MAX - 7);
+    let arguments = format!(" '{first}' 'é'");
+    assert_eq!(arguments.len(), TOUCH_PATH_BYTES_MAX + 1);
+
+    let script = one_group_script(&[&first, "é"]);
+    let touches: Vec<_> = script
+        .lines()
+        .filter(|line| line.starts_with("  touch "))
+        .collect();
+    assert_eq!(touches.len(), 2);
+    assert!(touches[0].ends_with(&format!(" -- '{first}'")));
+    assert!(touches[1].ends_with(" -- 'é'"));
+}
+
+#[test]
+fn touch_puts_an_oversized_path_in_its_own_batch() {
+    let oversized = "x".repeat(TOUCH_PATH_BYTES_MAX);
+    let script = one_group_script(&["a", &oversized, "b"]);
+    let touches: Vec<_> = script
+        .lines()
+        .filter(|line| line.starts_with("  touch "))
+        .collect();
+    assert_eq!(touches.len(), 3);
+    assert!(touches[0].ends_with(" -- 'a'"));
+    assert!(touches[1].ends_with(&format!(" -- '{oversized}'")));
+    assert!(touches[2].ends_with(" -- 'b'"));
 }
 
 #[test]

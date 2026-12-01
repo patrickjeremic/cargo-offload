@@ -85,10 +85,12 @@ pub fn remote_housekeeping() -> Housekeeping {
 /// before a local `cargo run` starts (D-042).
 pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     let current_dir = env::current_dir().map_err(CargoError::CurrentDir)?;
+    let home = env::var_os("HOME");
     let local = LocalContext {
-        cargo_home: local_cargo_home(env::var_os("CARGO_HOME"), env::var_os("HOME"), &current_dir)
+        home: home.as_deref().map(PathBuf::from),
+        cargo_home: local_cargo_home(env::var_os("CARGO_HOME"), home.clone(), &current_dir)
             .ok_or(CargoError::NoCargoHome)?,
-        state_dir: state_dir(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))?,
+        state_dir: state_dir(env::var_os("XDG_STATE_HOME"), home)?,
         system: NixSystem::local(),
         target_creation: TargetCreation::from_mbx_target_dir(env::var_os("MBX_TARGET_DIR")),
         // The Cargo that started this subcommand, as for the check lane.
@@ -212,6 +214,8 @@ fn run_locally(local_run: &LocalRun) -> Result<u8, CargoError> {
 /// The facts of the local machine that a command uses.
 #[derive(Clone, Debug)]
 pub struct LocalContext {
+    /// The local home folder, when `HOME` names one.
+    pub home: Option<PathBuf>,
     /// The local `CARGO_HOME`, which remote Cargo sees (D-026).
     pub cargo_home: PathBuf,
     /// The local state folder.
@@ -253,6 +257,8 @@ pub struct CargoCommand {
     /// as a home path, so Cargo starts in the same relative folder as it
     /// would locally.
     work_dir: ShellWord,
+    /// The local home folder, for rejecting a whole-home outside snapshot.
+    home: Option<PathBuf>,
     /// The local `CARGO_HOME`, for the same paths of the remote Cargo
     /// (D-026), and the local Cargo.
     cargo_home: PathBuf,
@@ -326,8 +332,13 @@ impl CargoCommand {
         };
         let repository_key = RepositoryKey::new(client, repository.common_git_dir())?;
         let worktree = WorktreeKey::new(client, repository.worktree())?;
-        let sync = SourceSync::new(REMOTE_ROOT, &repository_key, &worktree)
-            .expect("REMOTE_ROOT holds no NUL byte");
+        let sync = SourceSync::new(
+            REMOTE_ROOT,
+            &repository_key,
+            &worktree,
+            repository.object_format(),
+        )
+        .expect("REMOTE_ROOT holds no NUL byte");
         let remote_tree = format!("{REMOTE_ROOT}/ws/{}/src", worktree.as_str());
         let mut work_dir = remote_tree.clone();
         if !relative.is_empty() {
@@ -367,6 +378,7 @@ impl CargoCommand {
             worktree,
             sync,
             work_dir,
+            home: local.home.clone(),
             cargo_home: local.cargo_home.clone(),
             local_cargo: local.cargo.clone(),
             current_dir: current_dir.to_path_buf(),

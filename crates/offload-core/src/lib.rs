@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure core of cargo-offload.
 //!
 //! This crate does no I/O. It reads no clock, no environment, and no file.
@@ -59,8 +61,8 @@ pub use sync::{
     BuildScriptEnv, CallMarker, CallTime, CargoRoots, CargoRootsError, CargoTarget, CheckLane,
     CommitId, CommitIdError, CopySet, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,
     HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN, MbxTargetSettings,
-    OutsideTree, ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan,
-    TargetArgs, TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope,
+    ObjectFormat, OutsideTree, ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync,
+    SyncPlan, TargetArgs, TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope,
     WrittenUnit, output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use transport::{

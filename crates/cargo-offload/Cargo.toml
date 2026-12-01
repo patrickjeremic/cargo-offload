@@ -15,6 +15,7 @@ clap.workspace = true
 
 # Operating system
 rustix.workspace = true
+signal-hook.workspace = true
 
 # Terminal user interface
 ratatui.workspace = true

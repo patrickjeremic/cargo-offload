@@ -21,6 +21,8 @@ The client asks the remote host for its Nix system, for example `x86_64-linux`, 
 
 The client finds `devShells.<remote system>.default.drvPath` locally with `nix path-info --derivation`. This command uses the evaluation cache of Nix. `nix eval` does not.
 
+Known limit: Nix cannot evaluate a flake directly in a SHA-256 git repository, because its libgit2 rejects the repository with `unknown object format 'sha256'`. A SHA-256 repository therefore works only in plain mode until Nix supports that object format. The tool does not switch to `path:` evaluation: that would copy the whole folder, target included, into the store.
+
 Measured on 2026-11-27 for this repository: 42 to 50 ms without a change of a tracked file, and about 2 s after each change of a tracked file. The evaluation cache of Nix keys on the whole source tree, so each edit makes a new key.
 
 The client therefore does not wait for the evaluation (D-021):
