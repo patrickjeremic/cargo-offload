@@ -1,3 +1,5 @@
 /target
 result
 TODO.md
+/.direnv/
+/.envrc
