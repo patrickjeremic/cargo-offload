@@ -50,34 +50,41 @@ pub struct OutputTail {
 #[derive(Debug, Default)]
 struct Partial {
     text: Vec<u8>,
+    state: LineState,
+}
+
+#[derive(Debug, Default)]
+enum LineState {
+    #[default]
+    Text,
     /// A carriage return came: the next byte starts the line again.
-    restart: bool,
+    Returned,
     /// The line reached the cap: its next bytes are dropped.
-    cut: bool,
+    Cut,
 }
 
 impl Partial {
     fn push(&mut self, byte: u8) {
-        if self.restart {
-            self.text.clear();
-            self.restart = false;
-            self.cut = false;
-        }
-        if self.cut {
-            return;
+        match self.state {
+            LineState::Returned => {
+                self.text.clear();
+                self.state = LineState::Text;
+            }
+            LineState::Cut => return,
+            LineState::Text => {}
         }
         if self.text.len() < OUTPUT_LINE_BYTES_MAX {
             self.text.push(byte);
             return;
         }
         self.text.truncate(char_boundary(&self.text));
-        self.cut = true;
+        self.state = LineState::Cut;
     }
 
     /// The line as text, with the mark when it was cut.
     fn display(&self) -> String {
         let mut line = String::from_utf8_lossy(&self.text).into_owned();
-        if self.cut {
+        if matches!(self.state, LineState::Cut) {
             line.push(CUT_MARK);
         }
         line
@@ -86,8 +93,7 @@ impl Partial {
     fn take_line(&mut self) -> String {
         let line = self.display();
         self.text.clear();
-        self.restart = false;
-        self.cut = false;
+        self.state = LineState::Text;
         line
     }
 }
@@ -144,13 +150,13 @@ impl OutputTail {
                 b'\r' => {
                     // Cargo ends each drawing of its progress line with a
                     // carriage return.
-                    if !partial.restart
+                    if !matches!(partial.state, LineState::Returned)
                         && let Some(progress) =
                             build_progress(&String::from_utf8_lossy(&partial.text))
                     {
                         self.progress = Some(progress);
                     }
-                    partial.restart = true;
+                    partial.state = LineState::Returned;
                 }
                 _ => partial.push(byte),
             }

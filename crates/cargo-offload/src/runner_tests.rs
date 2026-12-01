@@ -4,7 +4,7 @@
 
 use std::{
     fs::{self, OpenOptions},
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
 };
 
@@ -112,6 +112,37 @@ impl Write for ReleaseOnFirstLine {
 }
 
 #[test]
+fn dropping_process_group_kills_its_shell_helper() {
+    let temp = TempDir::new().expect("temp dir");
+    let gate = temp.path().join("gate");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let _test_side = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .expect("open gate");
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(r#"read -r _ <"$1" || exit 1"#)
+        .arg("sh")
+        .arg(&gate)
+        .process_group(0)
+        .spawn()
+        .expect("sh runs");
+    let group = ProcessGroup::new(&child);
+
+    drop(group);
+
+    assert_eq!(child.wait().expect("wait").signal(), Some(9));
+}
+
+#[test]
 fn streams_output_in_order_while_the_command_runs() {
     let fixture = Fixture::new();
     let release = fixture.path("release");
@@ -123,7 +154,7 @@ fn streams_output_in_order_while_the_command_runs() {
     let release_arg = release.to_str().expect("UTF-8");
     let script = fixture
         .script(sh(
-            r#"echo first; read -r _ <"$1"; echo second; echo third"#,
+            r#"echo first; read -r _ <"$1" || exit 1; echo second; echo third"#,
             &[release_arg],
         ))
         .build();
@@ -257,7 +288,7 @@ fn blocking_command(fixture: &Fixture) -> ScriptCommand {
     let status = Command::new("mkfifo").arg(&never).status().expect("mkfifo");
     assert!(status.success());
     sh(
-        r#"echo started; read -r _ <"$1""#,
+        r#"echo started; read -r _ <"$1" || exit 1"#,
         &[never.to_str().expect("UTF-8")],
     )
 }

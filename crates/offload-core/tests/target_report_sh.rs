@@ -33,6 +33,9 @@ use offload_core::{
 };
 use tempfile::TempDir;
 
+mod support;
+use support::ProcessGroup;
+
 const OLD: &str = "200001010000";
 
 /// The call times: an earlier call whose sync finished, an earlier call
@@ -202,12 +205,14 @@ fn run(
         .process_group(0)
         .spawn()
         .expect("sh runs");
+    let group = ProcessGroup::new(&child);
     let mut stdin = child.stdin.take().expect("piped");
     stdin
         .write_all(&script.stdin_prefix())
         .expect("write script");
     // Standard input closes after Cargo exits, so the watcher stays.
     let output = child.wait_with_output().expect("wait");
+    group.disarm();
     drop(stdin);
     assert!(output.status.success(), "{output:?}");
     let stdout = output.stdout;

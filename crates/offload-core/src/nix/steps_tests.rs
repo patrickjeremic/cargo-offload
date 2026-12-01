@@ -53,7 +53,7 @@ fn derivation_parse_rejects_paths_that_are_no_store_derivations() {
 fn guard_checks_the_profile_then_the_store_and_answers_stale_env() {
     let text = script_with(steps(".cache/cargo-offload").guard());
     assert!(text.contains(
-        "nix_env=\"$HOME\"/'.cache/cargo-offload/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc'\n\
+        "nix_env=\"$HOME\"/'.cache/cargo-offload/envs/v1/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc'\n\
          nix_job=\n\
          if [ ! -e \"$nix_env/profile\" ]; then\n"
     ));
@@ -107,7 +107,7 @@ fn realise_waits_for_the_build_job_then_links_the_workspace() {
         "  } 8>>\"$nix_env/lock\"\n",
         "touch -- \"$nix_env/last-use\"\n",
         &format!(
-            "ln -s -- '../../envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' \
+            "ln -s -- '../../envs/v1/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' \
              \"$HOME\"/'.cache/cargo-offload/ws/{}/env'\n",
             worktree().as_str()
         ),
@@ -120,7 +120,9 @@ fn realise_waits_for_the_build_job_then_links_the_workspace() {
 fn root_with_shell_syntax_stays_one_word() {
     let text = script_with(steps("it's $HOME").realise());
     assert!(
-        text.contains("nix_env=\"$HOME\"/'it'\\''s $HOME/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc'\n")
+        text.contains(
+            "nix_env=\"$HOME\"/'it'\\''s $HOME/envs/v1/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc'\n"
+        )
     );
 }
 
@@ -130,7 +132,7 @@ fn prefix_enters_the_profile_by_its_home_path() {
         .command_prefix(steps("root").command_prefix())
         .build();
     assert!(script.as_str().contains(
-        "\n'nix' 'develop' \"$HOME\"/'root/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' \
+        "\n'nix' 'develop' \"$HOME\"/'root/envs/v1/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' \
          'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' \
          'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' 'cargo' </dev/null 9>&- &\n"
     ));

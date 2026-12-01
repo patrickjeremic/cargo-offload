@@ -531,6 +531,46 @@ fn two_worktrees_sync_at_the_same_time() {
     assert_eq!(confirmed.len(), 2, "both worktrees kept their entry");
 }
 
+#[test]
+fn unreadable_or_other_confirmed_snapshot_versions_are_ignored_and_replaced() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n")]);
+    let repo = open(&dir);
+    let record = repo
+        .common_git_dir()
+        .join("cargo-offload/v1/confirmed/test-host.snapshots");
+    fs::create_dir_all(record.parent().expect("parent")).expect("record folder");
+    fs::write(&record, "cargo-offload confirmed snapshots 0\nold data\n").expect("old record");
+    let confirmed = repo.confirmed(&host());
+    let worktree = WorktreeKey::new(CLIENT, repo.worktree()).expect("worktree key");
+
+    assert!(confirmed.load().expect("ignore old version").is_empty());
+    assert!(!confirmed.holds(&worktree).expect("ignore old version"));
+    let snapshot = CommitId::parse(&"1".repeat(40)).expect("commit ID");
+    confirmed.confirm(&worktree, &snapshot).expect("replace");
+    assert_eq!(confirmed.load().expect("load"), vec![snapshot.clone()]);
+    assert!(
+        fs::read_to_string(&record)
+            .expect("record")
+            .starts_with("cargo-offload confirmed snapshots 1\n")
+    );
+
+    fs::write(
+        &record,
+        "cargo-offload confirmed snapshots 1\nnot a record\n",
+    )
+    .expect("malformed record");
+    assert!(
+        confirmed
+            .load()
+            .expect("ignore malformed record")
+            .is_empty()
+    );
+    confirmed.confirm(&worktree, &snapshot).expect("replace");
+    assert_eq!(confirmed.load().expect("load"), vec![snapshot]);
+}
+
 /// Writes `CACHEDIR.TAG` into `folder` as Cargo does: the signature, then
 /// comment lines.
 fn cargo_tag(folder: &Path) {
@@ -840,13 +880,40 @@ fn the_remote_work_tree_is_a_git_work_tree_of_the_snapshot() {
     assert!(!src.join("gone.txt").exists());
 }
 
-/// A workspace from before the local file times has its index beside its
-/// work tree and no version file. A call with the times of the changed
-/// files gets `stale times`; the call with the times of all files moves the
-/// index into the git folder and writes the version file, so later calls
-/// need no repair.
+/// Within the current workspace layout, another file-time format is
+/// ignored and replaced by a full time sync, not migrated (D-055).
 #[test]
-fn a_workspace_from_before_gets_the_times_of_all_files_once() {
+fn another_file_time_version_is_replaced_without_replacing_the_workspace() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n")]);
+    set_mtime_nanos(&dir.join("a.txt"), LOCAL_TIME);
+    let repo = open(&dir);
+    let remote = Remote::new();
+    remote.sync(&repo).expect("first sync");
+    let src = remote.work_dir(&repo);
+    let workspace = src.parent().expect("workspace");
+    fs::write(workspace.join("version"), "0\n").expect("old time version");
+    fs::write(workspace.join("keep"), "current layout data").expect("workspace data");
+    set_mtime_nanos(&src.join("a.txt"), LOCAL_TIME + 100);
+
+    assert_eq!(remote.sync_repaired(&repo).1, Some(Repair::StaleTimes));
+    assert_eq!(
+        fs::read_to_string(workspace.join("version")).expect("version"),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("keep")).expect("kept"),
+        "current layout data"
+    );
+    assert_eq!(mtime_nanos(&src.join("a.txt")), LOCAL_TIME);
+}
+
+/// A workspace without the current layout marker is deleted and created
+/// again, never migrated (D-055). `stale tree` makes the client forget its
+/// confirmed snapshots, so the next call sends a full pack and all times.
+#[test]
+fn a_workspace_of_another_layout_is_replaced_and_gets_a_full_sync() {
     let temp = TempDir::new().expect("temp dir");
     let dir = temp.path().join("user");
     user_repo(&dir, &[("a.txt", "a\n"), ("b.txt", "b\n")]);
@@ -857,20 +924,31 @@ fn a_workspace_from_before_gets_the_times_of_all_files_once() {
     let src = remote.work_dir(&repo);
     let workspace = src.parent().expect("workspace").to_path_buf();
 
-    println!("step: a workspace as the tool before the local times left it");
+    println!("step: a workspace without the current layout marker");
     remote.sync(&repo).expect("a pack");
     fs::rename(workspace.join("git/index"), workspace.join("index")).expect("old index");
     fs::remove_dir_all(workspace.join("git")).expect("no git folder");
     fs::remove_file(workspace.join("version")).expect("no version file");
+    fs::remove_file(workspace.join("layout-version")).expect("no layout marker");
     fs::remove_file(src.join(".git")).expect("no .git file");
+    fs::create_dir_all(workspace.join("calls")).expect("calls folder");
+    fs::write(workspace.join("calls/old-call"), "").expect("old call marker");
     for name in ["a.txt", "b.txt"] {
         set_mtime_nanos(&src.join(name), LOCAL_TIME + 100);
     }
 
-    println!("step: the next call repairs it once");
-    assert_eq!(remote.sync_repaired(&repo).1, Some(Repair::StaleTimes));
-    assert!(!workspace.join("index").exists(), "the index moved");
+    println!("step: the next call replaces it and sends a full sync");
+    assert_eq!(remote.sync_repaired(&repo).1, Some(Repair::StaleTree));
+    assert!(
+        !workspace.join("index").exists(),
+        "the old index was not moved"
+    );
+    assert!(!workspace.join("calls/old-call").exists());
     assert!(workspace.join("git/index").is_file());
+    assert_eq!(
+        fs::read_to_string(workspace.join("layout-version")).expect("layout version"),
+        "1\n"
+    );
     assert_eq!(
         fs::read_to_string(workspace.join("version")).expect("version"),
         "1\n"

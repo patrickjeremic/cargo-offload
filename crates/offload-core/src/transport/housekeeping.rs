@@ -56,7 +56,7 @@ pub struct Housekeeping {
 impl Housekeeping {
     /// The record of a floor that the last check could not reach, in the
     /// state folder: the free space and the floor in KiB.
-    pub const BELOW_FLOOR_FILE: &str = "below-floor";
+    pub const BELOW_FLOOR_FILE: &str = "below-floor-v1";
 
     /// The lock of the floor check, in the state folder. One check runs at
     /// a time; a check that finds it held ends, and `cargo offload gc`
@@ -78,7 +78,7 @@ impl Housekeeping {
     ///    (D-014), the least recently used first. A workspace without
     ///    `last-use` counts from the time of its folder. A workspace whose
     ///    lock another process holds stays: a call uses it.
-    /// 2. Dev shell profiles `envs/<hash>` whose `last-use` is older than
+    /// 2. Dev shell profiles `envs/v1/<hash>` whose `last-use` is older than
     ///    that, unless a build holds their lock. Each call that enters a
     ///    profile updates its `last-use`.
     /// 3. In each repository, under its lock taken exclusive, so after
@@ -242,7 +242,7 @@ hk_floor() {
   hk_measure || return 0
   if [ "$hk_run" = list ]; then hk_free=$((hk_free + hk_freed)); fi
   if [ "$hk_free" -ge "$hk_floor" ]; then
-    if [ "$hk_run" != list ]; then rm -f -- "$root/below-floor"; fi
+    if [ "$hk_run" != list ]; then rm -f -- "$root/below-floor-v1"; fi
     return 0
   fi
   if [ "$hk_run" != check ]; then
@@ -285,12 +285,12 @@ hk_floor() {
 $hk_list
 EOF
   if [ "$hk_free" -ge "$hk_floor" ]; then
-    if [ "$hk_run" != list ]; then rm -f -- "$root/below-floor"; fi
+    if [ "$hk_run" != list ]; then rm -f -- "$root/below-floor-v1"; fi
     return 0
   fi
   if [ "$hk_run" != list ]; then
-    printf '%s %s\n' "$hk_free" "$hk_floor" >"$root/below-floor.$$"
-    mv -f -- "$root/below-floor.$$" "$root/below-floor"
+    printf '%s %s\n' "$hk_free" "$hk_floor" >"$root/below-floor-v1.$$"
+    mv -f -- "$root/below-floor-v1.$$" "$root/below-floor-v1"
   fi
   if [ "$hk_run" != check ]; then
     echo "free space $(hk_kib "$hk_free") stays below the floor $(hk_kib "$hk_floor")"
@@ -309,7 +309,7 @@ hk_floor "$2"
 "#;
 
 /// The warning of the call after a check that could not reach the floor.
-const FLOOR_WARNING: &str = r#"if [ -f "$hk_root/below-floor" ] && read -r hk_free hk_floor <"$hk_root/below-floor"; then
+const FLOOR_WARNING: &str = r#"if [ -f "$hk_root/below-floor-v1" ] && read -r hk_free hk_floor <"$hk_root/below-floor-v1"; then
   echo "cargo-offload: the disk of the remote host has $(hk_kib "$hk_free") free, below the floor of $(hk_kib "$hk_floor"); deleting the target folders of the other workspaces did not free enough" >&2
 fi
 "#;
@@ -345,7 +345,7 @@ while read -r hk_time hk_key; do
 done <<EOF
 $hk_list
 EOF
-for hk_e in "$root"/envs/*; do
+for hk_e in "$root"/envs/v1/*; do
   hk_name "${hk_e##*/}" 32 && [ -d "$hk_e" ] || continue
   hk_time=$(find "$hk_e/last-use" "$hk_e" -prune -printf '%T@\n' 2>/dev/null | head -n 1)
   [ -n "$hk_time" ] || continue
@@ -371,7 +371,7 @@ done
 "#;
 
 /// The repositories of `cargo offload gc`, with `hk_repo_lock`.
-const GC_REPOSITORIES: &str = r#"for hk_r in "$root"/repos/*; do
+const GC_REPOSITORIES: &str = r#"for hk_r in "$root"/repos/v1/*; do
   hk_name "${hk_r##*/}" 64 || continue
   hk_git=$hk_r/repo.git
   [ -d "$hk_git" ] || continue

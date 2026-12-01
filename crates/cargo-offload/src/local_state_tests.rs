@@ -159,6 +159,23 @@ fn host_file_names_hold_no_path_syntax() {
 }
 
 #[test]
+fn another_state_record_version_is_ignored_and_replaced() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("record");
+    write_versioned_state_file(&path, "format 0", "old").expect("old version");
+
+    assert_eq!(
+        read_versioned_state_file(&path, "format 1").expect("read"),
+        None
+    );
+    write_versioned_state_file(&path, "format 1", "new").expect("replace");
+    assert_eq!(
+        read_versioned_state_file(&path, "format 1").expect("read"),
+        Some("new".to_owned())
+    );
+}
+
+#[test]
 fn a_state_file_is_replaced_atomically() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("call-1-2.json");

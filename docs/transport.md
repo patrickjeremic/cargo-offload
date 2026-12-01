@@ -115,7 +115,7 @@ The script opens the file with `exec 9>>"$ws/lock"` before the lock step.
 - The lock stays while any process has descriptor 9 open. The kernel releases it when the last such process exits, also after `SIGKILL`. No stale lock can stay.
 - Cargo, the input watcher, and all other children start with `9>&-`. A background child that keeps descriptor 9 holds the lock after the script exits.
 - A `mkdir` lock and `shlock` are rejected. Both need a stale-owner check with process IDs, and the system can reuse a process ID.
-- After the lock, the script checks that it locked the file at the path: `[ ! -e /dev/fd/9 ] || [ "$ws/lock" -ef /dev/fd/9 ]`. `cargo offload gc` can delete the workspace with its lock file while the script waits between the open and the lock; the script then creates the folder again, opens the new lock file, and locks it. bash reads `/dev/fd/9` from the descriptor itself, dash and busybox sh through the `/dev/fd` of the system; a host without `/dev/fd` keeps the first lock. The loop ends without a retry count, because gc deletes only a workspace unused for 30 days, and the folder that the script creates is new. The dev shell lock `envs/<hash>/lock` on descriptor 8 does the same.
+- After the lock, the script checks that it locked the file at the path: `[ ! -e /dev/fd/9 ] || [ "$ws/lock" -ef /dev/fd/9 ]`. `cargo offload gc` can delete the workspace with its lock file while the script waits between the open and the lock; the script then creates the folder again, opens the new lock file, and locks it. bash reads `/dev/fd/9` from the descriptor itself, dash and busybox sh through the `/dev/fd` of the system; a host without `/dev/fd` keeps the first lock. The loop ends without a retry count, because gc deletes only a workspace unused for 30 days, and the folder that the script creates is new. The dev shell lock `envs/v1/<hash>/lock` on descriptor 8 does the same.
 
 Evidence on `hetzner`, 2026-11-27, two calls 0.3 to 0.5 s apart, each holding the lock for 2 s:
 
@@ -139,7 +139,7 @@ When none of the three tools exists, the script stops with an error that names t
 
 ### Shared and exclusive locks
 
-The repository lock `repos/<repository key>/lock` keeps the prune of `cargo offload gc` away from the syncs. Syncs take it shared, so they still run in parallel; the prune takes it exclusive, so it waits until no sync holds it, and no sync starts while it prunes.
+The repository lock `repos/v1/<repository key>/lock` keeps the prune of `cargo offload gc` away from the syncs. Syncs take it shared, so they still run in parallel; the prune takes it exclusive, so it waits until no sync holds it, and no sync starts while it prunes.
 
 - A Cargo call takes it on descriptor 6 right after the workspace lock and releases it after the source apply, the first after-pack step. It thus covers the check of the assumed snapshots in the guard, the pack read with its thin-pack bases, and the ref update. A prune in between would remove the snapshot that the pack builds on.
 - The guards close descriptor 6, so a dev shell build job does not hold it. The pack reader and the source apply keep it: `git gc --auto` of the source apply can detach, and the detached gc then holds the lock shared until it ends, so the prune never runs beside a gc of git.
@@ -168,7 +168,7 @@ The first line of standard output is a status line from the script:
 | `cargo-offload ready direct <reason>` | All assumptions held; Cargo uses the local `CARGO_HOME` path, the work tree keeps its remote path | Pass the rest of the output through, then warn once for the host |
 | `cargo-offload ready none <reason>` | All assumptions held; Cargo sees no local path | Pass the rest of the output through, then warn once for the host |
 | `cargo-offload ready` | All assumptions held; the script mirrors no path | Pass the rest of the output through |
-| `cargo-offload stale tree` | The confirmed snapshot is missing | Send a full pack, repeat once |
+| `cargo-offload stale tree` | The confirmed snapshot is missing, or the remote workspace of another layout version was deleted and created fresh (D-055) | Send a full pack and all file times, repeat once |
 | `cargo-offload missing rustup` | Plain mode and no `rustup` on the remote host | Ask `[y/N]` (D-012). On yes, repeat once with the install step |
 | `cargo-offload stale env` | The dev shell derivation is missing | Print one line that names the host, `nix copy --derivation`, repeat once |
 | `cargo-offload stale times` | The work tree never had the local times of all files, and the call carries only the changed ones (D-043) | Snapshot again with the times of all files, repeat once |
@@ -318,7 +318,7 @@ The second call starts only after the first one ended; it needs the report of th
 
 Measured on `hetzner` on 2026-11-27, ping 13.5 ms: one call over the shared connection takes about 68 ms. A target sync without changes of a 37-unit project takes about 290 ms with the timestamp rule of [Timestamps](target-sync.md#timestamps).
 
-A repair (`stale tree`, `stale env`, `stale times`, or `missing rustup`) adds one call. It occurs after a wipe, on a new host, after a change of the dev shell, once for a workspace from before the local file times, or once in plain mode on a host without rustup.
+A repair (`stale tree`, `stale env`, `stale times`, or `missing rustup`) adds one call. It occurs after a wipe, on a new host, after a change of the dev shell, once for a current workspace whose file-time marker is missing or of another version, or once in plain mode on a host without rustup.
 
 ### The `missing rustup` repair
 

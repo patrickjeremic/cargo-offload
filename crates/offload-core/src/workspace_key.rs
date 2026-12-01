@@ -41,7 +41,7 @@ impl ClientId {
     }
 }
 
-/// Key of the remote folder of one repository: `repos/<key>/`.
+/// Key of the remote folder of one repository: `repos/v1/<key>/`.
 ///
 /// It hashes the client ID and the absolute path of the common git dir
 /// (`git rev-parse --git-common-dir`), so all worktrees of a repository

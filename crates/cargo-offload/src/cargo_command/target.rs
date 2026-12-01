@@ -32,7 +32,7 @@ use super::local_copy::{
     CopyFile, TargetIndexes, copy_from_siblings, record_files, reflink_or_copy,
 };
 use crate::{
-    local_state::{read_state_file, write_state_file},
+    local_state::{read_versioned_state_file, write_versioned_state_file},
     sync::snapshot::{CACHE_TAG, CACHE_TAG_SIGNATURE, is_tagged},
 };
 
@@ -53,11 +53,13 @@ const CARGO_LOCKS: [(&str, LockMode); 3] = [
 /// worktree, with the local time of the last call whose sync finished. The
 /// next call removes the remote call markers up to it (D-039).
 const RECORD_DIR: &str = "target-sync";
+const RECORD_HEADER: &str = "cargo-offload target sync 1";
 
 /// Folder of the folder records in the local state folder: one file for
 /// each worktree, with the target folder that the last target report named
 /// in the worktree, relative to it. The snapshot leaves it out (D-040).
 const FOLDER_RECORD_DIR: &str = "target-folder";
+const FOLDER_RECORD_HEADER: &str = "cargo-offload target folder 1";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LockMode {
@@ -185,10 +187,9 @@ impl LocalTarget {
     /// record that holds no call time counts as none: the next call then
     /// removes no marker.
     pub fn synced_through(&self) -> Result<Option<CallTime>, TargetSyncError> {
-        let text = read_state_file(&self.record).map_err(TargetSyncError::record(
-            "read the sync record",
-            &self.record,
-        ))?;
+        let text = read_versioned_state_file(&self.record, RECORD_HEADER).map_err(
+            TargetSyncError::record("read the sync record", &self.record),
+        )?;
         Ok(text.as_deref().and_then(CallTime::parse))
     }
 
@@ -199,10 +200,9 @@ impl LocalTarget {
     /// empty link without a tag. A record that holds no relative path of
     /// plain names counts as none.
     pub fn known_folders(&self) -> Result<Vec<PathBuf>, TargetSyncError> {
-        let text = read_state_file(&self.folder_record).map_err(TargetSyncError::record(
-            "read the folder record",
-            &self.folder_record,
-        ))?;
+        let text = read_versioned_state_file(&self.folder_record, FOLDER_RECORD_HEADER).map_err(
+            TargetSyncError::record("read the folder record", &self.folder_record),
+        )?;
         let mbx = match &self.creation {
             TargetCreation::Mbx { target_dir, .. } => target_dir
                 .strip_prefix(&self.worktree)
@@ -226,26 +226,24 @@ impl LocalTarget {
 
     /// Records that the sync of the call at `call` finished.
     fn record_synced(&self, call: CallTime) -> Result<(), TargetSyncError> {
-        write_state_file(&self.record, &call.to_string()).map_err(TargetSyncError::record(
-            "write the sync record",
-            &self.record,
-        ))
+        write_versioned_state_file(&self.record, RECORD_HEADER, &call.to_string()).map_err(
+            TargetSyncError::record("write the sync record", &self.record),
+        )
     }
 
     /// Records `folder`, relative to the worktree, as the target folder of
     /// the last report.
     fn record_folder(&self, folder: &str) -> Result<(), TargetSyncError> {
-        if read_state_file(&self.folder_record)
+        if read_versioned_state_file(&self.folder_record, FOLDER_RECORD_HEADER)
             .ok()
             .flatten()
             .is_some_and(|recorded| recorded == folder)
         {
             return Ok(());
         }
-        write_state_file(&self.folder_record, folder).map_err(TargetSyncError::record(
-            "write the folder record",
-            &self.folder_record,
-        ))
+        write_versioned_state_file(&self.folder_record, FOLDER_RECORD_HEADER, folder).map_err(
+            TargetSyncError::record("write the folder record", &self.folder_record),
+        )
     }
 
     /// Creates the target folder `dir` when it is missing: with mbx, as

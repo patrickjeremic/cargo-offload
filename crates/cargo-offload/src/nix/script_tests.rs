@@ -25,6 +25,7 @@ use tempfile::TempDir;
 
 use crate::{
     dashboard::Publisher,
+    runner::ProcessGroup,
     runner::{CallOutput, CallStop, LocalStreams, RunError, RunOutcome, run},
 };
 
@@ -120,7 +121,7 @@ impl Remote {
 [ "$1" = develop ] || exit 64
 if [ "$3" = --profile ]; then
   printf 'develop\n' >'{events_str}'
-  read -r answer <'{gate_str}'
+  read -r answer <'{gate_str}' || exit 1
   printf 'built\n' >'{events_str}'
   echo 'fake nix: build done' >&2
   [ "$answer" = go ] || exit 3
@@ -139,7 +140,7 @@ exec "$@"
         // file `gc-envs`, which it removes, it first deletes the profile
         // folder with its lock file, as `cargo offload gc` does between the
         // open of the lock file and the lock.
-        let (gc_envs, env_dir) = (path("gc-envs"), path(Self::ROOT).join("envs").join(HASH));
+        let (gc_envs, env_dir) = (path("gc-envs"), path(Self::ROOT).join("envs/v1").join(HASH));
         let (gc_envs, env_dir) = (path_str(&gc_envs), path_str(&env_dir));
         fake(
             &bin,
@@ -312,7 +313,7 @@ exec "$@"
     }
 
     fn profile(&self) -> PathBuf {
-        self.root().join("envs").join(HASH).join("profile")
+        self.root().join("envs/v1").join(HASH).join("profile")
     }
 }
 
@@ -384,7 +385,7 @@ fn existing_profile_is_entered_and_linked_from_the_workspace() {
         )
     );
     assert_eq!(remote.stderr(), "", "no phase line without a build");
-    let env_dir = remote.root().join("envs").join(HASH);
+    let env_dir = remote.root().join("envs/v1").join(HASH);
     assert!(env_dir.join("last-use").is_file());
     let ws = remote.root().join("ws");
     let link = fs::read_dir(&ws)
@@ -394,7 +395,7 @@ fn existing_profile_is_entered_and_linked_from_the_workspace() {
         .expect("one workspace");
     assert_eq!(
         fs::read_link(link).expect("env link"),
-        Path::new(&format!("../../envs/{HASH}/profile"))
+        Path::new(&format!("../../envs/v1/{HASH}/profile"))
     );
 }
 
@@ -500,6 +501,7 @@ fn an_end_of_input_during_the_pack_read_stops_the_build() {
         .stdout(Stdio::null())
         .spawn()
         .expect("start the call");
+    let group = ProcessGroup::new(&call);
     let mut stdin = call.stdin.take().expect("piped");
     stdin.write_all(&script.stdin_prefix()).expect("script");
     stdin
@@ -511,6 +513,7 @@ fn an_end_of_input_during_the_pack_read_stops_the_build() {
     drop(stdin);
     println!("step: wait for the end of the call");
     let status = call.wait().expect("wait");
+    group.disarm();
     assert!(!status.success(), "{status}");
 
     // The path of the fake `nix` is unique to this test, and the script

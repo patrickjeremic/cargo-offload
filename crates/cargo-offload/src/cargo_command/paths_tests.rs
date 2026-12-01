@@ -52,7 +52,7 @@ fn each_host_warns_once_for_each_fallback() {
         "a fallback after the namespace warns again"
     );
     let record = fs::read_to_string(temp.path().join("path-method/a")).expect("record");
-    assert_eq!(record, "none mount\n");
+    assert_eq!(record, "cargo-offload path method 1\nnone mount\n");
 }
 
 #[test]

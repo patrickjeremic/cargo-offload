@@ -3,7 +3,7 @@
 //!
 //! See `docs/environment.md`, section "Realisation on the remote host". The
 //! host keeps one profile for each dev shell derivation in
-//! `<root>/envs/<derivation hash>/profile`, shared by all workspaces
+//! `<root>/envs/v1/<derivation hash>/profile`, shared by all workspaces
 //! (D-019). Every value goes into the step text as a [`ShellWord`]; the rest
 //! is fixed text of this module.
 
@@ -150,16 +150,16 @@ impl Error for DerivationPathError {}
 /// .command_prefix(nix.command_prefix())
 /// .build();
 /// assert!(script.as_str().contains(
-///     r#"'nix' 'develop' "$HOME"/'.cache/cargo-offload/envs/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' 'cargo' 'build'"#
+///     r#"'nix' 'develop' "$HOME"/'.cache/cargo-offload/envs/v1/0c8k3gdsx5h4ac0pnbgk1f8w0rsckkxc/profile' '-c' 'env' 'MBX_SHARE_OUT_DIR=0' 'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' 'CARGO_TERM_PROGRESS_WIDTH=100' 'cargo' 'build'"#
 /// ));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct NixSteps {
-    /// `<root>/envs/<derivation hash>`: the profile, its lock, and its
+    /// `<root>/envs/v1/<derivation hash>`: the profile, its lock, and its
     /// last-use time.
     env_dir: ShellWord,
-    /// `<root>/envs/<derivation hash>/profile`.
+    /// `<root>/envs/v1/<derivation hash>/profile`.
     profile: ShellWord,
     drv: ShellWord,
     /// `<root>/ws/<worktree key>/env`.
@@ -181,13 +181,13 @@ impl NixSteps {
         drv: &StoreDerivation,
     ) -> Result<Self, QuoteError> {
         let hash = drv.hash();
-        let env_dir = format!("{root}/envs/{hash}");
+        let env_dir = format!("{root}/envs/v1/{hash}");
         Ok(Self {
             env_dir: ShellWord::home_path(&env_dir)?,
             profile: ShellWord::home_path(&format!("{env_dir}/profile"))?,
             drv: ShellWord::quote(drv.as_str())?,
             env_link: ShellWord::home_path(&format!("{root}/ws/{}/env", worktree.as_str()))?,
-            link_target: ShellWord::quote(&format!("../../envs/{hash}/profile"))?,
+            link_target: ShellWord::quote(&format!("../../envs/v1/{hash}/profile"))?,
         })
     }
 
@@ -199,7 +199,7 @@ impl NixSteps {
     /// runs while the pack uploads (D-034). [`realise`](Self::realise)
     /// waits for the job.
     ///
-    /// The job holds the dev shell lock `envs/<hash>/lock` on descriptor 8,
+    /// The job holds the dev shell lock `envs/v1/<hash>/lock` on descriptor 8,
     /// with the lock tools of the workspace lock, and checks for the profile
     /// again under the lock, so a dev shell builds once, also when calls of
     /// several workspaces start together (D-019). It reads `/dev/null`,

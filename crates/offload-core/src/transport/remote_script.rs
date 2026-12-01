@@ -705,7 +705,22 @@ impl ScriptBuilder {
             &[
                 "if ",
                 &lock_holds_file(9, &format!("\"$ws/{}\"", RemoteScript::LOCK_FILE)),
-                "; then break; fi\ndone",
+                "; then",
+            ],
+        );
+        text.push_str(
+            "  layout=$(cat -- \"$ws/layout-version\" 2>/dev/null) || :\n\
+             if [ \"$layout\" = 1 ]; then break; fi\n\
+             if [ -n \"$layout\" ] || [ -e \"$ws/last-use\" ]; then\n\
+             rm -rf -- \"$ws\"\n\
+             mkdir -p -- \"$ws\"\n\
+             printf '%s\\n' 1 >\"$ws/layout-version\"\n",
+        );
+        push_line(
+            &mut text,
+            &[
+                "    printf '%s\\n' 'cargo-offload stale tree'\n    exit 0\n  fi\n  \
+                 printf '%s\\n' 1 >\"$ws/layout-version\"\n  break\nfi\ndone",
             ],
         );
         let guard_redirects = match &self.source_apply {

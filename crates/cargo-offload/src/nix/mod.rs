@@ -21,10 +21,11 @@ use offload_core::{SshCall, SshOptions, StoreDerivation, WorktreeKey};
 
 use crate::{
     cli::Host,
-    local_state::{host_file_name, read_state_file, write_state_file},
+    local_state::{host_file_name, read_versioned_state_file, write_versioned_state_file},
 };
 
 const FLAKE_FILE: &str = "flake.nix";
+const STATE_HEADER: &str = "cargo-offload nix state 1";
 
 /// Folder of the cached remote systems in the local state folder: one file
 /// for each host.
@@ -352,7 +353,7 @@ impl NixState {
 /// The content of a Nix state file without its newline, or `None` when the
 /// file does not exist.
 fn read_state(path: &Path) -> Result<Option<String>, NixError> {
-    read_state_file(path).map_err(|source| NixError::Io {
+    read_versioned_state_file(path, STATE_HEADER).map_err(|source| NixError::Io {
         action: "read the Nix state",
         path: path.to_path_buf(),
         source,
@@ -361,7 +362,7 @@ fn read_state(path: &Path) -> Result<Option<String>, NixError> {
 
 /// Stores `value` in the Nix state file `path`; see [`write_state_file`].
 fn write_state(path: &Path, value: &str) -> Result<(), NixError> {
-    write_state_file(path, value).map_err(|source| NixError::Io {
+    write_versioned_state_file(path, STATE_HEADER, value).map_err(|source| NixError::Io {
         action: "store the Nix state",
         path: path.to_path_buf(),
         source,

@@ -12,12 +12,15 @@ use offload_core::PathMethod;
 
 use crate::{
     cli::Host,
-    local_state::{LocalStateError, host_file_name, read_state_file, write_state_file},
+    local_state::{
+        LocalStateError, host_file_name, read_versioned_state_file, write_versioned_state_file,
+    },
 };
 
 /// Folder of the last reported path method of each host in the local
 /// state folder: one file for each host.
 const METHOD_DIR: &str = "path-method";
+const METHOD_HEADER: &str = "cargo-offload path method 1";
 
 /// The local `CARGO_HOME` as Cargo finds it: `CARGO_HOME` when it is set
 /// and not empty, relative to `current_dir`; else `$HOME/.cargo`. `None`
@@ -69,13 +72,14 @@ impl PathMethods {
                 source,
             }
         };
-        let last = read_state_file(&path)
+        let last = read_versioned_state_file(&path, METHOD_HEADER)
             .map_err(io_error("read the path method"))?
             .and_then(|text| PathMethod::parse(text.as_bytes()));
         if last == Some(method) {
             return Ok(None);
         }
-        write_state_file(&path, &method.to_string()).map_err(io_error("store the path method"))?;
+        write_versioned_state_file(&path, METHOD_HEADER, &method.to_string())
+            .map_err(io_error("store the path method"))?;
         Ok(match method {
             PathMethod::Namespace => None,
             PathMethod::Direct(_) | PathMethod::Unmirrored(_) => Some(PathWarning {

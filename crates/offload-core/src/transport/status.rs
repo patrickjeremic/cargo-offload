@@ -44,9 +44,10 @@ pub enum Status {
 }
 
 /// An assumption of the client that the remote host did not meet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Repair {
-    /// The confirmed snapshot is missing on the remote host.
+    /// The confirmed snapshot is missing, or the workspace of another
+    /// layout version was replaced (D-055).
     StaleTree,
     /// The dev shell derivation is missing on the remote host.
     StaleEnv,

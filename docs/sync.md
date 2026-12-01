@@ -16,9 +16,9 @@ The tool keeps its own git state in two places, so that all worktrees of a repos
 
 | State | Place | Shared by |
 |---|---|---|
-| Object folder | `<common git dir>/cargo-offload/objects` | All worktrees of the repository |
-| Index | `<git dir>/cargo-offload/index` | One worktree |
-| Indexes of the other sources | `<git dir>/cargo-offload/sources/<key>/index` | One worktree |
+| Object folder | `<common git dir>/cargo-offload/v1/objects` | All worktrees of the repository |
+| Index | `<git dir>/cargo-offload/v1/index` | One worktree |
+| Indexes of the other sources | `<git dir>/cargo-offload/v1/sources/<key>/index` | One worktree |
 
 `<common git dir>` is the folder that `git rev-parse --git-common-dir` prints. `<git dir>` is the folder that `git rev-parse --git-dir` prints.
 
@@ -26,8 +26,8 @@ For each snapshot, the tool runs git with these variables:
 
 | Variable | Value |
 |---|---|
-| `GIT_INDEX_FILE` | `<git dir>/cargo-offload/index` |
-| `GIT_OBJECT_DIRECTORY` | `<common git dir>/cargo-offload/objects` |
+| `GIT_INDEX_FILE` | `<git dir>/cargo-offload/v1/index` |
+| `GIT_OBJECT_DIRECTORY` | `<common git dir>/cargo-offload/v1/objects` |
 | `GIT_ALTERNATE_OBJECT_DIRECTORIES` | the object folder of the user repository, and those of the repositories of the other sources |
 
 Then it runs `git ls-files`, `git add -A` without the Cargo target folders and the nested repositories, `git write-tree`, and `git commit-tree`. A nested repository and the path dependencies outside the repository are sources of their own, each with its own index, whose trees join the snapshot (see [Submodules](#submodules) and [Path dependencies outside the repository](#path-dependencies-outside-the-repository)).
@@ -75,7 +75,7 @@ Both reduced packs applied correctly into the shared bare repository on `hetzner
 
 ## Apply on the remote host
 
-The remote host keeps one bare repository for each repository, `repos/<repository key>/repo.git`. Each worktree has its own work tree, index, and ref. See [Remote layout](architecture.md#remote-layout).
+The remote host keeps one bare repository for each repository, `repos/v1/<repository key>/repo.git`. Each worktree has its own work tree, index, and ref. See [Remote layout](architecture.md#remote-layout).
 
 The remote script indexes the pack into the shared `repo.git` and updates `refs/offload/<worktree key>`. Then it runs `git read-tree --reset -u <snapshot>` with `GIT_INDEX_FILE` set to the index of that worktree, `ws/<worktree key>/git/index`, and `GIT_WORK_TREE` set to its work tree. It writes the `.git` file of the work tree and sets the local file times that the call carries (see [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host)). The outside tree goes into `ws/<worktree key>/outside/` in the same way (see [Path dependencies outside the repository](#path-dependencies-outside-the-repository)).
 
@@ -102,7 +102,7 @@ The client records, for each host and repository, the last snapshot that the rem
 - Each call names the snapshots that it assumes. The remote script checks that `repo.git` has each of them.
 - When it does not, the script answers `stale tree`. The client then forgets all confirmed snapshots of that host, sends a full pack, and repeats the call once. Without the forget step, every later call would assume the missing snapshot again.
 - A full pack has no prerequisite. A second `stale tree` is therefore an error and not a retry. This bound follows from the protocol, not from a tunable limit.
-- The record is the file `<common git dir>/cargo-offload/confirmed/<host>.snapshots`, with one line `<worktree key> <snapshot>` for each worktree. The client changes it under the lock file `<host>.lock`, writes a temporary file, and renames it over the record. Two worktrees that confirm at the same time therefore both keep their line.
+- The record is the file `<common git dir>/cargo-offload/v1/confirmed/<host>.snapshots`, with the header `cargo-offload confirmed snapshots 1`, then one line `<worktree key> <snapshot>` for each worktree. Another version or a record that does not parse counts as no confirmations and is replaced (D-055). The client changes it under the lock file `<host>.lock`, writes a temporary file, and renames it over the record. Two worktrees that confirm at the same time therefore both keep their line.
 - In the file name, the host keeps ASCII letters, digits, `-`, `_`, `@`, and `.`. Every other byte, and a leading `.`, become `%` and two hex digits.
 
 ### Objects removed by `git gc` of the user
@@ -125,8 +125,8 @@ Checked on 2026-11-27 with git 2.54.0, after `git add`, `git reset`, and `git gc
 
 - A nested repository is a folder that is the top of a work tree of its own: an initialized submodule, or another repository inside the worktree. `git ls-files --others` lists it as `<folder>/`, or the tool index holds it as a gitlink from a snapshot before; `git rev-parse --show-toplevel` in the folder names the folder itself.
 - `git add` of the parent leaves it out with an excluding pathspec, and `git rm --cached` removes a gitlink of it from the tool index. git therefore never needs a commit of it, so a nested repository without a commit works as well.
-- The nested repository is a source of its own: git hashes its files on disk with its own index, `<git dir>/cargo-offload/sources/<key>/index`, its ignore rules, its target folders, and its uncommitted and untracked files, as for the worktree. The key hashes its absolute path. Its own nested repositories follow in the same way, so submodules of submodules work.
-- The client joins the tree of each source into the tree of its parent with an index of its own (`<git dir>/cargo-offload/join-index`): `git read-tree <parent tree>`, then `git read-tree --prefix=<folder>/ <tree>` for each nested repository, then `git write-tree`. A repository without a nested repository needs no join.
+- The nested repository is a source of its own: git hashes its files on disk with its own index, `<git dir>/cargo-offload/v1/sources/<key>/index`, its ignore rules, its target folders, and its uncommitted and untracked files, as for the worktree. The key hashes its absolute path. Its own nested repositories follow in the same way, so submodules of submodules work.
+- The client joins the tree of each source into the tree of its parent with an index of its own (`<git dir>/cargo-offload/v1/join-index`): `git read-tree <parent tree>`, then `git read-tree --prefix=<folder>/ <tree>` for each nested repository, then `git write-tree`. A repository without a nested repository needs no join.
 - The object folder of each nested repository is an alternate of every git call of the snapshot and of the pack, so a blob that it holds is never copied into the tool objects.
 - The times of its files carry their path below the worktree (D-043).
 - The snapshot removes the index of a source that it did not use, so a source that comes back gets the times of all its files.

@@ -32,7 +32,7 @@ use super::{
 use crate::{cli::Host, sync::confirmed::ConfirmedSnapshots};
 
 /// Folder of the tool state inside a git dir.
-const TOOL_DIR: &str = "cargo-offload";
+const TOOL_DIR: &str = "cargo-offload/v1";
 
 /// The exit code of git after a fatal error (`die()`).
 pub(super) const GIT_FATAL: i32 = 128;

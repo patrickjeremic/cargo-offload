@@ -44,10 +44,10 @@ The client therefore does not wait for the evaluation (D-021):
 
 ### Realisation on the remote host
 
-The host keeps one profile for each derivation, `envs/<derivation hash>/profile`, shared by all workspaces (D-019). Each call carries the derivation path. Before the pack read, the remote script does one of these:
+The host keeps one profile for each derivation, `envs/v1/<derivation hash>/profile`, shared by all workspaces (D-019). Each call carries the derivation path. Before the pack read, the remote script does one of these:
 
 1. The profile of that derivation exists: start nothing. After the pack read, enter the profile.
-2. The derivation is in the remote store: start the dev shell build as a background job, then read the pack. The build and the upload run at the same time (D-034). The job takes the lock `envs/<derivation hash>/lock` and runs `nix develop <drv> --profile envs/<derivation hash>/profile -c true`, unless a parallel call made the profile first. After the pack read, the script waits for the job, then enters the profile.
+2. The derivation is in the remote store: start the dev shell build as a background job, then read the pack. The build and the upload run at the same time (D-034). The job takes the lock `envs/v1/<derivation hash>/lock` and runs `nix develop <drv> --profile envs/v1/<derivation hash>/profile -c true`, unless a parallel call made the profile first. After the pack read, the script waits for the job, then enters the profile.
 3. The derivation is not in the remote store: answer `stale env`. The client prints `cargo-offload: <host> does not have this dev shell yet; sending its recipe`, runs `nix copy --derivation --to ssh-ng://<host>`, and repeats the call once. The repeated call then starts the build as in step 2.
 
 The remote script writes short phase lines on standard error. The tool reads no Nix log format (D-034).
@@ -67,7 +67,7 @@ The remote script writes short phase lines on standard error. The tool reads no 
 - The job runs the lock tool and `nix develop` in the background and waits for each. A shell runs a trap only after its foreground child ends, so a waiting lock tool would delay the stop.
 - The lock makes a dev shell build once, also when two worktrees start at the same time. The job of the second call waits for the lock, finds the profile, and ends.
 - When the profile is gone at the end of the wait, the script builds it in the foreground under the same lock.
-- Each call updates `envs/<derivation hash>/last-use` and points `ws/<worktree key>/env` to the profile.
+- Each call updates `envs/v1/<derivation hash>/last-use` and points `ws/<worktree key>/env` to the profile.
 - The profile is a GC root, so Nix garbage collection keeps the dev shell.
 - The first realisation of a dev shell on a host can fetch the nixpkgs registry entry, because `nix develop` looks up the shell that it starts. On `hetzner` on 2026-11-27 it printed `unpacking 'https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst' into the Git cache...` once. Entering an existing profile fetched nothing.
 - The client sets no own timeout on the evaluation (D-033). The network stall limits of Nix and Ctrl-C bound it.

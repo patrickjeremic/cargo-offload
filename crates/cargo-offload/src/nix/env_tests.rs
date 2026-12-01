@@ -171,6 +171,46 @@ fn remote_system_is_asked_once_for_each_host() {
 }
 
 #[test]
+fn another_nix_state_version_is_ignored_and_replaced() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = NixState::new(dir.path().join("state"));
+    let system_path = dir.path().join("state/nix-system/box");
+    fs::create_dir_all(system_path.parent().expect("parent")).expect("system folder");
+    fs::write(&system_path, "cargo-offload nix state 0\nold-system\n").expect("old system");
+
+    let queried = state
+        .remote_system(&host("box"), SystemQuery::Nix, || {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg("echo x86_64-linux");
+            command
+        })
+        .expect("another version is queried again");
+    assert_eq!(queried, system("x86_64-linux"));
+    assert!(
+        fs::read_to_string(&system_path)
+            .expect("new system")
+            .starts_with("cargo-offload nix state 1\n")
+    );
+
+    let worktree = worktree("/w/main");
+    let system = system("x86_64-linux");
+    let drv_path = dir
+        .path()
+        .join("state/nix-drv")
+        .join(worktree.as_str())
+        .join(system.as_str());
+    fs::create_dir_all(drv_path.parent().expect("parent")).expect("drv folder");
+    fs::write(&drv_path, "cargo-offload nix state 0\nold-drv\n").expect("old drv");
+    assert_eq!(state.last_known(&worktree, &system).expect("read"), None);
+    let drv = StoreDerivation::parse(DRV).expect("valid");
+    state.remember(&worktree, &system, &drv).expect("replace");
+    assert_eq!(
+        state.last_known(&worktree, &system).expect("read"),
+        Some(drv)
+    );
+}
+
+#[test]
 fn unexpected_system_answer_is_an_error_and_not_cached() {
     let dir = TempDir::new().expect("temp dir");
     let state = NixState::new(dir.path().join("state"));

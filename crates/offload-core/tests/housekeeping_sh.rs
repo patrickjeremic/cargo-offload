@@ -27,6 +27,9 @@ use offload_core::{
 };
 use tempfile::TempDir;
 
+mod support;
+use support::ProcessGroup;
+
 /// The fixed clock of the remote host, in seconds since the Unix epoch.
 const NOW: u64 = 2_000_000_000;
 const DAY: u64 = 24 * 60 * 60;
@@ -88,7 +91,7 @@ while read -r t; do [ -d "$t" ] || free=$((free + step)); done <"$FAKE_DF_DIR/ta
 if [ -e "$FAKE_DF_DIR/gate" ]; then
   rm -f "$FAKE_DF_DIR/gate"
   echo started >"$FAKE_DF_DIR/events"
-  read -r _ <"$FAKE_DF_DIR/go"
+  read -r _ <"$FAKE_DF_DIR/go" || exit 1
 fi
 echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
 echo "fake $total $((total - free)) $free 50% /"
@@ -159,6 +162,7 @@ impl Host {
         fs::create_dir_all(target.join("debug")).expect("target");
         fs::write(target.join("debug").join("app"), b"binary").expect("artifact");
         fs::write(ws.join("target"), format!("{}\n", target.display())).expect("record");
+        fs::write(ws.join("layout-version"), "1\n").expect("current layout");
         fs::write(ws.join("last-use"), b"").expect("last-use");
         set_age(&ws.join("last-use"), age);
         target
@@ -166,7 +170,7 @@ impl Host {
 
     /// A dev shell profile folder whose `last-use` is `age` seconds old.
     fn profile(&self, hash: &str, age: u64) -> PathBuf {
-        let env = self.root.join("envs").join(hash);
+        let env = self.root.join("envs/v1").join(hash);
         fs::create_dir_all(&env).expect("env");
         fs::write(env.join("last-use"), b"").expect("last-use");
         set_age(&env.join("last-use"), age);
@@ -219,6 +223,7 @@ impl Host {
 /// which comes when the script and every process that holds them have
 /// ended, then closes standard input and returns the exit status.
 fn finish(mut child: Child) -> Output {
+    let group = ProcessGroup::new(&child);
     let mut stderr = child.stderr.take().expect("piped");
     let errors = thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -234,6 +239,7 @@ fn finish(mut child: Child) -> Output {
         .expect("read stdout");
     let stderr = errors.join().expect("stderr reader");
     let status = child.wait().expect("wait");
+    group.disarm();
     Output {
         status,
         stdout,
@@ -251,11 +257,11 @@ impl Host {
     }
 }
 
-/// A bare repository `repos/<repository>/repo.git` with one commit for each
+/// A bare repository `repos/v1/<repository>/repo.git` with one commit for each
 /// of `refs`, named `refs/offload/<key>`, and one commit without a ref.
 /// Returns the commit of each ref and the unreferenced commit.
 fn repository(host: &Host, repository: &str, refs: &[&str]) -> (PathBuf, Vec<String>, String) {
-    let repo = host.root.join("repos").join(repository).join("repo.git");
+    let repo = host.root.join("repos/v1").join(repository).join("repo.git");
     fs::create_dir_all(&repo).expect("repo folder");
     git(&repo, &["init", "-q", "--bare"]);
     let tree = git(&repo, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
@@ -343,7 +349,7 @@ impl GcFixture {
 
         host.profile(&"0".repeat(32), LIMIT + 1);
         host.profile(&"1".repeat(32), LIMIT);
-        let not_a_profile = host.root.join("envs").join("scratch");
+        let not_a_profile = host.root.join("envs/v1").join("scratch");
         fs::create_dir_all(&not_a_profile).expect("other folder");
         set_age(&not_a_profile, 100 * DAY);
 
@@ -405,9 +411,9 @@ fn gc_deletes_what_is_unused_for_more_than_30_days_and_prunes_the_repositories()
         ['a', 'b', 'c', 'd', 'e'].map(ws),
         [false, true, true, false, true]
     );
-    let env = |digit: &str| host.root.join("envs").join(digit.repeat(32)).exists();
+    let env = |digit: &str| host.root.join("envs/v1").join(digit.repeat(32)).exists();
     assert_eq!([env("0"), env("1")], [false, true]);
-    assert!(host.root.join("envs").join("scratch").exists());
+    assert!(host.root.join("envs/v1").join("scratch").exists());
     let refs = git(
         &fixture.repo,
         &["for-each-ref", "--format=%(refname)", "refs/offload/"],
@@ -520,7 +526,7 @@ impl FloorCall {
         // A watchdog tick that waits until the script stops it.
         let tick = ScriptCommand::new(word("sh"))
             .arg(word("-c"))
-            .arg(word(r#"read -r _ <"$1""#))
+            .arg(word(r#"read -r _ <"$1" || exit 1"#))
             .arg(word("sh"))
             .arg(path_word(&never));
         RemoteScript::builder(
@@ -654,14 +660,14 @@ fn sync_script(
         ScriptCommand::new(word("true")),
     )
     .pack_reader(wait(
-        r#"echo held >"$1"; read -r _ <"$2""#,
+        r#"echo held >"$1"; read -r _ <"$2" || exit 1"#,
         &[held, release],
     ))
     .source_apply(
         path_word(repository),
         ScriptStep::command(ScriptCommand::new(word("true"))),
     )
-    .watchdog_tick(wait(r#"read -r _ <"$1""#, &[&never]))
+    .watchdog_tick(wait(r#"read -r _ <"$1" || exit 1"#, &[&never]))
     .build()
 }
 
@@ -677,19 +683,6 @@ fn line_reader(stdout: ChildStdout) -> mpsc::Receiver<String> {
         }
     });
     receiver
-}
-
-/// Kills the process group of a started script when the test ends, so a
-/// failed test leaves no waiting sync or gc behind.
-struct Group(u32);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", self.0)])
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 #[test]
@@ -721,7 +714,7 @@ fn syncs_share_the_repository_lock_and_the_prune_waits_for_them() {
             host.start(&sync_script(&host, key, &repository, held, release))
         })
         .collect();
-    let _syncs: Vec<Group> = syncs.iter().map(|sync| Group(sync.id())).collect();
+    let sync_groups: Vec<ProcessGroup> = syncs.iter().map(ProcessGroup::new).collect();
     println!("step: wait until both syncs hold the shared lock");
     for (held, _) in &fifos {
         assert_eq!(read_fifo(held), "held\n");
@@ -732,7 +725,7 @@ fn syncs_share_the_repository_lock_and_the_prune_waits_for_them() {
             .housekeeping()
             .gc_script(GcRun::Delete, HostClock::At(NOW)),
     );
-    let _gc = Group(gc.id());
+    let gc_group = ProcessGroup::new(&gc);
     let lines = line_reader(gc.stdout.take().expect("piped"));
     let inode = fs::metadata(repository.join("lock"))
         .expect("the syncs created the lock")
@@ -746,9 +739,10 @@ fn syncs_share_the_repository_lock_and_the_prune_waits_for_them() {
     }
     assert!(has_object(&repo, &unreferenced));
 
-    for ((_, release), sync) in fifos.iter().zip(syncs) {
+    for ((_, release), (sync, group)) in fifos.iter().zip(syncs.into_iter().zip(sync_groups)) {
         write_fifo(release, "go");
         let output = finish(sync);
+        group.disarm();
         assert!(output.status.success(), "{output:?}");
     }
     println!("step: wait for the prune");
@@ -758,5 +752,6 @@ fn syncs_share_the_repository_lock_and_the_prune_waits_for_them() {
         "gc prunes after the syncs"
     );
     assert!(gc.wait().expect("wait").success());
+    gc_group.disarm();
     assert!(!has_object(&repo, &unreferenced));
 }

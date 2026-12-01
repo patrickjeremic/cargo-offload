@@ -136,10 +136,11 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 
 ```text
 ~/.cache/cargo-offload/
-  repos/<repository key>/
+  repos/v1/<repository key>/
     repo.git/               bare repository: snapshot objects of all worktrees
     lock                    syncs take it shared, the prune of gc exclusive
   ws/<worktree key>/
+    layout-version         remote workspace layout version (1); another version is replaced (D-055)
     git/                    git folder of the work tree: index, HEAD at the snapshot, objects of repo.git through alternates (D-043)
     src/                    work tree; Cargo runs here
       .git                  file that names git/ (D-043)
@@ -150,16 +151,16 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     target                  target folder of the last report (D-043)
     version                 the work tree has had the local times of all files (D-043)
     hashes                  content hash cache of the target sync: inode, size, and file time of each file of the target, with its SHA-256 (D-019)
-    env -> ../../envs/<derivation hash>/profile
+    env -> ../../envs/v1/<derivation hash>/profile
     lock                    serializes calls on this worktree
     root/                   empty mount point of the namespace root (D-026)
     last-use                time of the last call
-  envs/<derivation hash>/
+  envs/v1/<derivation hash>/
     profile                 Nix profile of the dev shell (GC root)
     last-use                time of the last call that used it
     lock                    held by the build of the profile
   floor-lock                held by the free-space floor check
-  below-floor               free space and floor of the last check that could not reach the floor (D-048)
+  below-floor-v1            free space and floor of the last check that could not reach the floor (D-048)
   cargo-home/               crate folder at the local CARGO_HOME path (D-026)
   rustup/                   plain-mode rustup of the tool, only after a yes (D-012)
     home/                   RUSTUP_HOME: toolchains, settings, downloads
@@ -181,8 +182,8 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 `cargo offload gc` runs one remote script over a transfer call, which forwards no agent (D-010). It prints one line for each thing that it deletes and the freed size last; `cargo offload gc --dry-run` prints the same list with `would`, takes no lock that waits, and changes no file. The script prints its own lines, and the tool passes them through and exits with the exit code of the script, or with 255 when the connection fails.
 
 1. Workspaces: each `ws/<worktree key>` whose `last-use` is more than 30 days old by the clock of the host (D-014), the least recently used first. A workspace without `last-use` counts from the time of its folder. The script takes the workspace lock without a wait and holds it while it deletes the folder; a workspace whose lock another process holds stays, with a line that says it is in use.
-2. Dev shell profiles: each `envs/<derivation hash>` whose `last-use` is more than 30 days old, unless a build holds its lock. Each call that enters a profile updates its `last-use`, so this is a profile that no workspace used for 30 days. The deletion removes the Nix GC root; the Nix garbage collection of the host then frees the store paths.
-3. Repositories: for each `repos/<repository key>`, the script takes the repository lock exclusive and so waits for the running syncs (see [Shared and exclusive locks](transport.md#shared-and-exclusive-locks)). It removes the ref `refs/offload/<worktree key>` of each workspace that is gone, then runs `git gc --prune=now`, which removes every object that no remaining worktree ref reaches. The syncs run `git gc --auto` with the two weeks of git (D-024), because a pack stays unreferenced until the ref update of its sync; under the exclusive lock no sync is in flight, so the full prune is safe. A repository without a ref goes whole, except its lock file. The next sync of a worktree whose snapshot went answers `stale tree` and gets a full pack.
+2. Dev shell profiles: each `envs/v1/<derivation hash>` whose `last-use` is more than 30 days old, unless a build holds its lock. Each call that enters a profile updates its `last-use`, so this is a profile that no workspace used for 30 days. The deletion removes the Nix GC root; the Nix garbage collection of the host then frees the store paths.
+3. Repositories: for each `repos/v1/<repository key>`, the script takes the repository lock exclusive and so waits for the running syncs (see [Shared and exclusive locks](transport.md#shared-and-exclusive-locks)). It removes the ref `refs/offload/<worktree key>` of each workspace that is gone, then runs `git gc --prune=now`, which removes every object that no remaining worktree ref reaches. The syncs run `git gc --auto` with the two weeks of git (D-024), because a pack stays unreferenced until the ref update of its sync; under the exclusive lock no sync is in flight, so the full prune is safe. A repository without a ref goes whole, except its lock file. The next sync of a worktree whose snapshot went answers `stale tree` and gets a full pack.
 4. The free-space floor, as after a Cargo call, with no current workspace (see [Free-space floor](target-sync.md#free-space-floor)). gc waits for a floor check that runs.
 
 The script touches only folders whose name is a key or a derivation hash of the tool, and uses GNU `find -printf`, as the target report does.
@@ -195,7 +196,7 @@ The client keeps its state in `$XDG_STATE_HOME/cargo-offload/`, else `~/.local/s
 
 ```text
 ~/.local/state/cargo-offload/
-  client-id                       random ID of this client
+  client-id-v1                    random ID of this client
   path-method/<host>              path method that the host reported last (D-026)
   nix-system/<host>               Nix system of the host
   nix-drv/                        last known dev shell derivation of each worktree and remote system (D-021)
@@ -208,7 +209,31 @@ The client keeps its state in `$XDG_STATE_HOME/cargo-offload/`, else `~/.local/s
 
 - The records and the indexes are written to a temporary file next to them and renamed, so a reader sees a whole file.
 - An index that does not parse counts as missing, and the next sync of its worktree writes a new one; no older format migrates. The indexes grow with the files of the local targets: each update of an index drops the entries whose file changed, and the index of a removed worktree goes when a sibling reads it. See [Content shared across worktrees](target-sync.md#content-shared-across-worktrees).
-- The git state of the snapshots lives in the git dir of the repository, in `cargo-offload/` (see [Source sync](sync.md)).
+- The git state of the snapshots lives in the git dir of the repository, in `cargo-offload/v1/` (see [Source sync](sync.md)).
+
+## Stored format versions
+
+Every format that outlives one binary carries a version and is replaced, never migrated, when another version appears (D-055). All of these records are caches or identities of caches; replacement loses no user data. Lock files contain no data. Cargo, git, Nix, and rustup own the formats of their own stores; the paths below version the tool's use of those stores.
+
+| Format | Location | Version carrier | Behavior on another version |
+|---|---|---|---|
+| Dashboard call state | Runtime `call-<pid>-<start>.json` | JSON `"version": 4` | Ignore the file; remove it once its process is gone and it is older than the finished-call visibility. |
+| Client identity | `client-id-v1` | Filename `v1` | Ignore the old identity and create a fresh random ID; repository and worktree cache keys therefore change. |
+| Last path method | `path-method/<host>` | `cargo-offload path method 1` header | Treat as missing; warn and replace after the next path report. |
+| Remote Nix system | `nix-system/<host>` | `cargo-offload nix state 1` header | Treat as missing, query the host, and replace. |
+| Last known dev shell derivation | `nix-drv/<worktree key>/<system>` | `cargo-offload nix state 1` header | Treat as missing, evaluate locally, and replace after confirmation. |
+| Last finished target sync | `target-sync/<worktree key>` | `cargo-offload target sync 1` header | Treat as no finished sync; replace after the next finished sync. |
+| Last reported target folder | `target-folder/<worktree key>` | `cargo-offload target folder 1` header | Treat as missing; replace after the next target report. |
+| Local target content index | `target-index/<repository key>/<worktree key>` | `cargo-offload target index 1` header | Discard the index; rebuild it from manifests and replace it during the next sync. |
+| Snapshot indexes, source indexes, objects | `<git dir>/cargo-offload/v1/` and `<common git dir>/cargo-offload/v1/` | `v1` path component | Ignore the old tool state and take a fresh full snapshot; git's own object and index formats remain git-managed. |
+| Confirmed snapshots | `<common git dir>/cargo-offload/v1/confirmed/<host>.snapshots` | `cargo-offload confirmed snapshots 1` header | Treat another version or a record that does not parse as no confirmations; the next ready call writes a fresh record and sends a full pack. |
+| Remote workspace layout, including `git/`, `src/`, `outside/`, `calls/`, `settled`, `settled-units`, `target`, `hashes`, `env`, `heartbeats`, and `last-use` | `ws/<worktree key>/` | `ws/<worktree key>/layout-version` = `1` | Under the workspace lock, delete the whole workspace and create it fresh, answer `stale tree`, and let the next call do a full upload. No file moves or content conversion occurs. |
+| Remote file-time state | `ws/<worktree key>/version` | File content `1` | Within the current layout, answer `stale times`; replace the marker and every source time with a full time sync. This is also recovery when a current workspace loses its marker while the client still has a confirmation. |
+| Remote shared repository and refs | `repos/v1/<repository key>/repo.git` | `repos/v1/` path component | Ignore the old repository and initialize a fresh bare repository; missing assumptions cause a full pack. |
+| Remote dev shell profiles | `envs/v1/<derivation hash>/` | `envs/v1/` path component | Ignore the old profile and realise a fresh profile under its own lock. |
+| Free-space floor result | `below-floor-v1` | Filename `v1` | Ignore the old result; the next floor check writes the current result or removes it when the floor holds. |
+
+The old `ws/<worktree key>/index` to `ws/<worktree key>/git/index` move is intentionally absent. A layout replacement removes that old file with the rest of the workspace instead of migrating it.
 
 ## Cross-system use
 

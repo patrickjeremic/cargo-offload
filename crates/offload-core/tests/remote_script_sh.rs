@@ -26,6 +26,9 @@ use offload_core::{
 };
 use tempfile::TempDir;
 
+mod support;
+use support::ProcessGroup;
+
 const SIGTERM: i32 = 15;
 
 fn word(value: &str) -> ShellWord {
@@ -78,7 +81,7 @@ struct Ticks {
 impl Ticks {
     fn command(&self) -> ScriptCommand {
         sh(
-            r#"echo tick >"$1"; read -r _ <"$2"; exit "$3""#,
+            r#"echo tick >"$1"; read -r _ <"$2" || exit 1; exit "$3""#,
             &[self.reach.as_path(), self.pass.as_path()],
         )
         .arg(word(&self.exit_code.to_string()))
@@ -166,6 +169,7 @@ struct Call {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    group: Option<ProcessGroup>,
 }
 
 impl Call {
@@ -191,10 +195,12 @@ impl Call {
             .write_all(&script.stdin_prefix())
             .expect("write script");
         let stdout = BufReader::new(child.stdout.take().expect("piped"));
+        let group = ProcessGroup::new(&child);
         Self {
             child,
             stdin: Some(stdin),
             stdout,
+            group: Some(group),
         }
     }
 
@@ -209,25 +215,15 @@ impl Call {
     }
 
     /// Waits until every holder of standard output has exited, so the long
-    /// child is gone too, then returns the exit status of the script. It
-    /// borrows the call, so the group kill of `Drop` cannot hide a process
-    /// that outlived the script from the assertions after it.
+    /// child is gone too, then returns the exit status of the script. The
+    /// group guard disarms only after that, so it cannot hide a child that
+    /// outlived the script from the assertions after it.
     fn finish(&mut self) -> (String, ExitStatus) {
         let mut rest = String::new();
         self.stdout.read_to_string(&mut rest).expect("read stdout");
         let status = self.child.wait().expect("wait");
+        self.group.take().expect("call is unfinished").disarm();
         (rest, status)
-    }
-}
-
-impl Drop for Call {
-    /// Stops the process group when a test fails half way.
-    fn drop(&mut self) {
-        let group = format!("-{}", self.child.id());
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &group])
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -414,7 +410,10 @@ fn process_with_marker_runs(marker: &Path) -> bool {
 fn no_tick_outlives_the_call() {
     let fixture = Fixture::new();
     let (ticks, release) = (fixture.ticks("ticks"), fixture.fifo("release"));
-    let command = sh(r#"echo started; read -r _ <"$1""#, &[release.as_path()]);
+    let command = sh(
+        r#"echo started; read -r _ <"$1" || exit 1"#,
+        &[release.as_path()],
+    );
     let mut call = Call::start(&fixture.script(command, &ticks));
     assert_eq!(call.read_line(), "cargo-offload ready\n");
     assert_eq!(call.read_line(), "started\n");
@@ -447,7 +446,7 @@ fn two_calls_on_one_workspace_serialize() {
     let release = fixture.fifo("release");
     let first_script = fixture.script(
         sh(
-            r#"echo started; read -r _ <"$1"; echo done"#,
+            r#"echo started; read -r _ <"$1" || exit 1; echo done"#,
             &[release.as_path()],
         ),
         &fixture.ticks("ticks-1"),
@@ -664,17 +663,28 @@ fn script_shells() -> Vec<Vec<&'static str>> {
         .collect()
 }
 
-/// Kills the process group of a call when the test ends: after the script
-/// shell died, its command, watcher, and watchdog still wait.
-struct Group(u32);
+#[test]
+fn dropping_process_group_kills_its_shell_helper() {
+    let fixture = Fixture::new();
+    let gate = fixture.fifo("gate");
+    let _test_side = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .expect("open gate");
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(r#"read -r _ <"$1" || exit 1"#)
+        .arg("sh")
+        .arg(&gate)
+        .process_group(0)
+        .spawn()
+        .expect("sh runs");
+    let group = ProcessGroup::new(&child);
 
-impl Drop for Group {
-    fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", self.0)])
-            .stderr(Stdio::null())
-            .status();
-    }
+    drop(group);
+
+    assert_eq!(child.wait().expect("wait").signal(), Some(9));
 }
 
 /// A `SIGHUP`, `SIGINT`, or `SIGTERM` to the script shell runs every
@@ -695,7 +705,10 @@ fn a_signal_to_the_script_runs_every_cleanup_once_and_ends_it_by_the_signal() {
             let (log, never) = (fixture.root.join("log"), fixture.fifo("never"));
             let cleanup = |entry: &str| ScriptCleanup::command(log_entry(&log, entry));
             let script = fixture
-                .builder(sh(r#"echo started; read -r _ <"$1""#, &[never.as_path()]))
+                .builder(sh(
+                    r#"echo started; read -r _ <"$1" || exit 1"#,
+                    &[never.as_path()],
+                ))
                 .guard(
                     ScriptStep::command(log_entry(&log, "guard")).with_cleanup(cleanup("clean 1")),
                 )
@@ -712,7 +725,7 @@ fn a_signal_to_the_script_runs_every_cleanup_once_and_ends_it_by_the_signal() {
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("shell runs");
-            let _group = Group(child.id());
+            let group = ProcessGroup::new(&child);
             let mut stdin = child.stdin.take().expect("piped");
             stdin
                 .write_all(&script.stdin_prefix())
@@ -730,6 +743,7 @@ fn a_signal_to_the_script_runs_every_cleanup_once_and_ends_it_by_the_signal() {
                 .expect("kill runs");
             assert!(status.success());
             let status = child.wait().expect("wait");
+            group.disarm();
             assert_eq!(status.signal(), Some(number), "{shell:?}: {status}");
             assert_eq!(
                 fs::read_to_string(&log).expect("read log"),
@@ -790,7 +804,7 @@ fn a_call_locks_again_when_gc_deleted_its_workspace_before_the_lock() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("sh runs");
-    let _group = Group(child.id());
+    let group = ProcessGroup::new(&child);
     let mut stdin = child.stdin.take().expect("piped");
     stdin
         .write_all(&script.stdin_prefix())
@@ -803,6 +817,7 @@ fn a_call_locks_again_when_gc_deleted_its_workspace_before_the_lock() {
         .read_to_string(&mut output)
         .expect("read stdout");
     let status = child.wait().expect("wait");
+    group.disarm();
     drop(stdin);
 
     assert_eq!(

@@ -5,6 +5,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
+    os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
 };
@@ -14,6 +15,9 @@ use offload_core::{
     ScriptStep, ShellWord, SourceSync, SyncPlan, TimeScope, WorktreeKey,
 };
 use tempfile::TempDir;
+
+mod support;
+use support::ProcessGroup;
 
 /// Parallel first calls of this many worktrees. Two parallel `git init`
 /// calls on one folder already fail in most rounds; more callers make a
@@ -40,9 +44,7 @@ fn start_gate(ready: &Path, gate: &Path) -> ScriptStep {
     ScriptStep::command(
         ScriptCommand::new(word("sh"))
             .arg(word("-c"))
-            .arg(word(
-                r#"echo ready >"$1"; dd bs=1 count=1 <"$2" >/dev/null 2>&1"#,
-            ))
+            .arg(word(r#"echo ready >"$1"; read -r _ <"$2" || exit 1"#))
             .arg(word("sh"))
             .arg(path(ready))
             .arg(path(gate)),
@@ -93,6 +95,7 @@ fn parallel_first_calls_create_one_repository() {
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
+                .process_group(0)
                 .spawn()
                 .expect("start sh");
             child
@@ -104,6 +107,7 @@ fn parallel_first_calls_create_one_repository() {
             child
         })
         .collect();
+    let groups: Vec<ProcessGroup> = calls.iter().map(ProcessGroup::new).collect();
 
     println!("step: wait until all {WORKTREES} calls reach the gate");
     let mut ready = BufReader::new(ready);
@@ -112,15 +116,17 @@ fn parallel_first_calls_create_one_repository() {
         ready.read_line(&mut line).expect("read ready FIFO");
         assert_eq!(line, "ready\n");
     }
-    gate.write_all(&[b'g'; WORKTREES as usize])
-        .expect("open the gate");
+    for _ in 0..WORKTREES {
+        writeln!(gate).expect("open the gate");
+    }
     println!("step: wait for {WORKTREES} parallel calls");
-    for child in calls {
+    for (child, group) in calls.into_iter().zip(groups) {
         let output = child.wait_with_output().expect("wait for sh");
+        group.disarm();
         assert!(output.status.success(), "{}", output.status);
         assert_eq!(output.stdout, b"cargo-offload stale tree\n");
     }
-    let parent = home.path().join("repos").join(repository.as_str());
+    let parent = home.path().join("repos/v1").join(repository.as_str());
     let mut entries: Vec<_> = fs::read_dir(&parent)
         .expect("repository folder")
         .map(|entry| entry.expect("entry").file_name())

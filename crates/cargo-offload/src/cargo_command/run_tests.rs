@@ -279,7 +279,7 @@ h=${{h##*/}}
 printf 'cargo %s %s %s\n' "$h" "$(pwd -P)" "$*" >>'{log}'
 if [ -e '{ctl}'/block-"$h" ]; then
   printf 'blocked\n' >'{events}'
-  read -r _ <'{never}'
+  read -r _ <'{never}' || exit 1
 fi
 if [ -f '{ctl}'/units ]; then
   while read -r unit content; do
@@ -327,7 +327,7 @@ exit "$(cat '{ctl}'/exit)"
                 r#"printf 'local-nix %s\n' "$*" >>'{log}'
 [ "$1" = path-info ] || exit 64
 if [ -e '{ctl}'/eval-gate ]; then
-  read -r drv <'{gate}'
+  read -r drv <'{gate}' || exit 1
   echo "$drv"
 else
   cat '{ctl}'/eval
@@ -502,7 +502,7 @@ fi
     /// thin pack is stored with its delta bases, so the bytes bound the
     /// sent bytes from above.
     fn remote_packs(&self) -> Vec<(u32, u64)> {
-        let repos = self.path("home/.cache/cargo-offload/repos");
+        let repos = self.path("home/.cache/cargo-offload/repos/v1");
         let mut packs = Vec::new();
         for repo in fs::read_dir(repos).expect("repositories") {
             let pack_dir = repo.expect("entry").path().join("repo.git/objects/pack");
@@ -626,7 +626,7 @@ fn calls_run_in_the_relative_folder_and_pass_the_exit_code_through() {
     assert!(fixture.cargo_home().is_dir());
     assert_eq!(
         fs::read_to_string(fixture.path("state/path-method/test-host")).expect("path method"),
-        "direct userns\n"
+        "cargo-offload path method 1\ndirect userns\n"
     );
 
     println!("step: second call after a one-line edit, Cargo fails");
@@ -670,7 +670,7 @@ fn stale_tree_sends_one_full_pack() {
     let first = fixture.confirmed();
 
     println!("step: the host lost its repository; call after an edit");
-    fs::remove_dir_all(fixture.path("home/.cache/cargo-offload/repos")).expect("wipe");
+    fs::remove_dir_all(fixture.path("home/.cache/cargo-offload/repos/v1")).expect("wipe");
     write(&fixture.app().join("lib.rs"), "fn edited() {}\n");
     assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
 
@@ -843,7 +843,7 @@ fn a_blob_lost_to_git_gc_in_pack_objects_gives_a_full_snapshot() {
     lose_a_blob_of_the_tool_index(&fixture);
 
     println!("step: the host lost its repository, so the full pack reads the blob");
-    fs::remove_dir_all(fixture.path("home/.cache/cargo-offload/repos")).expect("wipe");
+    fs::remove_dir_all(fixture.path("home/.cache/cargo-offload/repos/v1")).expect("wipe");
     assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
 
     assert_eq!(
@@ -1243,7 +1243,7 @@ fn a_unit_of_an_interrupted_call_gets_the_time_of_that_call() {
 fn confirmed_files(fixture: &Fixture) -> String {
     let confirmed = fixture.confirmed();
     let commit = confirmed.last().expect("a confirmed snapshot");
-    let repos = fixture.path("home/.cache/cargo-offload/repos");
+    let repos = fixture.path("home/.cache/cargo-offload/repos/v1");
     let repo = fs::read_dir(repos)
         .expect("repositories")
         .next()

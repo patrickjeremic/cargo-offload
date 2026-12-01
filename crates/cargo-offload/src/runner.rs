@@ -680,6 +680,36 @@ impl Error for RunError {
     }
 }
 
+/// Kills the process group of a shell helper when its test ends.
+#[cfg(test)]
+pub(crate) struct ProcessGroup(u32);
+
+#[cfg(test)]
+impl ProcessGroup {
+    pub(crate) fn new(child: &Child) -> Self {
+        Self(child.id())
+    }
+
+    /// Keeps the guard from signalling a process group ID that the system
+    /// can reuse after the helper and all its children have exited.
+    pub(crate) fn disarm(mut self) {
+        self.0 = 0;
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if self.0 == 0 {
+            return;
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0)])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 #[cfg(test)]
 #[path = "runner_tests.rs"]
 mod tests;

@@ -18,6 +18,8 @@ use offload_core::{CommitId, WorktreeKey};
 
 use crate::cli::Host;
 
+const HEADER: &str = "cargo-offload confirmed snapshots 1";
+
 /// The record of one host for one repository.
 #[derive(Debug)]
 pub struct ConfirmedSnapshots {
@@ -37,7 +39,8 @@ impl ConfirmedSnapshots {
     }
 
     /// The confirmed snapshots of all worktrees, sorted and without
-    /// duplicates. A missing record holds none.
+    /// duplicates. A missing, unreadable, or other-version record holds
+    /// none (D-055).
     ///
     /// The writer replaces the file with a rename, so a read without the
     /// lock sees the old or the new record, never a mix.
@@ -93,7 +96,7 @@ impl ConfirmedSnapshots {
 
         let mut entries = self.read()?;
         change(&mut entries);
-        let mut text = String::new();
+        let mut text = format!("{HEADER}\n");
         for (worktree, snapshot) in &entries {
             text.push_str(worktree);
             text.push(' ');
@@ -118,7 +121,11 @@ impl ConfirmedSnapshots {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Entries::new()),
             Err(error) => return Err(self.io_error("read the file", &record)(error)),
         };
-        text.lines()
+        let mut lines = text.lines();
+        if lines.next() != Some(HEADER) {
+            return Ok(Entries::new());
+        }
+        Ok(lines
             .map(|line| {
                 let (worktree, snapshot) = line.split_once(' ')?;
                 let key = worktree.len() == 64
@@ -129,7 +136,7 @@ impl ConfirmedSnapshots {
                 key.then(|| (worktree.to_owned(), snapshot))
             })
             .collect::<Option<Entries>>()
-            .ok_or(ConfirmedError::Corrupt(record))
+            .unwrap_or_default())
     }
 
     /// `<host>.<kind>`. No kind is a suffix of another, so the files of two
@@ -176,8 +183,6 @@ fn file_name(host: &str) -> String {
 /// A record that the client cannot read or write.
 #[derive(Debug)]
 pub enum ConfirmedError {
-    /// A line is not a worktree key and a commit ID.
-    Corrupt(PathBuf),
     /// A file system call failed.
     Io {
         action: &'static str,
@@ -189,12 +194,6 @@ pub enum ConfirmedError {
 impl Display for ConfirmedError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Corrupt(path) => write!(
-                f,
-                "the record of confirmed snapshots {} is corrupt; delete it, the next call \
-                 then sends a full pack",
-                path.display()
-            ),
             Self::Io { action, path, .. } => {
                 write!(f, "confirmed snapshots: cannot {action} {}", path.display())
             }
@@ -205,7 +204,6 @@ impl Display for ConfirmedError {
 impl Error for ConfirmedError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Corrupt(_) => None,
             Self::Io { source, .. } => Some(source),
         }
     }

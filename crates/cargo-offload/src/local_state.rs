@@ -17,7 +17,7 @@ use std::{
 use offload_core::{ClientId, ControlDir, ControlDirError};
 
 const APP_DIR: &str = "cargo-offload";
-const CLIENT_ID_FILE: &str = "client-id";
+const CLIENT_ID_FILE: &str = "client-id-v1";
 
 /// Folder of the local state: `$XDG_STATE_HOME/cargo-offload/`, else
 /// `$HOME/.local/state/cargo-offload/`.
@@ -176,6 +176,18 @@ pub(crate) fn read_state_file(path: &Path) -> io::Result<Option<String>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Reads the value of a record with `header`. Another version, including
+/// an unversioned record, counts as missing (D-055).
+pub(crate) fn read_versioned_state_file(path: &Path, header: &str) -> io::Result<Option<String>> {
+    let prefix = format!("{header}\n");
+    Ok(read_state_file(path)?.and_then(|text| text.strip_prefix(&prefix).map(str::to_owned)))
+}
+
+/// Writes a record with its format `header`; see [`write_state_file`].
+pub(crate) fn write_versioned_state_file(path: &Path, header: &str, value: &str) -> io::Result<()> {
+    write_state_file(path, &format!("{header}\n{value}"))
 }
 
 /// Writes `value` and a newline to a temporary file next to `path`, syncs

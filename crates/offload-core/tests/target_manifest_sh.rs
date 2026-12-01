@@ -27,6 +27,9 @@ use offload_core::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod support;
+use support::ProcessGroup;
+
 const SYNCED_CALL: u64 = 5;
 const EARLIER_CALL: u64 = 20;
 const THIS_CALL: u64 = 30;
@@ -161,11 +164,13 @@ impl Host {
             .process_group(0)
             .spawn()
             .expect("sh runs");
+        let group = ProcessGroup::new(&child);
         let mut stdin = child.stdin.take().expect("piped");
         stdin
             .write_all(&script.stdin_prefix())
             .expect("write script");
         let output = child.wait_with_output().expect("wait");
+        group.disarm();
         drop(stdin);
         assert!(output.status.success(), "{output:?}");
 

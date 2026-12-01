@@ -31,12 +31,25 @@ const LINE_MAX: usize = if RUSTUP_PHASE_LINE.len() > TOOLCHAIN_PHASE_LINE.len() 
 /// lines.push(b"\n", |phase| found.push(phase));
 /// assert_eq!(found, [Phase::Toolchain]);
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PhaseLines {
+    scan: Scan,
+}
+
+#[derive(Debug)]
+enum Scan {
     /// The current line so far, while it can still be a phase line.
-    line: Vec<u8>,
+    Tracking(Vec<u8>),
     /// The current line is longer than every phase line.
-    long: bool,
+    TooLong,
+}
+
+impl Default for PhaseLines {
+    fn default() -> Self {
+        Self {
+            scan: Scan::Tracking(Vec::new()),
+        }
+    }
 }
 
 impl PhaseLines {
@@ -46,28 +59,26 @@ impl PhaseLines {
         let mut rest = chunk;
         while let Some(end) = rest.iter().position(|&byte| byte == b'\n') {
             self.extend(&rest[..end]);
-            if !self.long
-                && let Some(phase) = phase_of(&self.line)
+            if let Scan::Tracking(line) = &self.scan
+                && let Some(phase) = phase_of(line)
             {
                 found(phase);
             }
-            self.line.clear();
-            self.long = false;
+            self.scan = Scan::Tracking(Vec::new());
             rest = &rest[end + 1..];
         }
         self.extend(rest);
     }
 
     fn extend(&mut self, part: &[u8]) {
-        if self.long {
+        let Scan::Tracking(line) = &mut self.scan else {
+            return;
+        };
+        if line.len() + part.len() > LINE_MAX {
+            self.scan = Scan::TooLong;
             return;
         }
-        if self.line.len() + part.len() > LINE_MAX {
-            self.long = true;
-            self.line.clear();
-            return;
-        }
-        self.line.extend_from_slice(part);
+        line.extend_from_slice(part);
     }
 }
 

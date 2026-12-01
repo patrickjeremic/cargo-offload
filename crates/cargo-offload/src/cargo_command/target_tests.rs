@@ -18,7 +18,7 @@ use offload_core::{ClientId, DocFolder};
 use tempfile::TempDir;
 
 use super::*;
-use crate::cargo_command::CargoError;
+use crate::{cargo_command::CargoError, runner::ProcessGroup};
 
 const CLIENT: ClientId = ClientId::from_bytes([3; ClientId::LEN]);
 const BUILT: &str = "debug/build/app/1111111111111111";
@@ -621,12 +621,12 @@ fn the_check_lane_below_a_missing_target_gets_the_target_through_mbx_adopt() {
 fn fake_cargo(profile: &Path, events: &Path, gate: &Path) -> Child {
     let script = r#"
 exec 7>>"$1/.cargo-build-lock" 8>>"$1/.cargo-lock" 9>>"$1/.cargo-artifact-lock"
-exec 5<>"$3"
+exec 5<"$3"
 flock -x 7
 echo build >"$2"
-read -r _ <&5
+read -r _ <&5 || exit 1
 if flock -n -x 8 && flock -n -x 9; then echo all >"$2"; else echo conflict >"$2"; fi
-read -r _ <&5
+read -r _ <&5 || exit 1
 "#;
     Command::new("sh")
         .arg("-c")
@@ -667,6 +667,7 @@ fn the_copy_waits_for_local_cargo_in_cargo_lock_order() {
         line
     };
     let mut cargo = fake_cargo(&profile, &events, &gate);
+    let cargo_group = ProcessGroup::new(&cargo);
     println!("step: wait until local Cargo holds the build lock");
     assert_eq!(next_event(), "build\n");
 
@@ -692,6 +693,7 @@ fn the_copy_waits_for_local_cargo_in_cargo_lock_order() {
         writeln!(gate_writer, "go").expect("gate");
         let locks = copy.join().expect("copy thread").expect("locks");
         assert!(cargo.wait().expect("wait").success());
+        cargo_group.disarm();
         assert_eq!(waited, profile.join(".cargo-build-lock"));
         assert_eq!(taken, "all\n", "the copy holds no lock that Cargo needs");
 

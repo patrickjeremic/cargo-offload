@@ -34,6 +34,9 @@ use offload_core::{
 };
 use tempfile::TempDir;
 
+mod support;
+use support::ProcessGroup;
+
 const SIGTERM: i32 = 15;
 const ROOT: &str = ".cache/cargo-offload";
 
@@ -251,10 +254,12 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
         let mut stdin = child.stdin.take().expect("piped");
         stdin.write_all(prefix).expect("write script");
         let stdout = BufReader::new(child.stdout.take().expect("piped"));
+        let group = ProcessGroup::new(&child);
         Call {
             child,
             stdin: Some(stdin),
             stdout,
+            group: Some(group),
         }
     }
 
@@ -336,6 +341,7 @@ struct Call {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    group: Option<ProcessGroup>,
 }
 
 impl Call {
@@ -348,18 +354,9 @@ impl Call {
     fn finish(&mut self) -> (String, ExitStatus) {
         let mut rest = String::new();
         self.stdout.read_to_string(&mut rest).expect("read stdout");
-        (rest, self.child.wait().expect("wait"))
-    }
-}
-
-impl Drop for Call {
-    /// Stops the process group when a test fails half way.
-    fn drop(&mut self) {
-        let group = format!("-{}", self.child.id());
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &group])
-            .stderr(Stdio::null())
-            .status();
+        let status = self.child.wait().expect("wait");
+        self.group.take().expect("call is unfinished").disarm();
+        (rest, status)
     }
 }
 

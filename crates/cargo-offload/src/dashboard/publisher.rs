@@ -62,8 +62,14 @@ struct Live {
     phase_started: Instant,
     /// A change waits for the writer.
     pending: Option<Urgency>,
-    /// No change follows: the writer ends after the pending one.
-    closing: bool,
+    /// Whether changes continue or the writer ends after the pending one.
+    lifecycle: Lifecycle,
+}
+
+#[derive(Debug)]
+enum Lifecycle {
+    Open,
+    Closing,
 }
 
 impl Publisher {
@@ -118,7 +124,7 @@ impl Publisher {
                 tail: OutputTail::default(),
                 phase_started: Instant::now(),
                 pending: Some(Urgency::Immediate),
-                closing: false,
+                lifecycle: Lifecycle::Open,
             }),
             wake: Condvar::new(),
         });
@@ -199,7 +205,7 @@ impl Publisher {
                 exit_code,
                 ended: now_millis(),
             });
-            live.closing = true;
+            live.lifecycle = Lifecycle::Closing;
         });
         self.close();
     }
@@ -223,7 +229,7 @@ impl Publisher {
         let Some(active) = &mut self.active else {
             return;
         };
-        active.shared.lock().closing = true;
+        active.shared.lock().lifecycle = Lifecycle::Closing;
         active.shared.wake.notify_one();
         if let Some(writer) = active.writer.take() {
             // The writer catches no panic; a panic there printed its
@@ -258,7 +264,7 @@ fn write_loop(shared: &Shared, path: &Path) {
     let mut live = shared.lock();
     loop {
         let Some(urgency) = live.pending else {
-            if live.closing {
+            if matches!(live.lifecycle, Lifecycle::Closing) {
                 return;
             }
             live = shared

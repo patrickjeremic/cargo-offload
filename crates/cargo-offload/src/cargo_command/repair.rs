@@ -3,6 +3,7 @@
 //! removed an object of the snapshot state.
 
 use std::{
+    collections::BTreeSet,
     io::{BufRead, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -190,24 +191,14 @@ impl CargoCommand {
 /// the remote host has no reason to answer it again.
 #[derive(Debug, Default)]
 pub(super) struct Repairs {
-    stale_tree: bool,
-    stale_env: bool,
-    stale_times: bool,
-    missing_rustup: bool,
+    done: BTreeSet<Repair>,
 }
 
 impl Repairs {
     pub(super) fn record(&mut self, repair: Repair) -> Result<(), CargoError> {
-        let done = match repair {
-            Repair::StaleTree => &mut self.stale_tree,
-            Repair::StaleEnv => &mut self.stale_env,
-            Repair::StaleTimes => &mut self.stale_times,
-            Repair::MissingRustup => &mut self.missing_rustup,
-        };
-        if *done {
+        if !self.done.insert(repair) {
             return Err(CargoError::RepeatedRepair(repair));
         }
-        *done = true;
         Ok(())
     }
 }

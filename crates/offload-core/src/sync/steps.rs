@@ -15,9 +15,9 @@ use crate::{
     WorktreeKey,
 };
 
-/// The content of the version file of a workspace once its work tree has
-/// had the local times of all its files and has its git folder (D-043). A
-/// workspace from before has no version file.
+/// The content of the file-time version file of a current workspace once
+/// its work tree has had the local times of all its files and has its git
+/// folder (D-043). A fresh workspace has no file-time version file.
 const WORKSPACE_VERSION: &str = "1";
 
 /// The start of a git command of the checkout that writes the bytes of the
@@ -185,7 +185,7 @@ impl OutsideTree {
 /// steps that sync a snapshot into them.
 ///
 /// The layout follows `docs/architecture.md`, section "Remote layout":
-/// `repos/<repository key>/repo.git` and `ws/<worktree key>/` with `git/`,
+/// `repos/v1/<repository key>/repo.git` and `ws/<worktree key>/` with `git/`,
 /// `src/`, `version`, and `last-use`.
 ///
 /// ```
@@ -230,8 +230,6 @@ pub struct SourceSync {
     /// The object folder of `repo.git`, relative to the object folder of
     /// `tree_git`, as `objects/info/alternates` names it.
     alternate: ShellWord,
-    /// The index of the work tree before it moved into `tree_git`.
-    old_index: ShellWord,
     version: ShellWord,
     last_use: ShellWord,
     offload_ref: ShellWord,
@@ -258,7 +256,7 @@ impl SourceSync {
             !root.is_empty(),
             "the remote state folder is a fixed path or a test folder, never empty"
         );
-        let repo_parent = format!("{root}/repos/{}", repository.as_str());
+        let repo_parent = format!("{root}/repos/v1/{}", repository.as_str());
         let repo = format!("{repo_parent}/repo.git");
         let workspace = format!("{root}/ws/{}", worktree.as_str());
         Ok(Self {
@@ -272,10 +270,9 @@ impl SourceSync {
             outside_index: ShellWord::quote(&format!("{workspace}/git/outside-index"))?,
             // From `<root>/ws/<worktree key>/git/objects` up to `<root>`.
             alternate: ShellWord::quote(&format!(
-                "../../../../repos/{}/repo.git/objects",
+                "../../../../repos/v1/{}/repo.git/objects",
                 repository.as_str()
             ))?,
-            old_index: ShellWord::quote(&format!("{workspace}/index"))?,
             version: ShellWord::quote(&format!("{workspace}/version"))?,
             last_use: ShellWord::quote(&format!("{workspace}/last-use"))?,
             workspace: ShellWord::quote(&workspace)?,
@@ -400,8 +397,7 @@ impl SourceSync {
     ///   come from `repo.git` through `alternates`, and the index is the
     ///   index of this worktree. It is a repository of its own with
     ///   `bare = false`: a folder of `git worktree` reads the configuration
-    ///   of the bare `repo.git`, and Cargo then refuses it as bare. The
-    ///   index of a workspace from before moves into it.
+    ///   of the bare `repo.git`, and Cargo then refuses it as bare.
     /// - The `.git` file names the git folder by its absolute path, which
     ///   the namespace shows at the same path. git never writes a path
     ///   `.git` into a tree, so the snapshot never holds it, and
@@ -444,7 +440,6 @@ impl SourceSync {
             "git {git_dir} update-ref {offload_ref} {snapshot}\n\
              attr_source=$(git {git_dir} hash-object -t tree /dev/null)\n\
              mkdir -p -- {work_dir} {tree_git}/objects/info {tree_git}/refs\n\
-             if [ -f {old_index} ]; then mv -f -- {old_index} {tree_git}/index; fi\n\
              printf '%s\\n' {alternate} >{tree_git}/objects/info/alternates\n\
              printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n' \
              >{tree_git}/config\n\
@@ -452,7 +447,6 @@ impl SourceSync {
              if [ -L {work_dir}/target ]; then rm -f -- {work_dir}/target; fi\n",
             offload_ref = self.offload_ref,
             work_dir = self.work_dir,
-            old_index = self.old_index,
             alternate = self.alternate,
         );
         self.checkout(
