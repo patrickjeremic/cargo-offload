@@ -12,7 +12,7 @@
 //!   `*-<hash>` in `deps/`, `build/`, and `examples/`.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Display, Formatter},
 };
 
@@ -21,7 +21,7 @@ use std::{
 /// remote mbx pins its binary in `.mbx-build-script-shims/` for the
 /// build-script launchers of any target, also a plain one (D-045), and a
 /// synced launcher runs that binary.
-const SYNCED_FOLDERS: [&str; 5] = [
+pub(crate) const SYNCED_FOLDERS: [&str; 5] = [
     ".fingerprint",
     "build",
     "deps",
@@ -32,13 +32,13 @@ const SYNCED_FOLDERS: [&str; 5] = [
 /// The hidden file of a profile folder that syncs: it names the profile
 /// that the launchers name, so local mbx points the synced launchers at
 /// its own profile when that differs.
-const SYNCED_HIDDEN_FILE: &str = ".mbx-launcher-root";
+pub(crate) const SYNCED_HIDDEN_FILE: &str = ".mbx-launcher-root";
 
 /// The folder at the top of a target that holds the output of `cargo doc`.
 /// It syncs whole when [`DocFolder::Sync`], without its hidden files, the
 /// lock of rustdoc among them, because its pages belong to crates and not
 /// to units.
-const DOC_FOLDER: &str = "doc";
+pub(crate) const DOC_FOLDER: &str = "doc";
 
 /// Whether a copy takes the `doc/` folder of the target (D-040).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +53,7 @@ pub enum DocFolder {
 /// The file that Cargo writes at the top of every target folder, after the
 /// Cache Directory Tagging Specification. It syncs, so the local folder is
 /// marked as a target folder as well, and the snapshot leaves it out.
-const CACHE_TAG: &str = "CACHEDIR.TAG";
+pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
 
 /// Whether `part` is a name that Cargo gives a folder or file of a target:
 /// ASCII letters, digits, `.`, `_`, `-`, and `+`, not starting with `.`.
@@ -284,12 +284,8 @@ fn hashed_output_patterns(hash: &str) -> [String; 2] {
 /// Cargo 1.97 as `debug/.fingerprint/dl-<hash>/doc-lib-dl` and with Cargo
 /// 1.100 as `debug/build/dl/<hash>/fingerprint/doc-lib-dl`).
 ///
-/// Times are compared as text of fixed width, seconds and then nine digits
-/// of the fraction, because a number of `awk` holds only about 16 digits.
-const UNITS_AWK: &str = r#"'
-function parts(t, i) { i = index(t, "."); sec = i ? substr(t, 1, i - 1) : t; frac = substr((i ? substr(t, i + 1) : "") "000000000", 1, 9) }
-function key(t) { parts(t); return sprintf("%20s", sec) frac }
-function nanos(t, n) { parts(t); n = sec frac; sub(/^0+/, "", n); return n == "" ? "0" : n }
+/// Times are compared with [`AWK_TIME_KEY`].
+const UNITS_AWK: &str = r#"function nanos(t, n) { parts(t); n = sec frac; sub(/^0+/, "", n); return n == "" ? "0" : n }
 BEGIN { b = key(m) }
 $1 == "M" { marker[$2] = 1; next }
 $1 == "S" { rec[$3] = $2; next }
@@ -312,7 +308,25 @@ END {
     else if (u in fresh) printf "%s", lines[u]
     else if (rec[u] in marker) print (u in doc ? "settled-doc" : "settled"), u, rec[u]
   }
-}'"#;
+}"#;
+
+/// The `awk` functions that compare remote file times as `find -printf
+/// '%T@'` prints them: `key(t)` is text of fixed width, seconds and then
+/// nine digits of the fraction, so two keys compare as the times do. A
+/// number of `awk` holds only about 16 digits.
+pub(crate) const AWK_TIME_KEY: &str = r#"
+function parts(t, i) { i = index(t, "."); sec = i ? substr(t, 1, i - 1) : t; frac = substr((i ? substr(t, i + 1) : "") "000000000", 1, 9) }
+function key(t) { parts(t); return sprintf("%20s", sec) frac }
+"#;
+
+/// Pushes the `awk` program `program` after [`AWK_TIME_KEY`], quoted for
+/// the shell. Neither holds a `'`.
+pub(crate) fn push_awk(text: &mut String, program: &str) {
+    text.push('\'');
+    text.push_str(AWK_TIME_KEY);
+    text.push_str(program);
+    text.push('\'');
+}
 
 /// The lines `S <T> <unit>` of `$ws/settled-units` and `F <ctime> <mtime>
 /// <path>` of the fingerprint files of the profile folder `$p`, for
@@ -359,7 +373,7 @@ pub(crate) fn push_settle_function(text: &mut String) {
     );
     text.push_str(UNIT_LISTING);
     text.push_str("} | awk -v mode=settle -v m=\"$m\" ");
-    text.push_str(UNITS_AWK);
+    push_awk(text, UNITS_AWK);
     text.push_str(
         " >\"$ws/settle-units\"\n      \
          while read -r u o h; do\n        \
@@ -401,7 +415,7 @@ pub(crate) fn push_report_units(text: &mut String) {
     );
     text.push_str(UNIT_LISTING);
     text.push_str("} | awk -v mode=report -v m=\"$om\" ");
-    text.push_str(UNITS_AWK);
+    push_awk(text, UNITS_AWK);
     text.push_str("\n    )\n");
 }
 
@@ -424,8 +438,10 @@ pub fn output_name_hashes(name: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The rsync filter rules of one copy, in the merge-file syntax that
-/// `rsync --filter='. -'` reads from standard input (D-039).
+/// The files of one copy from the remote target into the local target
+/// (D-039, D-040): the rsync filter rules of the copy, and the same
+/// decision for one path, which the local copy from sibling worktrees
+/// takes (D-019).
 ///
 /// - `kept`: the units that stay as they are locally. Their rules come
 ///   first, so they win over the includes.
@@ -438,48 +454,130 @@ pub fn output_name_hashes(name: &str) -> impl Iterator<Item = &str> {
 /// - Everything else in the target stays out, and out of `--delete` too.
 ///
 /// ```
-/// use offload_core::{DocFolder, ProfileDir, TargetUnit, copy_rules};
+/// use offload_core::{CopySet, DocFolder, ProfileDir, TargetUnit};
 ///
-/// let debug = ProfileDir::parse("debug").expect("profile");
-/// let kept = TargetUnit::parse("debug/build/anyhow/de03debe275e1025").expect("unit");
-/// let rules = copy_rules(&[debug], &[kept], DocFolder::Keep);
-/// assert!(rules.starts_with("- /debug/build/anyhow/de03debe275e1025/\n"));
-/// assert!(rules.ends_with("- *\n"));
+/// let profiles = [ProfileDir::parse("debug").expect("profile")];
+/// let kept = [TargetUnit::parse("debug/build/anyhow/de03debe275e1025").expect("unit")];
+/// let copy = CopySet::new(&profiles, &kept, DocFolder::Keep);
+/// assert!(copy.rules().starts_with("- /debug/build/anyhow/de03debe275e1025/\n"));
+/// assert!(copy.rules().ends_with("- *\n"));
+/// assert!(copy.includes("debug/deps/libapp-1111111111111111.rlib"));
+/// assert!(!copy.includes("debug/build/anyhow/de03debe275e1025/out/lib.rs"));
+/// assert!(!copy.includes("debug/incremental/app/query"));
 /// ```
-#[must_use]
-pub fn copy_rules(profiles: &[ProfileDir], kept: &[TargetUnit], docs: DocFolder) -> String {
-    let mut rules = String::new();
-    for unit in kept {
-        debug_assert!(
-            profiles.contains(&unit.profile),
-            "the client keeps only units of the profile folders it copies"
-        );
-        unit.push_exclude_rules(&mut rules);
-    }
-    let parents: BTreeSet<&str> = profiles.iter().filter_map(ProfileDir::parent).collect();
-    for parent in parents {
-        push_rule(&mut rules, &format!("+ /{parent}/"));
-    }
-    for profile in profiles {
-        push_rule(&mut rules, &format!("+ /{profile}/"));
-        for folder in SYNCED_FOLDERS {
-            push_rule(&mut rules, &format!("+ /{profile}/{folder}/***"));
+#[derive(Debug)]
+pub struct CopySet<'a> {
+    profiles: &'a [ProfileDir],
+    kept: &'a [TargetUnit],
+    docs: DocFolder,
+    /// The folders of the kept units, relative to the target.
+    kept_folders: HashSet<String>,
+    /// The output hashes of the kept units of the older layout, for each
+    /// profile folder.
+    kept_hashes: HashMap<&'a ProfileDir, HashSet<&'a str>>,
+}
+
+impl<'a> CopySet<'a> {
+    /// The copy of `profiles` that keeps the local units `kept` and syncs
+    /// `doc/` as `docs` says.
+    #[must_use]
+    pub fn new(profiles: &'a [ProfileDir], kept: &'a [TargetUnit], docs: DocFolder) -> Self {
+        let mut kept_hashes: HashMap<&ProfileDir, HashSet<&str>> = HashMap::new();
+        for unit in kept {
+            debug_assert!(
+                profiles.contains(&unit.profile),
+                "the client keeps only units of the profile folders it copies"
+            );
+            if let Some(hash) = unit.output_hash() {
+                kept_hashes.entry(&unit.profile).or_default().insert(hash);
+            }
         }
-        push_rule(&mut rules, &format!("+ /{profile}/{SYNCED_HIDDEN_FILE}"));
-        push_rule(&mut rules, &format!("- /{profile}/.*"));
-        push_rule(&mut rules, &format!("- /{profile}/*/"));
-        push_rule(&mut rules, &format!("+ /{profile}/*"));
-    }
-    match docs {
-        DocFolder::Sync => {
-            push_rule(&mut rules, &format!("- /{DOC_FOLDER}/.*"));
-            push_rule(&mut rules, &format!("+ /{DOC_FOLDER}/***"));
+        Self {
+            profiles,
+            kept,
+            docs,
+            kept_folders: kept.iter().map(TargetUnit::folder).collect(),
+            kept_hashes,
         }
-        DocFolder::Keep => {}
     }
-    push_rule(&mut rules, &format!("+ /{CACHE_TAG}"));
-    push_rule(&mut rules, "- *");
-    rules
+
+    /// The rsync filter rules, in the merge-file syntax that `rsync
+    /// --filter='. -'` reads from standard input.
+    #[must_use]
+    pub fn rules(&self) -> String {
+        let mut rules = String::new();
+        for unit in self.kept {
+            unit.push_exclude_rules(&mut rules);
+        }
+        let parents: BTreeSet<&str> = self
+            .profiles
+            .iter()
+            .filter_map(ProfileDir::parent)
+            .collect();
+        for parent in parents {
+            push_rule(&mut rules, &format!("+ /{parent}/"));
+        }
+        for profile in self.profiles {
+            push_rule(&mut rules, &format!("+ /{profile}/"));
+            for folder in SYNCED_FOLDERS {
+                push_rule(&mut rules, &format!("+ /{profile}/{folder}/***"));
+            }
+            push_rule(&mut rules, &format!("+ /{profile}/{SYNCED_HIDDEN_FILE}"));
+            push_rule(&mut rules, &format!("- /{profile}/.*"));
+            push_rule(&mut rules, &format!("- /{profile}/*/"));
+            push_rule(&mut rules, &format!("+ /{profile}/*"));
+        }
+        match self.docs {
+            DocFolder::Sync => {
+                push_rule(&mut rules, &format!("- /{DOC_FOLDER}/.*"));
+                push_rule(&mut rules, &format!("+ /{DOC_FOLDER}/***"));
+            }
+            DocFolder::Keep => {}
+        }
+        push_rule(&mut rules, &format!("+ /{CACHE_TAG}"));
+        push_rule(&mut rules, "- *");
+        rules
+    }
+
+    /// Whether the copy takes the file at `path`, relative to the target,
+    /// as the [`rules`](Self::rules) decide it for a file: the rules of
+    /// the kept units first, then the first rule that matches.
+    #[must_use]
+    pub fn includes(&self, path: &str) -> bool {
+        let in_kept_folder = path
+            .match_indices('/')
+            .any(|(end, _)| self.kept_folders.contains(&path[..end]));
+        if in_kept_folder {
+            return false;
+        }
+        for profile in self.profiles {
+            let Some(rest) = path
+                .strip_prefix(profile.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            else {
+                continue;
+            };
+            let Some((folder, below)) = rest.split_once('/') else {
+                return SYNCED_FOLDERS.contains(&rest)
+                    || rest == SYNCED_HIDDEN_FILE
+                    || !rest.starts_with('.');
+            };
+            if !SYNCED_FOLDERS.contains(&folder) {
+                return false;
+            }
+            let entry = below.split('/').next().unwrap_or(below);
+            let kept_output = HASHED_OUTPUT_FOLDERS.contains(&folder)
+                && self.kept_hashes.get(profile).is_some_and(|hashes| {
+                    output_name_hashes(entry).any(|hash| hashes.contains(hash))
+                });
+            return !kept_output;
+        }
+        match path.split_once('/') {
+            Some((DOC_FOLDER, below)) => self.docs == DocFolder::Sync && !below.starts_with('.'),
+            Some(_) => false,
+            None => path == CACHE_TAG,
+        }
+    }
 }
 
 fn push_rule(rules: &mut String, rule: &str) {

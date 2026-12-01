@@ -4,14 +4,17 @@
 
 use std::{
     io::{BufRead, BufReader},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     process::Child,
     sync::mpsc,
     thread,
     time::{Duration, UNIX_EPOCH},
 };
 
-use offload_core::ClientId;
+use offload_core::{ClientId, DocFolder};
 use tempfile::TempDir;
 
 use super::*;
@@ -44,6 +47,14 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).expect("read")
 }
 
+/// The local target of `worktree` with its records in `state`. All
+/// worktrees of the tests belong to one repository.
+fn local_target(worktree: &Path, state: &Path, creation: TargetCreation) -> LocalTarget {
+    let key = WorktreeKey::new(CLIENT, worktree).expect("key");
+    let repository = RepositoryKey::new(CLIENT, Path::new("/repository/.git")).expect("key");
+    LocalTarget::new(worktree, &key, &repository, state, creation)
+}
+
 /// A remote and a local target in one temporary folder. Cargo names the
 /// folder `target` of the worktree.
 struct Fixture {
@@ -66,8 +77,7 @@ impl Fixture {
         let remote = root.join("remote");
         let worktree = root.join("worktree");
         fs::create_dir_all(&worktree).expect("worktree");
-        let key = WorktreeKey::new(CLIENT, &worktree).expect("key");
-        let local = LocalTarget::new(&worktree, &key, &root.join("state"), TargetCreation::Plain);
+        let local = local_target(&worktree, &root.join("state"), TargetCreation::Plain);
         let dir = worktree.join("target");
         for unit in [BUILT, KEPT, NEW] {
             for file in UNIT_FILES {
@@ -117,8 +127,7 @@ impl Fixture {
                 assert_eq!(folder, "target");
                 self.transfer()
             },
-            |_| panic!("no lock is held"),
-            |_| {},
+            |event| assert!(matches!(event, SyncEvent::Transferred(_)), "{event:?}"),
         )
     }
 
@@ -184,6 +193,98 @@ fn written_units_get_t_kept_units_stay_and_new_units_keep_the_remote_time() {
     assert!(
         is_tagged(&fixture.dir),
         "the sync tags the local target folder"
+    );
+}
+
+/// A file whose content a sibling worktree holds comes from there with the
+/// remote time, so rsync transfers none of its bytes; the files of the
+/// written unit then get T, as after rsync (D-019, D-039). The kept unit
+/// stays local, and the index of the worktree records what synced. The
+/// name of the content "remote" stands for its hash.
+#[test]
+fn sibling_content_is_copied_locally_and_rsync_skips_it() {
+    let fixture = Fixture::new();
+    let root = fixture.remote.parent().expect("the temporary folder");
+    let content = format!("{:064x}", 1);
+    let mut manifest = String::new();
+    for unit in [BUILT, KEPT, NEW] {
+        for file in UNIT_FILES {
+            manifest.push_str(&format!("file {content} 6 2000 {unit}/{file}\n"));
+        }
+    }
+    let report = TargetReport::parse(
+        format!(
+            "rsync yes\ntarget target\ncall {THIS_CALL} 1999.5\nprofile debug\n\
+             unit {BUILT} 2000\n{manifest}end\n"
+        )
+        .as_bytes(),
+    )
+    .expect("report");
+
+    println!("step: a sibling worktree synced the content before");
+    let sibling_tree = root.join("sibling");
+    let sibling = local_target(&sibling_tree, &root.join("state"), TargetCreation::Plain);
+    let sibling_dir = sibling_tree.join("target");
+    for unit in [BUILT, NEW] {
+        for file in UNIT_FILES {
+            write(&sibling_dir.join(unit).join(file), "remote", at(2_500));
+        }
+    }
+    let profiles = [ProfileDir::parse("debug").expect("profile")];
+    let everything = CopySet::new(&profiles, &[], DocFolder::Keep);
+    record_files(
+        &sibling.indexes,
+        &sibling_dir,
+        "target",
+        &everything,
+        report.manifest(),
+        &mut |event| panic!("no other sync: {event:?}"),
+    )
+    .expect("index of the sibling");
+
+    println!("step: the sync of this worktree");
+    let mut events = Vec::new();
+    let synced = sync_target(
+        &report,
+        &fixture.local,
+        CallTime::from_nanos(THIS_CALL),
+        |_| fixture.transfer(),
+        |event| events.push(format!("{event:?}")),
+    );
+
+    assert_eq!(synced.expect("sync"), TargetSync::Copied);
+    let copied = 2 * UNIT_FILES.len() * 6;
+    assert_eq!(events[0], format!("LocalCopy {{ bytes: {copied} }}"));
+    assert!(events.contains(&format!("LocalCopyDone {{ bytes: {copied} }}")));
+    let rsync: Vec<&String> = events
+        .iter()
+        .filter(|event| event.starts_with("Transferred"))
+        .collect();
+    assert!(
+        rsync.iter().all(|event| *event == "Transferred(0)"),
+        "rsync transfers no file: {rsync:?}"
+    );
+    for file in UNIT_FILES {
+        let built = fixture.local_file(BUILT, file);
+        assert_eq!(read(&built), "remote");
+        assert_eq!(modified(&built), at(3_000), "{file} of a unit of this call");
+        assert_eq!(
+            modified(&fixture.local_file(NEW, file)),
+            at(2_000),
+            "{file}"
+        );
+        let inode = |path: &Path| fs::metadata(path).expect("metadata").ino();
+        assert_ne!(inode(&built), inode(&sibling_dir.join(BUILT).join(file)));
+    }
+    assert_eq!(read(&fixture.local_file(KEPT, "out/lib.rlib")), "local");
+    let index = fixture.local.indexes.read_own().expect("an index");
+    let entry = index
+        .get(&format!("target/{BUILT}/out/lib.rlib"))
+        .expect("an entry of a written unit");
+    assert_eq!(entry.stamp.modified.get(), THIS_CALL);
+    assert!(
+        index.get(&format!("target/{KEPT}/out/lib.rlib")).is_none(),
+        "a kept unit did not sync"
     );
 }
 
@@ -309,8 +410,7 @@ fn a_target_folder_outside_the_worktree_stays_remote() {
             &fixture.local,
             CallTime::from_nanos(THIS_CALL),
             |_| panic!("nothing to transfer"),
-            |_| panic!("no lock is held"),
-            |_| panic!("nothing to transfer"),
+            |event| panic!("nothing syncs: {event:?}"),
         )
         .expect("no sync");
         let worktree = fixture.dir.parent().expect("the worktree");
@@ -451,8 +551,7 @@ fn a_missing_target_folder_is_created() {
     let temp = TempDir::new().expect("temp dir");
     let worktree = temp.path().join("worktree");
     fs::create_dir(&worktree).expect("worktree");
-    let key = WorktreeKey::new(CLIENT, &worktree).expect("key");
-    let local = LocalTarget::new(&worktree, &key, temp.path(), TargetCreation::Plain);
+    let local = local_target(&worktree, temp.path(), TargetCreation::Plain);
     for folder in ["target", "build/out"] {
         let dir = worktree.join(folder);
         local.ensure(&dir).expect("create");
@@ -487,12 +586,11 @@ fn the_check_lane_below_a_missing_target_gets_the_target_through_mbx_adopt() {
     )
     .expect("fake mbx");
     fs::set_permissions(&mbx, fs::Permissions::from_mode(0o755)).expect("executable");
-    let key = WorktreeKey::new(CLIENT, &worktree).expect("key");
     let creation = TargetCreation::Mbx {
         target_dir: worktree.join("target"),
         mbx: mbx.into_os_string(),
     };
-    let local = LocalTarget::new(&worktree, &key, &root.join("state"), creation);
+    let local = local_target(&worktree, &root.join("state"), creation);
 
     let lane = worktree.join("target/check");
     local.ensure(&lane).expect("create the lane");

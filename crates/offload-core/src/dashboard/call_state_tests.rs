@@ -24,6 +24,7 @@ fn state(phase: Phase, finished: Option<Finished>) -> CallState {
             done: 61,
             total: 140,
         }),
+        from_siblings: 4096,
         finished,
     }
 }

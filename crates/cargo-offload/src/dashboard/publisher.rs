@@ -109,6 +109,7 @@ impl Publisher {
             compiled: 0,
             checked: 0,
             progress: None,
+            from_siblings: 0,
             finished: None,
         };
         let shared = Arc::new(Shared {
@@ -177,6 +178,12 @@ impl Publisher {
                 transfer.progress(done, elapsed);
             }
         });
+    }
+
+    /// Records that the target sync copied `bytes` from sibling worktrees
+    /// (D-019).
+    pub fn copied_from_siblings(&self, bytes: u64) {
+        self.change(Urgency::Routine, |live| live.call.from_siblings = bytes);
     }
 
     /// Adds a chunk of the output of Cargo on `stream`.

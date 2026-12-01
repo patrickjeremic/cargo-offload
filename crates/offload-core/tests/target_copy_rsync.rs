@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use offload_core::{DocFolder, ProfileDir, TargetUnit, copy_rules};
+use offload_core::{CopySet, DocFolder, ProfileDir, TargetUnit};
 use tempfile::TempDir;
 
 const H1: &str = "1111111111111111";
@@ -122,7 +122,8 @@ fn the_copy_takes_the_profile_folders_and_keeps_local_units() {
         format!("old/.fingerprint/bar-{H6}"),
     ]
     .map(|unit| TargetUnit::parse(&unit).expect("unit"));
-    let rules = copy_rules(&profiles, &kept, DocFolder::Sync);
+    let copy = CopySet::new(&profiles, &kept, DocFolder::Sync);
+    let rules = copy.rules();
 
     let mut rsync = Command::new("rsync")
         .args(["-a", "-H", "--filter=. -"])
@@ -163,6 +164,12 @@ fn the_copy_takes_the_profile_folders_and_keeps_local_units() {
         "old/deps/libfoo-4444444444444444.rlib",
     ];
     assert_eq!(files(&local), expected);
+    // The local copy from sibling worktrees takes the same files as rsync.
+    let read_from = |root: &Path, path: &str| fs::read(root.join(path)).ok();
+    for path in files(&remote) {
+        let copied = read_from(&local, &path) == read_from(&remote, &path);
+        assert_eq!(copy.includes(&path), copied, "{path}");
+    }
     for folder in [
         "debug/incremental",
         "check/debug/incremental",

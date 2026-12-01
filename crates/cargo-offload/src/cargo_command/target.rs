@@ -1,7 +1,8 @@
 //! The target sync on the client (`docs/target-sync.md`): the copy of the
 //! remote target folder that Cargo names (D-040) into the local worktree
 //! after a Cargo call, under the build locks of local Cargo, with the
-//! timestamp rule of D-039.
+//! timestamp rule of D-039, after the local copy of the content that
+//! sibling worktrees hold (D-019).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -16,9 +17,9 @@ use std::{
 };
 
 use offload_core::{
-    BuildScriptEnv, CallTime, CargoTarget, EnvDifference, FingerprintJsonError,
-    HASHED_OUTPUT_FOLDERS, ProfileDir, RemoteRsync, TargetReport, TargetReportError, TargetUnit,
-    WorktreeKey, WrittenUnit, copy_rules,
+    BuildScriptEnv, CallTime, CargoTarget, CopySet, EnvDifference, FingerprintJsonError,
+    HASHED_OUTPUT_FOLDERS, ManifestScope, ProfileDir, RemoteRsync, RepositoryKey, TargetReport,
+    TargetReportError, TargetUnit, WorktreeKey, WrittenUnit,
     dashboard::{RsyncProgress, RsyncRecord},
     output_name_hashes,
 };
@@ -27,6 +28,9 @@ use rustix::{
     io::Errno,
 };
 
+use super::local_copy::{
+    CopyFile, TargetIndexes, copy_from_siblings, record_files, reflink_or_copy,
+};
 use crate::{
     local_state::{read_state_file, write_state_file},
     sync::snapshot::{CACHE_TAG, CACHE_TAG_SIGNATURE, is_tagged},
@@ -56,7 +60,7 @@ const RECORD_DIR: &str = "target-sync";
 const FOLDER_RECORD_DIR: &str = "target-folder";
 
 #[derive(Clone, Copy, Debug)]
-enum LockMode {
+pub(super) enum LockMode {
     Shared,
     Exclusive,
 }
@@ -117,6 +121,26 @@ pub enum TargetSync {
     Outside(PathBuf),
 }
 
+/// What a target sync tells its caller while it runs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SyncEvent<'a> {
+    /// Another process holds this lock of local Cargo; the sync waits for
+    /// it.
+    LockWait(&'a Path),
+    /// Another sync holds the lock of the target indexes, at this path;
+    /// the sync waits for it. The holder updates one index and lets go.
+    IndexWait(&'a Path),
+    /// The local copy from sibling worktrees starts; it copies at most
+    /// `bytes` (D-019).
+    LocalCopy { bytes: u64 },
+    /// The local copy copied a file of this many bytes.
+    Copied(u64),
+    /// The local copy ended after `bytes` from sibling worktrees.
+    LocalCopyDone { bytes: u64 },
+    /// rsync has copied this many bytes so far.
+    Transferred(u64),
+}
+
 /// The local side of the target sync of one worktree.
 #[derive(Clone, Debug)]
 pub struct LocalTarget {
@@ -126,13 +150,19 @@ pub struct LocalTarget {
     /// The folder record of the worktree.
     folder_record: PathBuf,
     creation: TargetCreation,
+    /// The indexes of the worktrees of the repository (D-019).
+    indexes: TargetIndexes,
+    /// The copy of a file from a sibling worktree.
+    copy_file: CopyFile,
 }
 
 impl LocalTarget {
-    /// The target of `worktree`, with its records in `state_dir`.
+    /// The target of `worktree`, a worktree of the repository
+    /// `repository`, with its records in `state_dir`.
     pub fn new(
         worktree: &Path,
         key: &WorktreeKey,
+        repository: &RepositoryKey,
         state_dir: &Path,
         creation: TargetCreation,
     ) -> Self {
@@ -141,7 +171,14 @@ impl LocalTarget {
             record: state_dir.join(RECORD_DIR).join(key.as_str()),
             folder_record: state_dir.join(FOLDER_RECORD_DIR).join(key.as_str()),
             creation,
+            indexes: TargetIndexes::new(state_dir, repository, key, worktree),
+            copy_file: reflink_or_copy,
         }
+    }
+
+    /// Which files the manifest of the next report lists (D-019).
+    pub fn manifest_scope(&self) -> ManifestScope {
+        self.indexes.manifest_scope()
     }
 
     /// The local time of the last call whose sync finished, if any. A
@@ -322,7 +359,7 @@ pub struct TargetTransfer {
 ///   synced, because it built nothing in the worktree. A failed `cargo
 ///   metadata` fails the sync.
 /// - The client holds the Cargo locks of each local profile folder of the
-///   copy, so local Cargo and the copy never overlap. `on_wait` hears of
+///   copy, so local Cargo and the copy never overlap. `on_event` hears of
 ///   each lock that another process holds, before the wait.
 /// - A unit that no reported call wrote and that exists locally stays as
 ///   it is, with its files and times.
@@ -330,14 +367,17 @@ pub struct TargetTransfer {
 ///   arrives with the remote times.
 /// - `doc/` syncs only when a reported call wrote a doc unit; otherwise the
 ///   local `doc/` stays as it is.
-/// - `on_progress` hears the bytes that rsync has copied so far.
+/// - Before rsync, the files of the manifest whose content a sibling
+///   worktree holds are copied from there (D-019); after the time step,
+///   the index of the worktree records the files of the manifest.
+/// - `on_event` hears the progress of the local copy and the bytes that
+///   rsync has copied so far.
 pub fn sync_target(
     report: &TargetReport,
     local: &LocalTarget,
     call: CallTime,
     transfer: impl FnOnce(&str) -> TargetTransfer,
-    on_wait: impl FnMut(&Path),
-    on_progress: impl FnMut(u64),
+    mut on_event: impl FnMut(SyncEvent<'_>),
 ) -> Result<TargetSync, TargetSyncError> {
     let folder = match report.target() {
         CargoTarget::Worktree(folder) => folder,
@@ -356,17 +396,37 @@ pub fn sync_target(
         local.record_synced(call)?;
         return Ok(TargetSync::Copied);
     }
+
     let dir = local.worktree.join(folder);
     local.ensure(&dir)?;
-    let locks = ProfileLocks::acquire(&dir, profiles, on_wait)?;
+    let locks = ProfileLocks::acquire(&dir, profiles, |lock| {
+        on_event(SyncEvent::LockWait(lock));
+    })?;
     let kept = kept_units(&dir, profiles, report.written())?;
-    copy(
-        transfer(folder),
+    let copy_set = CopySet::new(profiles, &kept, report.docs());
+
+    copy_from_siblings(
+        &local.indexes,
         &dir,
-        &copy_rules(profiles, &kept, report.docs()),
-        on_progress,
+        folder,
+        &copy_set,
+        report.manifest(),
+        local.copy_file,
+        &mut on_event,
     )?;
+    copy(transfer(folder), &dir, &copy_set.rules(), |done| {
+        on_event(SyncEvent::Transferred(done));
+    })?;
+
     set_unit_times(&dir, report.written())?;
+    record_files(
+        &local.indexes,
+        &dir,
+        folder,
+        &copy_set,
+        report.manifest(),
+        &mut on_event,
+    )?;
     local.record_synced(call)?;
     drop(locks);
     Ok(TargetSync::Copied)
@@ -609,7 +669,7 @@ impl ProfileLocks {
 
 /// Opens or creates the lock file `path` and locks it in `mode`. When
 /// another process holds it, `on_wait` hears of it before the wait.
-fn lock(
+pub(super) fn lock(
     path: &Path,
     mode: LockMode,
     on_wait: &mut impl FnMut(&Path),

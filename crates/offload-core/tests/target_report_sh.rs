@@ -27,9 +27,9 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, CallTime, CargoTarget, DocFolder, ProfileDir, RemoteRsync, RemoteScript,
-    ReportMarker, ScriptCommand, ShellWord, TargetArgs, TargetReport, TargetReportStep,
-    touch_stamp,
+    BOOTSTRAP_COMMAND, CallTime, CargoTarget, DocFolder, ManifestScope, ProfileDir, RemoteRsync,
+    RemoteScript, ReportMarker, ScriptCommand, ShellWord, TargetArgs, TargetReport,
+    TargetReportStep, touch_stamp,
 };
 use tempfile::TempDir;
 
@@ -185,6 +185,7 @@ fn run(
             CallTime::from_nanos(THIS_CALL),
             Some(CallTime::from_nanos(SYNCED_CALL + 1)),
             args,
+            ManifestScope::All,
         ))
         .build();
     assert_eq!(script.report_marker(), Some(&marker));

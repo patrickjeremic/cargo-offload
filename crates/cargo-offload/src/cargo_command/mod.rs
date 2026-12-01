@@ -11,6 +11,7 @@
 mod check_lane;
 mod dev_shell;
 mod error;
+mod local_copy;
 mod local_run;
 mod paths;
 mod remote;
@@ -29,9 +30,9 @@ use std::{
 };
 
 use offload_core::{
-    CallTime, ClientId, MARKER_NONCE_LEN, NixSteps, PathMethod, PlainSteps, ProgressWidth,
-    RemoteScript, Repair, ReportMarker, RepositoryKey, ScriptCommand, ScriptStep, ShellWord,
-    SourceSync, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
+    CallTime, ClientId, MARKER_NONCE_LEN, ManifestScope, NixSteps, PathMethod, PlainSteps,
+    ProgressWidth, RemoteScript, Repair, ReportMarker, RepositoryKey, ScriptCommand, ScriptStep,
+    ShellWord, SourceSync, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
     dashboard::{Phase, Transfer},
 };
 
@@ -43,7 +44,9 @@ use self::{
     paths::local_cargo_home,
     remote::SshRemote,
     repair::{PreparedSync, Repairs},
-    target::{LocalTarget, TargetSync, TargetSyncError, sync_target, tracked_env_differences},
+    target::{
+        LocalTarget, SyncEvent, TargetSync, TargetSyncError, sync_target, tracked_env_differences,
+    },
 };
 pub use self::{error::CargoError, paths::PathMethods, remote::RemoteHost, target::TargetCreation};
 use crate::{
@@ -263,10 +266,12 @@ pub struct CargoCommand {
 enum TargetPlan {
     /// The remote target syncs into the local target, after a report with
     /// `marker`. The remote script removes the call markers up to
-    /// `synced_through`, the last call whose sync finished.
+    /// `synced_through`, the last call whose sync finished. `manifest`
+    /// says which files the manifest of the report lists (D-019).
     Sync {
         marker: ReportMarker,
         synced_through: Option<CallTime>,
+        manifest: ManifestScope,
     },
     /// The remote host has another system, so the target stays there
     /// (D-025).
@@ -342,6 +347,7 @@ impl CargoCommand {
             local_target: LocalTarget::new(
                 repository.worktree(),
                 &worktree,
+                &repository_key,
                 &local.state_dir,
                 local.target_creation.clone(),
             ),
@@ -391,6 +397,7 @@ impl CargoCommand {
             TargetPlan::Sync {
                 marker: ReportMarker::new(nonce),
                 synced_through: self.local_target.synced_through()?,
+                manifest: self.local_target.manifest_scope(),
             }
         } else {
             TargetPlan::StaysRemote
@@ -507,13 +514,23 @@ impl CargoCommand {
                     &self.local_target,
                     call,
                     |folder| remote.target_transfer(&format!("{}/{folder}", self.remote_tree)),
-                    |lock| {
-                        eprintln!(
+                    |event| match event {
+                        SyncEvent::LockWait(lock) => eprintln!(
                             "cargo-offload: waiting for the local Cargo lock {}",
                             lock.display()
-                        );
+                        ),
+                        // Another sync holds it for one index update.
+                        SyncEvent::IndexWait(_) => {}
+                        SyncEvent::LocalCopy { bytes } => {
+                            publisher.phase(Phase::LocalCopy(Transfer::new(Some(bytes))));
+                        }
+                        SyncEvent::Copied(bytes) => publisher.transferred(bytes),
+                        SyncEvent::LocalCopyDone { bytes } => {
+                            publisher.copied_from_siblings(bytes);
+                            publisher.phase(Phase::TargetSync(Transfer::new(None)));
+                        }
+                        SyncEvent::Transferred(done) => publisher.transfer_done(done),
                     },
-                    |done| publisher.transfer_done(done),
                 )?;
                 match synced {
                     TargetSync::Copied => warn_tracked_env(&report, &self.local_target),
@@ -580,6 +597,7 @@ impl CargoCommand {
             TargetPlan::Sync {
                 marker,
                 synced_through,
+                manifest,
             } => builder.target_report(TargetReportStep::new(
                 marker.clone(),
                 ShellWord::home_path(&self.remote_tree)
@@ -587,6 +605,7 @@ impl CargoCommand {
                 sync.call,
                 *synced_through,
                 self.target_args.clone(),
+                *manifest,
             )),
             TargetPlan::StaysRemote => builder,
         }

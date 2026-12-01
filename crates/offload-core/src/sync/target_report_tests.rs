@@ -84,6 +84,19 @@ fn a_settled_unit_keeps_the_call_of_its_record() {
     );
 }
 
+/// The `file` lines form the manifest (D-019); one that does not parse
+/// fails the report like any other line.
+#[test]
+fn the_file_lines_form_the_manifest() {
+    let hash = "ab".repeat(32);
+    let text = format!("rsync yes\ntarget target\nfile {hash} 3 1.5 debug/my app\nend\n");
+    let report = TargetReport::parse(text.as_bytes()).expect("valid report");
+    let paths: Vec<&str> = report.manifest().iter().map(ManifestFile::path).collect();
+    assert_eq!(paths, ["debug/my app"]);
+    let outside = format!("rsync yes\ntarget target\nfile {hash} 3 1.5 ../app\nend\n");
+    assert!(TargetReport::parse(outside.as_bytes()).is_err());
+}
+
 /// Cargo writes its folder without resolving `.` and `..`; the folder is
 /// in the worktree when the names resolve below it (D-040).
 #[test]

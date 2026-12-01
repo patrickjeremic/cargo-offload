@@ -6,7 +6,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 3,
+//!   "version": 4,
 //!   "pid": 4242,
 //!   "process_start": 987654,
 //!   "project": "/home/user/project",
@@ -20,6 +20,7 @@
 //!   "compiled": 58,
 //!   "checked": 0,
 //!   "progress": { "done": 61, "total": 140 },
+//!   "from_siblings": 0,
 //!   "finished": { "exit_code": 0, "ended": 1764500042000 }
 //! }
 //! ```
@@ -30,7 +31,8 @@
 //! `output`, since the start of the call. `compiled` and `checked` count
 //! all `Compiling` and `Checking` lines of Cargo so far, also those that
 //! left `output`. `progress` is the `n/total` of Cargo's latest progress
-//! line.
+//! line. `from_siblings` counts the bytes that the target sync copied
+//! from sibling worktrees (D-019).
 
 use std::{
     error::Error,
@@ -44,8 +46,9 @@ use crate::limits::FINISHED_VISIBLE;
 
 /// Version of the state file format. A reader skips a file of another
 /// version. Version 2 added `first_line`, `compiled`, and `checked`;
-/// version 3 added `progress`.
-pub const STATE_VERSION: u64 = 3;
+/// version 3 added `progress`; version 4 added `from_siblings` and the
+/// phase `local copy`.
+pub const STATE_VERSION: u64 = 4;
 
 const FILE_PREFIX: &str = "call-";
 const FILE_SUFFIX: &str = ".json";
@@ -221,6 +224,10 @@ pub enum Phase {
     Toolchain,
     /// Cargo runs on the remote host.
     Build,
+    /// Before the target sync: files whose content a sibling worktree of
+    /// the same repository holds are copied from there (D-019). The bytes
+    /// stay on this machine, so they move in no direction.
+    LocalCopy(Transfer),
     /// The remote target folder syncs into the local one.
     TargetSync(Transfer),
     /// A phase of a newer version of the tool.
@@ -240,6 +247,7 @@ impl Phase {
             Self::Rustup => "rustup",
             Self::Toolchain => "toolchain",
             Self::Build => "build",
+            Self::LocalCopy(_) => "local copy",
             Self::TargetSync(_) => "target sync",
             Self::Other { name, .. } => name,
         }
@@ -248,7 +256,9 @@ impl Phase {
     #[inline]
     pub fn transfer(&self) -> Option<&Transfer> {
         match self {
-            Self::Upload(transfer) | Self::TargetSync(transfer) => Some(transfer),
+            Self::Upload(transfer) | Self::LocalCopy(transfer) | Self::TargetSync(transfer) => {
+                Some(transfer)
+            }
             Self::Other { transfer, .. } => transfer.as_ref(),
             Self::Snapshot | Self::DevShell | Self::Rustup | Self::Toolchain | Self::Build => None,
         }
@@ -257,7 +267,9 @@ impl Phase {
     #[inline]
     pub fn transfer_mut(&mut self) -> Option<&mut Transfer> {
         match self {
-            Self::Upload(transfer) | Self::TargetSync(transfer) => Some(transfer),
+            Self::Upload(transfer) | Self::LocalCopy(transfer) | Self::TargetSync(transfer) => {
+                Some(transfer)
+            }
             Self::Other { transfer, .. } => transfer.as_mut(),
             Self::Snapshot | Self::DevShell | Self::Rustup | Self::Toolchain | Self::Build => None,
         }
@@ -274,6 +286,7 @@ impl Phase {
             | Self::Rustup
             | Self::Toolchain
             | Self::Build
+            | Self::LocalCopy(_)
             | Self::Other { .. } => None,
         }
     }
@@ -286,6 +299,7 @@ impl Phase {
             "rustup" => Self::Rustup,
             "toolchain" => Self::Toolchain,
             "build" => Self::Build,
+            "local copy" => Self::LocalCopy(transfer.unwrap_or_default()),
             "target sync" => Self::TargetSync(transfer.unwrap_or_default()),
             other => Self::Other {
                 name: other.to_owned(),
@@ -339,6 +353,9 @@ pub struct CallState {
     pub checked: u64,
     /// The `n/total` of Cargo's latest progress line, if one came (D-052).
     pub progress: Option<BuildProgress>,
+    /// The bytes that the target sync copied from sibling worktrees
+    /// instead of the remote host (D-019).
+    pub from_siblings: u64,
     pub finished: Option<Finished>,
 }
 
@@ -393,6 +410,7 @@ impl CallState {
             "compiled": self.compiled,
             "checked": self.checked,
             "progress": progress,
+            "from_siblings": self.from_siblings,
             "finished": finished,
         })
         .to_string()
@@ -450,6 +468,7 @@ impl CallState {
             compiled: number(object, "compiled")?,
             checked: number(object, "checked")?,
             progress,
+            from_siblings: number(object, "from_siblings")?,
             finished,
         })
     }

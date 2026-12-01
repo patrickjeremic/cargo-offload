@@ -176,6 +176,7 @@ The report starts with a marker line: an ASCII record separator (byte 0x1e), `ca
 | `doc <folder> <time>` | As `unit`, for a fingerprint file whose name starts with `doc-`, which marks a doc unit (see [What syncs](target-sync.md#what-syncs)) |
 | `settled <folder> <T>` | A unit that the script gave the T of a call and recorded, whose fingerprint files still hold that T and that changed since the oldest call marker: it belongs to the call `<T>`, which has a marker in the report |
 | `settled-doc <folder> <T>` | As `settled`, for a doc unit |
+| `file <hash> <size> <time> <path>` | A file of the manifest (D-019): a regular file that the copy takes, with the SHA-256 of its content, its size, its file time from `find -printf '%T@'`, and its path relative to the target folder, last, so it can hold spaces. The call asks for every file or for the files whose ctime is not before the oldest call marker (see [Content shared across worktrees](target-sync.md#content-shared-across-worktrees)). |
 | `end` | The report is complete |
 
 - The client passes the output of Cargo through as before and holds back only bytes at the end of a chunk that can be the start of the marker. Everything from the marker on stays out of the output.

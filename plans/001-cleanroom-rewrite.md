@@ -155,7 +155,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 10d
   Parallel: no - changes the target sync that the next slices extend.
 
-- [ ] Slice 11: Shared target content across worktrees
+- [x] Slice 11: Shared target content across worktrees
   Goal: A second worktree of the same repository downloads only the target content that no local worktree has (D-019).
   Acceptance: The remote script lists the target files to sync with their size and content hash, from a hash cache keyed by inode, size, and file time. The client keeps a local index of the files that earlier syncs wrote into each worktree, with their hashes. Files with a known hash are copied locally from a sibling worktree after a size and time check, with a reflink where the filesystem supports it and never with a hard link. rsync transfers only the remaining files, with delta and compression. Parallel syncs of different worktrees do not corrupt the index. The local copy publishes its phase and bytes to the dashboard (D-042).
   Verification: A manual run against `hetzner` with two local worktrees: the first sync of the second worktree transfers only the differing files, and local Cargo is `Fresh` in both worktrees. Core tests for the manifest parsing and the copy decision.

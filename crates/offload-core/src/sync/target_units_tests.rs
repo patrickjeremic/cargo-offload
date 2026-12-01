@@ -114,7 +114,7 @@ fn kept_units_come_first_and_cover_all_their_files() {
         TargetUnit::parse(&format!("debug/build/anyhow/{HASH}")).expect("unit"),
         TargetUnit::parse(&format!("check/debug/.fingerprint/anyhow-{HASH}")).expect("unit"),
     ];
-    let rules = copy_rules(&profiles, &kept, DocFolder::Keep);
+    let rules = CopySet::new(&profiles, &kept, DocFolder::Keep).rules();
     let lines: Vec<&str> = rules.lines().collect();
     let expected_head = [
         format!("- /debug/build/anyhow/{HASH}/"),
@@ -138,8 +138,8 @@ fn kept_units_come_first_and_cover_all_their_files() {
 fn the_doc_folder_has_rules_only_when_it_syncs() {
     let profiles = [profile("debug")];
     let doc_rules = ["- /doc/.*", "+ /doc/***"];
-    let synced = copy_rules(&profiles, &[], DocFolder::Sync);
-    let kept = copy_rules(&profiles, &[], DocFolder::Keep);
+    let synced = CopySet::new(&profiles, &[], DocFolder::Sync).rules();
+    let kept = CopySet::new(&profiles, &[], DocFolder::Keep).rules();
     for rule in doc_rules {
         assert!(synced.lines().any(|line| line == rule), "{synced}");
         assert!(!kept.contains("/doc/"), "{kept}");

@@ -18,6 +18,7 @@ fn call(pid: u32, phase: Phase, lines: usize) -> CallState {
         compiled: 0,
         checked: 0,
         progress: None,
+        from_siblings: 0,
         finished: None,
     }
 }

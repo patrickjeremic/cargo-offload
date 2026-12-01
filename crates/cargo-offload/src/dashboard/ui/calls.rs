@@ -212,16 +212,30 @@ fn block(frame: &mut Frame, area: Rect, call: &CallState, app: &App, is_selected
 /// highlighted, the later ones dim. The installations of plain mode
 /// (rustup, toolchain) happen only on the first use of a host or a
 /// toolchain, so they show only while they run, between the upload and
-/// the build. A phase that this version does not know shows alone, by its
-/// name.
+/// the build; the local copy from sibling worktrees shows only while it
+/// runs, before the target sync. A phase that this version does not know
+/// shows alone, by its name.
 fn stepper(phase: &Phase, width: usize) -> Line<'static> {
     let mut steps: Vec<&Phase> = STEPS.iter().collect();
-    if let Phase::Rustup | Phase::Toolchain = phase {
-        let upload = STEPS
+    let position = |found: fn(&Phase) -> bool| {
+        STEPS
             .iter()
-            .position(|step| matches!(step, Phase::Upload(_)))
-            .expect("STEPS holds the upload");
-        steps.insert(upload + 1, phase);
+            .position(found)
+            .expect("STEPS holds the upload and the target sync")
+    };
+    match phase {
+        Phase::Rustup | Phase::Toolchain => {
+            steps.insert(position(|step| matches!(step, Phase::Upload(_))) + 1, phase);
+        }
+        Phase::LocalCopy(_) => {
+            steps.insert(position(|step| matches!(step, Phase::TargetSync(_))), phase);
+        }
+        Phase::Snapshot
+        | Phase::DevShell
+        | Phase::Upload(_)
+        | Phase::Build
+        | Phase::TargetSync(_)
+        | Phase::Other { .. } => {}
     }
     let Some(current) = steps
         .iter()
@@ -261,10 +275,16 @@ fn progress(call: &CallState, transfer: &Transfer, width: usize) -> Line<'static
         .direction()
         .map_or(theme::ACCENT, direction_color);
     let label = Span::styled(call.phase.name().to_owned(), Style::new().fg(color).bold());
-    let bytes = match transfer.total {
+    let mut bytes = match transfer.total {
         Some(total) => format!("{} / {}", text::size(transfer.done), text::size(total)),
         None => text::size(transfer.done),
     };
+    if matches!(call.phase, Phase::TargetSync(_)) && call.from_siblings > 0 {
+        bytes.push_str(&format!(
+            " + {} from worktrees",
+            text::size(call.from_siblings)
+        ));
+    }
     let speed = text::speed(transfer.speed);
     let left = time_left(transfer);
     let line = |bar_width: usize, details: &[&str]| {

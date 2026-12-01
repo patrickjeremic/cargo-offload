@@ -25,6 +25,7 @@ fn call(pid: u32, project: &str, phase: Phase, output: &[&str]) -> CallState {
         compiled: 0,
         checked: 0,
         progress: None,
+        from_siblings: 0,
         finished: None,
     }
 }
@@ -218,6 +219,24 @@ fn a_narrow_screen_shows_one_line_for_each_call() {
         ],
     );
     assert!(!screen.contains("snapshot"), "no stepper:\n{screen}");
+}
+
+/// The target sync shows the bytes that came from sibling worktrees next
+/// to the bytes of rsync (D-019).
+#[test]
+fn the_target_sync_shows_the_bytes_from_sibling_worktrees() {
+    let sync = Phase::TargetSync(Transfer {
+        done: 2 * MIB,
+        total: None,
+        speed: MIB,
+    });
+    let mut alpha = call(1, "alpha", sync, &[]);
+    alpha.from_siblings = 5 * MIB;
+    let screen = text(&render(&app_with(vec![alpha]), 120, 20));
+    assert_on_screen(
+        &screen,
+        &["target sync  2.0 MiB + 5.0 MiB from worktrees · 1.0 MiB/s"],
+    );
 }
 
 #[test]

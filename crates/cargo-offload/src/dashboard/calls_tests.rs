@@ -35,6 +35,7 @@ fn call(pid: u32, start: u64, started: u64, ended: Option<u64>) -> CallState {
         compiled: 0,
         checked: 0,
         progress: None,
+        from_siblings: 0,
         finished: ended.map(|ended| Finished {
             exit_code: 0,
             ended: UnixMillis::new(ended),

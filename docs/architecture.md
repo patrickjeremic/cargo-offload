@@ -63,7 +63,7 @@ The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both acc
 
 What works now, during the rewrite:
 
-- `cargo offload <cargo subcommand> [args]` in Nix mode and in plain mode: the source sync, the dev shell with the parallel check of D-021 or rustup with the `[y/N]` prompt of D-012, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, so local Cargo continues from the remote build.
+- `cargo offload <cargo subcommand> [args]` in Nix mode and in plain mode: the source sync, the dev shell with the parallel check of D-021 or rustup with the `[y/N]` prompt of D-012, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, with the content that sibling worktrees hold copied locally (D-019), so local Cargo continues from the remote build.
 - `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
 - `cargo offload tui`: the dashboard.
 - `gc` and `doctor` stop with an error.
@@ -82,9 +82,9 @@ $XDG_RUNTIME_DIR/cargo-offload/
 
 - The process ID and the start time of the process name each file, so a reused process ID is not mistaken for the call. On Linux, the start time is field 22 of `/proc/<pid>/stat`.
 - A call writes the file from the moment it knows its worktree: to a temporary file next to it, then a rename, so a reader sees a whole state. It writes at most every 250 ms, and at once at each phase change and at the end (D-050). A writer thread does the writes, so the call never waits for the file. When the folder or a write fails, the call prints one warning line and goes on without the dashboard.
-- The file is one JSON object with a format version (3): the process ID and start, the worktree path, the host, the Cargo command words, the start time, the phase, the bytes of its transfer, the last 1000 lines of Cargo output (D-050), the number of output lines before the first kept line, the numbers of `Compiling` and of `Checking` lines of Cargo so far, the `n/total` of Cargo's latest progress line, and at the end the exit code and the end time. A reader skips a file of another version. The call counts these lines over its whole output, so the counts stay right after lines leave the kept 1000; the escape sequences of Cargo's colors do not count as text.
-- The phases are `snapshot`, `dev shell` (the dev shell recipe goes to the host), `upload` (the script and the pack go to the host, which applies the pack; it ends at `ready`), `build`, and `target sync`. Plain mode adds `rustup` (the client asks before the install, and the host installs rustup) and `toolchain` (the host installs the toolchain of the project); the host announces both with a phase line on standard error before `ready` (see [Remote script](transport.md#remote-script)), and the stepper shows them only while they run, between `upload` and `build`. The list is open: the dashboard shows the name of a phase that it does not know. The repairs `stale tree` and `stale times` publish `snapshot` again.
-- The upload counts the pack bytes that the client writes to the standard input of `ssh`; its total is the pack size. The target sync counts the bytes that `rsync --info=progress2` reports (see [What syncs](target-sync.md#what-syncs)): the bytes of the files that rsync updated, before compression, not the bytes on the wire. Its total is unknown. The speed is the mean since the start of the transfer, so it needs no time window; the download speed of the header is therefore a speed of file bytes.
+- The file is one JSON object with a format version (4): the process ID and start, the worktree path, the host, the Cargo command words, the start time, the phase, the bytes of its transfer, the last 1000 lines of Cargo output (D-050), the number of output lines before the first kept line, the numbers of `Compiling` and of `Checking` lines of Cargo so far, the `n/total` of Cargo's latest progress line, the bytes that the target sync copied from sibling worktrees, and at the end the exit code and the end time. A reader skips a file of another version. The call counts these lines over its whole output, so the counts stay right after lines leave the kept 1000; the escape sequences of Cargo's colors do not count as text.
+- The phases are `snapshot`, `dev shell` (the dev shell recipe goes to the host), `upload` (the script and the pack go to the host, which applies the pack; it ends at `ready`), `build`, and `target sync`. Plain mode adds `rustup` (the client asks before the install, and the host installs rustup) and `toolchain` (the host installs the toolchain of the project); the host announces both with a phase line on standard error before `ready` (see [Remote script](transport.md#remote-script)), and the stepper shows them only while they run, between `upload` and `build`. The target sync adds `local copy` while it copies files from sibling worktrees (D-019, see [Content shared across worktrees](target-sync.md#content-shared-across-worktrees)); the stepper shows it only while it runs, before `target sync`. The list is open: the dashboard shows the name of a phase that it does not know. The repairs `stale tree` and `stale times` publish `snapshot` again.
+- The upload counts the pack bytes that the client writes to the standard input of `ssh`; its total is the pack size. The local copy counts the bytes of the files that it copied; its total is the size of the files that it plans to copy, and its bytes move in no direction, so they count for no header speed. The target sync counts the bytes that `rsync --info=progress2` reports (see [What syncs](target-sync.md#what-syncs)): the bytes of the files that rsync updated, before compression, not the bytes on the wire. Its total is unknown; next to its bytes, it shows the bytes that came from sibling worktrees (`12.0 MiB + 120.5 MiB from worktrees`). The speed is the mean since the start of the transfer, so it needs no time window; the download speed of the header is therefore a speed of file bytes.
 - The output is what the call receives of Cargo and of the remote script: both streams, with Cargo's colors and its progress bar, which remote Cargo always draws (D-052, see [Terminal](transport.md#terminal)). A carriage return starts the line again, as on a terminal: Cargo ends each drawing of its progress line with a carriage return and erases it with `ESC [ K` before its next message, so the copy holds only the latest drawing, in place. The `n/total` of a drawing (`Building [=====>   ] 61/140: app`) becomes the unit count of the call. The state file keeps at most 4 KiB (4096 bytes) of each line (D-051): the line is cut at a UTF-8 character boundary, the bytes after the cut are dropped until the next newline or carriage return, and the kept part ends with `…`. Only the dashboard copy is cut; the output of the call stays whole.
 - The local output of a call gets the colors and the progress bar only on a terminal. Each stream decides for itself: a local standard output or standard error that is a terminal gets the bytes unchanged; one that is no terminal, as for an agent or a script, gets the plain output, which equals the output of the same Cargo call without colors and progress. A streaming filter (`PlainOutput`) removes the escape sequences (control sequences such as the colors and `ESC [ K`, operating system commands such as hyperlinks, and the other escapes) and the text that a carriage return overwrites; a carriage return right before a newline keeps its line. Chunks can split escape sequences and lines. The filter holds back the unfinished line until its end decides whether it stays, at most 4 KiB (4096 bytes, D-053): a longer line goes out at once, and a later carriage return no longer removes it. Cargo's progress line is at most the progress width, so it stays below the bound. The filter also applies to the output of a program or a test that writes escape sequences or carriage returns itself.
 - A call of `run` finishes its state with the exit code of the remote part, before the local `cargo run` starts.
@@ -135,6 +135,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     settled, settled-units  calls whose units have their T, and each such unit with its T (D-043)
     target                  target folder of the last report (D-043)
     version                 the work tree has had the local times of all files (D-043)
+    hashes                  content hash cache of the target sync: inode, size, and file time of each file of the target, with its SHA-256 (D-019)
     env -> ../../envs/<derivation hash>/profile
     lock                    serializes calls on this worktree
     root/                   empty mount point of the namespace root (D-026)
@@ -143,7 +144,6 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     profile                 Nix profile of the dev shell (GC root)
     last-use                time of the last call that used it
   cargo-home/               crate folder at the local CARGO_HOME path (D-026)
-  hashes/                   content hash cache of the target sync
   rustup/                   plain-mode rustup of the tool, only after a yes (D-012)
     home/                   RUSTUP_HOME: toolchains, settings, downloads
     cargo/bin/              rustup and its proxies; CARGO_HOME of the installer only
@@ -157,6 +157,27 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
 - Cargo runs with two parts of mbx turned off: managed targets (`MBX_TARGET_VIEWS=0`) and the shared `OUT_DIR` (`MBX_SHARE_OUT_DIR=0`). The target folder of a workspace is a plain folder of the work tree, so the collection of mbx, which removes a managed target whose checkout path does not exist, never removes it; the checkout path exists only in the namespace (D-045). The compile cache and the scheduler of mbx stay on. See [Target folder](target-sync.md#target-folder).
 - `cargo offload gc` deletes a worktree when its `last-use` is older than 30 days (D-014). It deletes an environment profile that no call used for 30 days. It prunes repository objects that no remaining worktree ref reaches. The mbx store keeps its own budget.
 - All calls to one host share one SSH connection. Beyond the session limit of the SSH server, `ssh` opens an extra connection (D-023). See [SSH session](transport.md#ssh-session).
+
+## Local layout
+
+The client keeps its state in `$XDG_STATE_HOME/cargo-offload/`, else `~/.local/state/cargo-offload/`:
+
+```text
+~/.local/state/cargo-offload/
+  client-id                       random ID of this client
+  path-method/<host>              path method that the host reported last (D-026)
+  nix-system/<host>               Nix system of the host
+  nix-drv/                        last known dev shell derivation of each worktree and remote system (D-021)
+  target-sync/<worktree key>      T of the last call whose sync finished (D-039)
+  target-folder/<worktree key>    target folder of the last report, relative to the worktree (D-040)
+  target-index/<repository key>/
+    <worktree key>                files that the syncs left in the worktree, with size, time, and content hash (D-019)
+    lock                          held while a sync reads the indexes or updates one
+```
+
+- The records and the indexes are written to a temporary file next to them and renamed, so a reader sees a whole file.
+- An index that does not parse counts as missing, and the next sync of its worktree writes a new one; no older format migrates. The indexes grow with the files of the local targets: each update of an index drops the entries whose file changed, and the index of a removed worktree goes when a sibling reads it. See [Content shared across worktrees](target-sync.md#content-shared-across-worktrees).
+- The git state of the snapshots lives in the git dir of the repository, in `cargo-offload/` (see [Source sync](sync.md)).
 
 ## Cross-system use
 

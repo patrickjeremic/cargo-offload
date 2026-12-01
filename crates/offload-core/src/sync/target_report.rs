@@ -15,7 +15,10 @@ use super::{
     target_args::TargetArgs,
     target_units::{DocFolder, ProfileDir, TargetUnit, push_report_units, push_settle_function},
 };
-use crate::{PathMethod, ScriptCommand, ShellWord};
+use crate::{
+    PathMethod, ScriptCommand, ShellWord,
+    local_copy::{ManifestFile, ManifestScope, push_manifest},
+};
 
 /// Bytes of the random value in a [`ReportMarker`].
 pub const MARKER_NONCE_LEN: usize = 16;
@@ -68,6 +71,7 @@ pub struct TargetReportStep {
     call: CallTime,
     synced_through: Option<CallTime>,
     args: TargetArgs,
+    manifest: ManifestScope,
 }
 
 impl TargetReportStep {
@@ -75,7 +79,7 @@ impl TargetReportStep {
     /// `tree`, with `marker`. `synced_through` is the local time of the last
     /// call whose sync finished: the script removes the call markers up to
     /// it. `args` are the arguments of the command that decide its target
-    /// folder.
+    /// folder. `manifest` says which files the manifest lists (D-019).
     #[must_use]
     pub const fn new(
         marker: ReportMarker,
@@ -83,6 +87,7 @@ impl TargetReportStep {
         call: CallTime,
         synced_through: Option<CallTime>,
         args: TargetArgs,
+        manifest: ManifestScope,
     ) -> Self {
         Self {
             marker,
@@ -90,6 +95,7 @@ impl TargetReportStep {
             call,
             synced_through,
             args,
+            manifest,
         }
     }
 
@@ -186,9 +192,11 @@ impl TargetReportStep {
     /// [`push_report_units`]): a unit that the script gave the T of a call
     /// as `settled <unit> <T>`, any other unit with one line for each
     /// fingerprint file whose ctime is not before the oldest marker, as its
-    /// unit folder and its ctime, marked `doc` for a doc unit. `end` closes
-    /// the report, so the client can tell a complete report from a cut one.
-    /// A failure here does not change the exit code of the script.
+    /// unit folder and its ctime, marked `doc` for a doc unit. Then the
+    /// manifest of the files that the copy takes (see [`push_manifest`]).
+    /// `end` closes the report, so the client can tell a complete report
+    /// from a cut one. A failure here does not change the exit code of the
+    /// script.
     ///
     /// Before the listing, the units of this call get its T on the remote
     /// host as well, so the next remote Cargo sees an edit made during this
@@ -252,6 +260,8 @@ impl TargetReportStep {
             ],
         );
         push_report_units(text);
+        text.push_str("  done\n");
+        push_manifest(text, self.manifest);
         text.push_str(REPORT_UNITS_TAIL);
     }
 }
@@ -323,7 +333,7 @@ if [ -n "$t" ]; then
 "#;
 
 /// The end of the listing.
-const REPORT_UNITS_TAIL: &str = "  done\nfi\necho end\n";
+const REPORT_UNITS_TAIL: &str = "fi\necho end\n";
 
 /// Whether the remote host has rsync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +405,7 @@ pub struct TargetReport {
     profiles: Vec<ProfileDir>,
     written: Vec<WrittenUnit>,
     docs: DocFolder,
+    manifest: Vec<ManifestFile>,
 }
 
 impl TargetReport {
@@ -428,6 +439,7 @@ impl TargetReport {
         let mut fingerprints = Vec::new();
         let mut settled = Vec::new();
         let mut doc_units = Vec::new();
+        let mut manifest = Vec::new();
 
         for line in lines {
             let invalid = || TargetReportError::line(line);
@@ -484,6 +496,7 @@ impl TargetReport {
                     }
                     settled.push(WrittenUnit::new(unit, call));
                 }
+                "file" => manifest.push(ManifestFile::parse(rest).ok_or_else(invalid)?),
                 _ => return Err(invalid()),
             }
         }
@@ -505,6 +518,7 @@ impl TargetReport {
             written,
             docs,
             profiles,
+            manifest,
         })
     }
 
@@ -543,6 +557,15 @@ impl TargetReport {
     #[must_use]
     pub const fn docs(&self) -> DocFolder {
         self.docs
+    }
+
+    /// The manifest: each file that the copy takes, with its size, its
+    /// remote file time, and its content hash, in the scope that the call
+    /// asked for (D-019). Paths are relative to the target folder.
+    #[inline]
+    #[must_use]
+    pub fn manifest(&self) -> &[ManifestFile] {
+        &self.manifest
     }
 }
 

@@ -28,9 +28,9 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, CallTime, CargoTarget, ClientId, NamespaceRefusal, PathMethod, ProfileDir,
-    RemoteScript, ReportMarker, SamePaths, ScriptBuilder, ScriptCommand, ShellWord, Status,
-    TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
+    BOOTSTRAP_COMMAND, CallTime, CargoTarget, ClientId, ManifestScope, NamespaceRefusal,
+    PathMethod, ProfileDir, RemoteScript, ReportMarker, SamePaths, ScriptBuilder, ScriptCommand,
+    ShellWord, Status, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -753,6 +753,7 @@ fn the_report_maps_the_target_folder_of_the_namespace_to_the_remote_work_tree() 
             CallTime::from_nanos(1),
             None,
             TargetArgs::default(),
+            ManifestScope::All,
         ))
         .build();
 

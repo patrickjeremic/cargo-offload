@@ -28,7 +28,10 @@ pub use target_report::{
     CargoTarget, MARKER_NONCE_LEN, RemoteRsync, ReportMarker, TargetReport, TargetReportError,
     TargetReportStep,
 };
+pub(crate) use target_units::{
+    CACHE_TAG, DOC_FOLDER, SYNCED_FOLDERS, SYNCED_HIDDEN_FILE, push_awk,
+};
 pub use target_units::{
-    DocFolder, HASHED_OUTPUT_FOLDERS, ProfileDir, TargetUnit, copy_rules, output_name_hashes,
+    CopySet, DocFolder, HASHED_OUTPUT_FOLDERS, ProfileDir, TargetUnit, output_name_hashes,
 };
 pub use tracked_env::{BuildScriptEnv, EnvDifference, FingerprintJsonError};

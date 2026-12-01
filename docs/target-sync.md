@@ -159,7 +159,7 @@ A remote `build`, `test`, or `run` does not use the lane, so it keeps writing `t
 
 ## What syncs
 
-The client copies the profile folders of the remote target folder with one rsync call, `rsync -a -H -z --modify-window=-1`, into the local target folder, through the shared SSH connection. The remote target folder is the folder that Cargo named, below `ws/<worktree key>/src/`, a plain folder (see [The remote target folder](#the-remote-target-folder)). rsync follows a symbolic link at the top of the local target folder, so an mbx-managed local target works.
+The client copies the profile folders of the remote target folder with one rsync call, `rsync -a -H -z --modify-window=-1`, into the local target folder, through the shared SSH connection. The remote target folder is the folder that Cargo named, below `ws/<worktree key>/src/`, a plain folder (see [The remote target folder](#the-remote-target-folder)). rsync follows a symbolic link at the top of the local target folder, so an mbx-managed local target works. Before rsync, the client copies the files whose content a sibling worktree of the same repository holds from there (see [Content shared across worktrees](#content-shared-across-worktrees)); rsync then skips them.
 
 rsync skips a file whose size and time match the local one, and by default it compares whole seconds. The remote units carry the T of their call (see [Local file times on the remote host](#local-file-times-on-the-remote-host)), so without `--modify-window=-1`, which compares the nanoseconds as well (rsync 3.1.3 or later on the receiving side), a unit that two calls within one second wrote kept its old local output of the same size under the new time; the end-to-end test of the timestamp rule showed it (`lib-v1` instead of `lib-v2`).
 
@@ -214,13 +214,46 @@ Local test on 2026-11-27: two worktrees at different paths, one with a changed s
 
 The files that differ are the changed crate, the binaries, and small files with absolute paths (`.d` files, `root-output`).
 
-The sync of one profile folder has three steps:
+The sync of a target folder has three steps, in one call of D-011: the manifest comes with the target report, and the local copy needs no round trip.
 
-1. Manifest: the remote script lists each file to sync with its size and content hash. A hash cache on the remote host, keyed by inode, size, and file time, hashes only new files.
-2. Local copy: the client keeps an index of the files that earlier syncs wrote into each local worktree, with their hashes. For a file with a known hash, the client checks size and file time of the local source, then copies it. It uses a reflink where the filesystem supports it. It never uses a hard link: mbx shows that shared hard links across checkouts make Cargo rebuild in the other checkout. The copy gets the remote file time from the manifest, so the rsync quick check of step 3 skips it.
-3. Transfer: rsync transfers only the remaining files, with delta transfer against the local file at the same path, and compression.
+1. Manifest: after the unit listing, the report lists each regular file of the copy (see [What syncs](#what-syncs): the synced folders, the uplifted files, and `.mbx-launcher-root` of each profile folder, `CACHEDIR.TAG`, and `doc/` without its hidden entries) as `file <hash> <size> <time> <path>`: the SHA-256 of its content, its size, its file time as `find -printf '%T@'` prints it, and its path relative to the target folder (see [Target report](transport.md#target-report)). The script runs with `LC_ALL=C` and leaves out a name with a byte outside printable ASCII or a `\`, which a line cannot carry or `sha256sum` escapes; rsync still copies such a file.
+2. Local copy: before rsync, under the Cargo locks of the profile folders, the client copies from sibling worktrees each file of the manifest that the copy takes (the kept units and a `doc/` that does not sync stay out, as for rsync) and that the worktree lacks (see below).
+3. Transfer: rsync transfers the remaining files, with delta transfer against the local file at the same path, and compression, as before. After the time step, the client records the files of the manifest in the index of the worktree.
 
-Parallel syncs of different worktrees update the index under a lock.
+The hash cache: the remote script keeps `ws/<worktree key>/hashes`, one line `<inode> <size> <mtime> <hash>` for each file of the last listing. A file whose inode, size, and file time match a line keeps its hash; only new or changed files go to `sha256sum`. Each listing writes the cache again with the files that it found, so the cache holds the files of the target and no more. The cache lies in the workspace, because the inodes of another workspace never match. On `hetzner` on 2026-12-01, `sha256sum` of all 376 files (144 MB) of the target of this repository took 85 ms, and the listing 3 ms.
+
+The scope of the manifest: when the worktree has an index, the manifest lists only the files whose change time (ctime) is not before the oldest call marker, the rule of the units: the files that changed since the last finished sync. The index holds the files of the earlier syncs. Without an index, or with one that does not parse, the manifest lists every file, so the first sync of a worktree builds a whole index. The client decides the scope before the call, from its own index.
+
+The index: the client keeps one file for each local worktree in `target-index/<repository key>/<worktree key>` of its state folder (see [Local layout](architecture.md#local-layout)): the absolute worktree path, then one line `<hash> <size> <time in nanoseconds> <path relative to the worktree>` for each file that a finished sync left, with the size and time that the file had after the time step. A file of another format or that does not parse counts as no index and is replaced, without a migration. Each update first drops every entry whose file no longer has the size and time of the entry, so the index holds only files of the local target whose content it knows; it grows with the files of the target. The index of a worktree whose folder no longer exists is removed when a sibling reads it.
+
+The copy decision for a file of the manifest (`CopyDecision` in `offload-core`):
+
+- The local file has the size and time of the manifest: rsync skips it.
+- The own index knows the content of the manifest at that path, and the file still has the stamp of its entry: rsync only sets its time, and its delta sends no data.
+- An empty file, or a content that no sibling index knows: rsync transfers it.
+- Else the client copies it from the first sibling file with that hash and size, in a temporary file next to the destination, which then replaces the destination. The sibling file counts only while it has the size and time of its index entry, before and after the copy; a sibling file that changed, for example after a local edit and a local build in that worktree, is skipped, and rsync transfers the file. A copy is a reflink (`FICLONE`) where the filesystem supports it, else a plain copy. It is never a hard link: mbx shows that shared hard links across checkouts make Cargo rebuild in the other checkout. The copy gets the permissions of the sibling file and the remote file time of the manifest, the time that rsync would give it, so the quick check of rsync skips it; then the time step gives the files of the written units their T, as after rsync (D-039).
+
+A local edit in one worktree changes the content of its units, so their hashes differ from those of a clean sibling, and the sibling gets them from rsync. Files with the same content are copied whatever their worktree built them from: the fingerprint files of a unit do not hold the source content, so a clean worktree may take them from an edited one, which is the same bytes.
+
+Locks: the copy and the record run under the Cargo locks of the destination, as rsync does. The indexes of a repository have one lock file, `target-index/<repository key>/lock`. A sync holds it while it reads the indexes and while it updates its own index, a few milliseconds each, so two syncs of the same worktree, for example a build and a check in the mbx check lane, never lose each other's entries. The copy itself runs without it.
+
+On the dashboard, the local copy has its own phase `local copy`, with the bytes copied of the bytes planned, between the build and the target sync; it shows only while it runs. The target sync then shows the bytes that came from sibling worktrees next to the bytes of rsync (D-042).
+
+Results on `hetzner` on 2026-12-01, a debug build, the first sync of each worktree (rsync with `--stats`; the copied bytes from the dashboard state):
+
+| Project | Worktree | rsync files | rsync file bytes | rsync bytes received | rsync time | Copied from siblings |
+|---|---|---|---|---|---|---|
+| Scratch mbx flake, 2 crates, 40 units | first, no sibling | 414 | 174,189,235 | 42,970,287 | 3,539 ms | 0 |
+| | second | 80 | 47,840,591 | 11,178,277 | 1,060 ms | 126,348,809 |
+| This repository at 7215837, 39 units | first, no sibling | 375 | 134,881,524 | 39,913,689 | 3,293 ms | 0 |
+| | second | 68 | 25,768,767 | 6,628,753 | 701 ms | 109,112,757 |
+
+Local `cargo build -v` afterwards reported only `Fresh` in all four worktrees (40 and 39 units). The files that still differ are the workspace units and the binaries, the `.d` files, the unit of `serde_core`, whose build script writes to `OUT_DIR` and whose rlib names that absolute folder below the worktree (`…/proj2/target/debug/build/serde_core/a75b9826cbb00e70/out/private.rs`, D-044), and units that depend on it, such as `serde_json` and `toml`, whose rlibs differ without naming the path. A third worktree of the scratch project whose only sibling held a local edit of `s11lib` got `libs11lib.rlib` from rsync, with the hash of its own remote build (`53255cc5…`, the edited sibling `2059688e…`), printed the unedited message, and was `Fresh`.
+
+Remaining gaps:
+
+- After a local `cargo clean`, the index keeps an entry only for the files that change on the remote host; the others come back with rsync but stay out of the index until they change remotely. Deleting the index file of the worktree makes the next manifest list every file.
+- A manifest of every file costs one line of about 170 bytes for each file of the target in the report, once for each worktree.
 
 ## Timestamps
 

@@ -16,8 +16,10 @@
 //! - [`Status`] parses the status line of the remote script.
 //! - [`SshOptions`] gives the `ssh` arguments of each call kind, and
 //!   [`RSYNC_SHELL`] runs rsync over them.
-//! - [`TargetReport`] and [`copy_rules`] drive the target sync, and
+//! - [`TargetReport`] and [`CopySet`] drive the target sync, and
 //!   [`BuildScriptEnv`] compares the environment that build scripts track.
+//! - [`ManifestFile`], [`WorktreeIndex`], and [`CopyDecision`] drive the
+//!   local copy of target content from sibling worktrees (D-019).
 //! - [`run_program`] and [`ElfLayout`] find the program of
 //!   `cargo offload run` and the ELF interpreter that it needs.
 //! - [`dashboard`] holds the state that each call publishes for
@@ -27,6 +29,7 @@
 
 pub mod dashboard;
 pub mod limits;
+mod local_copy;
 mod nix;
 mod outside;
 mod paths;
@@ -36,6 +39,10 @@ mod sync;
 mod transport;
 mod workspace_key;
 
+pub use local_copy::{
+    ContentHash, CopyDecision, FileStamp, IndexEntry, IndexError, ManifestFile, ManifestScope,
+    SiblingSources, SourceFile, UnixNanos, WorktreeIndex,
+};
 pub use nix::{DerivationPathError, NixSteps, StoreDerivation};
 pub use outside::{MetadataError, OutsideItems, OutsidePaths};
 pub use paths::{LocalPathError, LocalPathProblem, NamespaceRefusal, PathMethod, SamePaths};
@@ -46,11 +53,11 @@ pub use plain::{
 pub use program::{ElfLayout, FileRange, interpreter_path, is_stub_loader, run_program};
 pub use sync::{
     BuildScriptEnv, CallMarker, CallTime, CargoRoots, CargoRootsError, CargoTarget, CheckLane,
-    CommitId, CommitIdError, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,
+    CommitId, CommitIdError, CopySet, DocFolder, EnvDifference, FileTimes, FingerprintJsonError,
     HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN, MbxTargetSettings,
     OutsideTree, ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync, SyncPlan,
     TargetArgs, TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope,
-    WrittenUnit, copy_rules, output_name_hashes, touch_stamp, unit_call_times,
+    WrittenUnit, output_name_hashes, touch_stamp, unit_call_times,
 };
 pub use transport::{
     BOOTSTRAP_COMMAND, ControlDir, ControlDirError, ControlDirProblem, PlainOutput, ProgressWidth,

@@ -53,6 +53,19 @@ fn the_stepper_shows_an_installation_of_plain_mode_while_it_runs() {
     assert!(!plain(&stepper(&Phase::Build, 100)).contains("rustup"));
 }
 
+/// The local copy from sibling worktrees shows only while it runs, right
+/// before the target sync (D-019).
+#[test]
+fn the_stepper_shows_the_local_copy_while_it_runs() {
+    let line = stepper(&Phase::LocalCopy(Transfer::new(Some(10))), 120);
+    assert_eq!(
+        plain(&line),
+        "● snapshot ── ● dev shell ── ● upload ── ● build ── ◉ local copy ── ○ target sync"
+    );
+    let sync = stepper(&Phase::TargetSync(Transfer::new(None)), 120);
+    assert!(!plain(&sync).contains("local copy"));
+}
+
 #[test]
 fn the_time_left_needs_a_total_and_a_speed() {
     let transfer = |done, total, speed| Transfer { done, total, speed };

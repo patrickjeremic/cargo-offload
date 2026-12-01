@@ -13,6 +13,7 @@ use std::{
 };
 
 use super::target_units::TargetUnit;
+use crate::local_copy::UnixNanos;
 
 /// The local time of a call: nanoseconds since the Unix epoch on the clock
 /// of the client, right before the snapshot of the call (T of D-039).
@@ -94,6 +95,16 @@ impl RemoteTime {
             secs: secs.parse().ok()?,
             nanos,
         })
+    }
+
+    /// The time in nanoseconds since the Unix epoch; none beyond the
+    /// range of [`UnixNanos`], past the year 2554.
+    #[must_use]
+    pub fn unix_nanos(self) -> Option<UnixNanos> {
+        self.secs
+            .checked_mul(1_000_000_000)
+            .and_then(|nanos| nanos.checked_add(u64::from(self.nanos)))
+            .map(UnixNanos::new)
     }
 }
 
