@@ -4,7 +4,7 @@
 
 cargo-offload compiles a Rust workspace on a remote host over SSH. Local Cargo then treats the remote build as its own build (D-015).
 
-This document describes the design of the cleanroom rewrite (D-001). The plan is [plans/001-cleanroom-rewrite.md](../plans/001-cleanroom-rewrite.md). Until the cutover slice, the old code at the repository root still exists.
+This document describes the design of the tool. It replaced an older tool in a cleanroom rewrite (D-001).
 
 Other parts of the design:
 
@@ -60,14 +60,6 @@ The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both acc
 - Cargo runs in the remote work tree, in the same folder relative to the worktree as the current local folder. A local folder that holds no tracked file is created in the remote work tree.
 - When `ssh` exits with 255, the connection failed or broke, or the remote watchdog stopped the call. The tool then reports a connection error and exits with 255, and does not sync the target.
 - When the target sync fails, the tool prints the error after the output of Cargo and exits with 74 (see [Exit code](target-sync.md#exit-code)).
-
-What works now, during the rewrite:
-
-- `cargo offload <cargo subcommand> [args]` in Nix mode and in plain mode: the source sync, the dev shell with the parallel check of D-021 or rustup with the `[y/N]` prompt of D-012, the repairs, the output, the exit code of Cargo, and the target sync into the local `target/`, with the content that sibling worktrees hold copied locally (D-019), so local Cargo continues from the remote build.
-- `cargo offload run [args] [-- program args]` and its alias `r`: the remote build, the target sync, and the local `cargo run`.
-- `cargo offload tui`: the dashboard.
-- `cargo offload doctor` and `cargo offload skill`.
-- `cargo offload gc [--dry-run]`, and the free-space floor after each Cargo call.
 
 ## Doctor
 
@@ -131,6 +123,8 @@ The remote host needs almost no setup (D-004).
 |---|---|
 | Nix mode | SSH server, git, rsync, Nix with flakes |
 | Plain mode | SSH server, git, rsync, a C compiler, and `rustup`. When `rustup` is absent, the tool can install it after a `[y/N]` prompt (D-012); the installation needs `curl` or `wget`, `uname`, and a Linux or macOS host on x86-64 or 64-bit ARM. |
+
+Both modes also need a lock tool (`flock` from util-linux on Linux, see [Workspace lock](transport.md#workspace-lock)) and GNU `find`, whose `-printf` the target report and `gc` use.
 
 The path method of D-026 uses `unshare` from util-linux and unprivileged user namespaces on Linux hosts. Without them, the remote build still runs, and the tool warns that local Cargo will rebuild.
 

@@ -48,25 +48,49 @@
         let
           pkgs = pkgsFor system;
           rustToolchain = rustToolchainFor system;
+          # The toolchain of rust-toolchain.toml, not the Rust of nixpkgs, which can
+          # be older than the release that the project pins.
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rustToolchain;
+            rustc = rustToolchain;
+          };
+          manifest = pkgs.lib.importTOML ./crates/cargo-offload/Cargo.toml;
+          # The tool starts these programs on this machine.
+          runtimePath = pkgs.lib.makeBinPath [
+            pkgs.git
+            pkgs.rsync
+            pkgs.openssh
+          ];
         in
         {
-          default = pkgs.rustPlatform.buildRustPackage {
-            pname = "cargo-offload";
-            version = "0.1.0";
-            src = pkgs.lib.cleanSource ./.;
+          default = rustPlatform.buildRustPackage {
+            pname = manifest.package.name;
+            inherit (manifest.package) version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+              ];
+            };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [
-              rustToolchain
-              pkgs.makeWrapper
+            cargoBuildFlags = [
+              "--package"
+              "cargo-offload"
             ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            # The tests run the remote script with git, rsync, flock, and the user
+            # namespaces of a normal host; they run with cargo-nextest in the dev
+            # shell (D-032), not in the build sandbox.
+            doCheck = false;
             postInstall = ''
-              wrapProgram $out/bin/offload \
-                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.rsync pkgs.openssh ]}
+              wrapProgram $out/bin/cargo-offload --prefix PATH : ${runtimePath}
             '';
             meta = {
-              description = "Offload Rust compilation to a remote server";
+              inherit (manifest.package) description;
               license = pkgs.lib.licenses.mit;
-              mainProgram = "offload";
+              mainProgram = "cargo-offload";
             };
           };
         }

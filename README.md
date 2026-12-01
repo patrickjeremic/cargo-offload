@@ -1,153 +1,148 @@
 # cargo-offload
 
-Offload Rust compilation to a remote server. Build on a powerful machine, get binaries back locally.
+`cargo offload` runs a Cargo command of your Rust workspace on a remote host over SSH. Then it copies the build state of the host into your local `target/`. Local Cargo continues from that build: a `cargo build` or `cargo run` after it compiles nothing.
 
-## Prerequisites
+Use it for `build`, `check`, `clippy`, `test`, `nextest`, `doc`, and `run` when a build is too heavy for this machine, or when the host is faster.
 
-- **Local**: `rsync`, `ssh`, Rust toolchain
-- **Remote**: `ssh` server, Rust toolchain (via `rustup`)
-- Passwordless SSH access (SSH keys) to the remote server
-
-## Installation
-
-```bash
-cargo install --git https://github.com/patrickjeremic/offload
-```
-
-Or from a local clone:
-
-```bash
-cargo install --path .
-```
-
-## Configuration
-
-Set the remote host via CLI flag or environment variable:
-
-```bash
-# Environment variable (supports user@host:port format)
-export CARGO_OFFLOAD_HOST=user@build-server.com:22
-
-# Or pass it every time
-offload --host user@build-server.com build
-```
-
-## Commands
-
-### build
-
-Compile on the remote server and copy binaries back:
-
-```bash
-offload build
-offload build --release
-offload build --bin my-binary
-```
-
-Artifacts are placed in `target/offload/<target>/<profile>/`.
-
-### run / run-local
-
-Build remotely, then run the binary locally:
-
-```bash
-offload run
-offload run --bin my-binary
-offload run --release -- --config app.toml
-```
-
-`run-local` is an alias for `run`.
-
-### run-remote
-
-Build and execute on the remote server. Supports SSH port forwarding:
-
-```bash
-offload run-remote
-offload -L 8080 run-remote
-offload -L 3000:8080 run-remote -- --release
-```
-
-### test
-
-Run tests on the remote server:
-
-```bash
-offload test
-offload test -- --lib
-```
-
-### clippy
-
-Run clippy on the remote server:
-
-```bash
-offload clippy
-offload clippy -- -D warnings
-```
-
-### toolchain
-
-Manage toolchains on the remote server:
-
-```bash
-offload toolchain install nightly
-offload toolchain list
-```
-
-### clean
-
-Remove remote build directory and local `target/offload/`:
-
-```bash
-offload clean
-```
-
-## Global options
-
-| Flag | Short | Description |
-|------|-------|-------------|
-| `--host <HOST>` | `-h` | SSH host (`user@host` or `user@host:port`) |
-| `--port <PORT>` | `-p` | SSH port (default: 22) |
-| `--target <TRIPLE>` | | Target triple (default: `x86_64-unknown-linux-gnu`) |
-| `--env <KEY=VALUE>` | `-e` | Environment variable for the remote cargo command (repeatable) |
-| `--sync-git` | | Include `.git/` in the sync (for builds that run `git`) |
-| `--copy-all-artifacts` | | Copy the full target directory including `deps/`, `build/`, `incremental/` |
-| `--forward <SPEC>` | `-L` | SSH port forward: `port` or `local:remote` (repeatable) |
-
-## Toolchain detection
-
-`offload` picks up the project toolchain automatically:
-
-1. `rust-toolchain.toml` (`[toolchain] channel = "..."`)
-2. `rust-toolchain` (plain text)
-3. Local `cargo --version` as fallback
-
-Override with `+toolchain` syntax:
-
-```bash
-offload +nightly build
-offload +1.80.0 test
+```sh
+cargo offload --host buildbox build --release
+cargo offload --host buildbox nextest run --workspace
+cargo offload --host buildbox run -- --config app.toml
 ```
 
 ## How it works
 
-1. `rsync` syncs source to `/tmp/cargo-offload/<project>/` on the remote
-2. Toolchain and target are installed via `rustup` if needed
-3. `cargo <command>` runs on the remote with the specified target
-4. For `build`/`run`, compiled artifacts are copied back via `rsync`
+1. The tool takes a git snapshot of your worktree, with your uncommitted changes. It does not change your git index or refs.
+2. It sends only the git objects that the host does not have yet.
+3. On the host, Cargo runs in the dev shell of your flake (Nix mode), or through rustup with the toolchain of `rust-toolchain.toml` (plain mode).
+4. The output of Cargo comes back while it runs. The tool exits with the exit code of Cargo.
+5. The tool copies the remote target state into your local `target/` with rsync.
+6. For `run`, local Cargo then runs the program. It finds every unit fresh.
 
-## Tips
+Build scripts, proc macros, linking, and tests run on the host. On Linux hosts, remote Cargo sees your local worktree path and your local `CARGO_HOME` path in a mount namespace. Thus the local fingerprints of Cargo agree with the remote build.
 
-Use SSH connection multiplexing for faster repeated connections:
+## Install
 
+With Nix, from the flake. The package wraps the binary so that it finds `git`, `rsync`, and `ssh`:
+
+```sh
+nix profile install github:patrickjeremic/cargo-offload
 ```
-# ~/.ssh/config
-Host build-server
-    ControlMaster auto
-    ControlPath ~/.ssh/master-%r@%h:%p
-    ControlPersist 10m
+
+In a NixOS or Home Manager configuration, add the flake as an input and install its default package:
+
+```nix
+# flake.nix
+inputs.cargo-offload.url = "github:patrickjeremic/cargo-offload";
+
+# configuration
+environment.systemPackages = [
+  inputs.cargo-offload.packages.${pkgs.stdenv.hostPlatform.system}.default
+];
 ```
+
+With Cargo:
+
+```sh
+cargo install --locked --git https://github.com/patrickjeremic/cargo-offload cargo-offload
+```
+
+Cargo finds the binary `cargo-offload` on your `PATH` and runs it as `cargo offload`.
+
+## Requirements
+
+The tool supports a Linux client with a Linux host. Support for macOS (a macOS client with a macOS host) can come later.
+
+This machine needs:
+
+- `git`.
+- `rsync` 3.1.3 or later.
+- The OpenSSH client, with access to the host without a password prompt (an SSH key or an agent).
+- Cargo, for the local part of `run` and for your local builds.
+- Nix with flakes, for projects with a `flake.nix`. The tool finds the dev shell of the host locally.
+
+The remote host needs almost no setup. The tool installs no service and no agent on it.
+
+| Project | Host needs |
+|---|---|
+| With `flake.nix` at the top of the worktree (Nix mode) | An SSH server, `git`, `rsync`, `flock` (util-linux), GNU `find`, and Nix with flakes. The toolchain and the native libraries come from the flake. |
+| Without a flake (plain mode) | An SSH server, `git`, `rsync`, `flock` (util-linux), GNU `find`, a C compiler, and `rustup`. Without `rustup`, the tool asks `[y/N]` and can install it; the installation needs `curl` or `wget`. |
+
+For the same paths on the host, the host needs `unshare` from util-linux and unprivileged user namespaces. Without them, the remote build still runs, but local Cargo can build again. `cargo offload doctor` tells you the reason. Ubuntu 24.04 and later restrict unprivileged user namespaces by default.
+
+## Usage
+
+Give the host with `--host` before the Cargo command, or set `CARGO_OFFLOAD_HOST`. Each destination that `ssh` accepts works, also a host alias from `~/.ssh/config`:
+
+```sh
+cargo offload --host buildbox clippy --all-targets -- -D warnings
+export CARGO_OFFLOAD_HOST=buildbox
+cargo offload test
+```
+
+Run the command in the folder where you would run Cargo. Remote Cargo starts in the same folder relative to the worktree.
+
+| Command | Effect |
+|---|---|
+| `cargo offload <cargo subcommand> [args]` | Runs the Cargo command on the host with its arguments unchanged, then syncs the target state into the local `target/`. |
+| `cargo offload run [args] [-- program args]` | Builds on the host, syncs, checks that this machine can start the program, then runs `cargo run` locally. |
+| `cargo offload tui` | Shows the running and recently finished calls of this machine in a full-screen dashboard. |
+| `cargo offload gc [--dry-run]` | Deletes the remote workspaces and dev shells that no call used for 30 days, and prunes the remote repositories. `--dry-run` only shows what it would delete. |
+| `cargo offload doctor` | Checks this machine, the SSH connection, and the host. It prints one line for each check, with a fix. |
+| `cargo offload skill` | Prints a usage guide for coding agents. It needs no host. |
+
+`gc`, `doctor`, `skill`, and `tui` are reserved names. Each other subcommand goes to Cargo. A `+toolchain` argument is refused: the project sets the toolchain.
+
+Exit codes: the exit code of Cargo (for `run`, of your program); 255 when the SSH connection failed or broke; 74 when Cargo finished but the target sync failed; 1 for an error of the tool.
+
+## What syncs
+
+To the host:
+
+- Tracked files, and untracked files that git does not ignore, with your uncommitted changes.
+- Initialized submodules and other nested repositories.
+- Path dependencies outside the worktree, also `[patch]` entries with a `path`.
+
+Not to the host: files that git ignores (for example `.env`), target folders, and submodules without a checkout. Thus a file that the build needs must not be ignored.
+
+Back from the host: the profile folders of the remote target (`debug/`, `release/`, and others) with their build state, `doc/`, and the outputs. `incremental/` stays on the host. A target folder outside the worktree stays on the host.
+
+## Dashboard
+
+`cargo offload tui` shows all calls of this machine: the running calls with their phase, the upload and sync progress, and the current Cargo line, then the finished calls, and the live Cargo output of the selected call. Each call publishes its state; a call needs no switch for it. Start the dashboard in a second terminal.
+
+## Remote state and disk space
+
+The host keeps all state of the tool in `~/.cache/cargo-offload/`. Each worktree has its own remote workspace. Worktrees of the same repository share their git objects.
+
+- `cargo offload gc` deletes what no call used for 30 days.
+- Each call keeps 10 % of the disk of the host free (at least 5 GiB, at most 50 GiB). Below that, it deletes the target folders of other remote workspaces of the same user, the least recently used first.
+
+## Limits
+
+- Linux client and Linux host only. A host of another architecture builds, but the target stays on the host and `run` is refused.
+- One call at a time in one worktree. A second call waits for the first.
+- No remote run, no port forwarding, and no generic `exec` command.
+
+## Documentation
+
+- [Architecture](docs/architecture.md): commands, doctor, dashboard, remote and local layout.
+- [Source sync](docs/sync.md), [Environment](docs/environment.md), [Transport](docs/transport.md), and [Target sync](docs/target-sync.md).
+- [Decision ledger](docs/decisions.md).
+
+## Development
+
+The flake has a dev shell with the pinned toolchain, cargo-nextest, and the mbx build cache. Run Cargo through it:
+
+```sh
+nix develop -c cargo nextest run --workspace
+nix develop -c cargo test --doc --workspace
+nix develop -c cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::all
+nix develop -c cargo fmt --all --check
+nix build
+```
+
+The workspace has two crates in `crates/`: `offload-core`, the pure core without I/O, and `cargo-offload`, the binary. [AGENTS.md](AGENTS.md) has the rules for changes.
 
 ## License
 
