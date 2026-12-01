@@ -358,6 +358,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: The flake package brings its own rsync. A `cargo install` on an old system needs a newer rsync on `PATH`.
 - Owning architecture section: [Target sync](target-sync.md)
 
+**D-059 - Remote Cargo gets the local variables that change the build settings**
+- Status: Accepted
+- Decision: The client passes `CI`, `CARGO_INCREMENTAL`, and every `CARGO_PROFILE_*` variable of its own environment, with their values, to remote Cargo. The list is fixed in the code and named in the docs. A variable that is not set locally is also not set for remote Cargo.
+- Alternatives considered: Set only `CARGO_INCREMENTAL` from a local decision. Do not forward, and warn when these variables are set.
+- Rationale: The final test run on 2026-12-01 showed local rebuilds in five of six setups. Cargo turns off incremental compilation when `CI` is set, and the local environment of the agents set it while remote Cargo did not see it, so the unit hashes differed. The user chose to forward on 2026-12-01.
+- Consequences/constraints: The values reach the remote host; none of them is secret by Cargo's design. The remote shell script quotes them as all other values. The test run repeats every setup with and without `CI`.
+- Owning architecture section: [Target sync](target-sync.md)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**
