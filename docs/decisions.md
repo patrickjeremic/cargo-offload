@@ -333,6 +333,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Amendment (2026-11-30, agent, from the intent of the user): NixOS installs a stub loader at `/lib64/ld-linux-x86-64.so.2` by default (`environment.stub-ld`), which only prints "Could not start dynamically linked executable" and exits 127. The check therefore also treats a loader as missing when its canonical path is a Nix store path whose name after the hash starts with `stub-ld`; a loader of `programs.nix-ld` passes. The check reads names only and starts no process.
 - Owning architecture section: [Plain mode](environment.md#plain-mode)
 
+**D-055 - Each stored format has a version; other versions are replaced, not migrated**
+- Status: Accepted
+- Decision: Every format that outlives one binary carries a version: the dashboard state files, the local state records, and the remote workspace layout. A binary ignores data of another version and replaces it with fresh data. No release contains a migration.
+- Alternatives considered: A migration for each format change. Additive formats that change their version only for a real break.
+- Rationale: All of these formats are caches: losing one makes the next call slower, never wrong. The user chose the recommended rule as the release gate of the closeout (D-052 amendment).
+- Consequences/constraints: After an update that changes a format, the first call of each worktree rebuilds on the remote host with a full upload, and the dashboard shows only the calls of the new version. A remote workspace of another layout version is deleted and created again.
+- Owning architecture section: [Remote layout](architecture.md#remote-layout)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**
