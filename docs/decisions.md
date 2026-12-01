@@ -191,6 +191,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Mirror only the crate folder (D-017).
 - Rationale: A test on `hetzner` on 2026-11-27 with both paths mirrored gave 37 `Fresh` units locally. A build script that ran again locally then worked also with a plain local `target/`, and the debug information named only local paths. The user chose full mirroring.
 - Consequences/constraints: Without the namespace, a dev shell with mbx needs an mbx-managed local `target/`, and `doctor` warns. The work tree never goes to the local path on the remote disk, because it could collide with a real checkout there.
+- Amendment (2026-12-01, user): In plain mode, the namespace also shows the remote rustup folder (`RUSTUP_HOME`) at the local rustup path, when the local Cargo comes from rustup. For `clippy`, Cargo puts the absolute path of `clippy-driver` into the hash of each unit, and with rustup that path lies under `RUSTUP_HOME`: on `hetzner` on 2026-12-01, a local `cargo clippy` after `cargo offload clippy` rebuilt the workspace crates because the paths were `/home/ko1N/.rustup/…` and `/home/patrick/.rustup/…`. Without the namespace, or when the local Cargo does not come from rustup, the call warns once for each host that a local `clippy` rebuilds. Nix mode needs nothing: both sides use the same store path.
 - Owning architecture section: [Same paths](target-sync.md#same-paths)
 
 **D-030 - Guard the host against option injection twice**
