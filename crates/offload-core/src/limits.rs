@@ -81,3 +81,30 @@ pub const FINISHED_VISIBLE: Duration = Duration::from_secs(10 * 60);
 /// `cargo offload tui` draws the total upload and download speed over this
 /// last time, one sample at each redraw. Agreed with the user (D-052).
 pub const SPEED_HISTORY: Duration = Duration::from_secs(5 * 60);
+
+/// The remote host keeps this share of the capacity of its disk free, in
+/// percent (D-048).
+pub const FREE_FLOOR_PERCENT: u64 = 10;
+
+/// The free-space floor is at least this many bytes: 5 GiB (D-048
+/// amendment).
+pub const FREE_FLOOR_MIN: u64 = 5 << 30;
+
+/// The free-space floor is at most this many bytes: 50 GiB (D-048
+/// amendment).
+pub const FREE_FLOOR_MAX: u64 = 50 << 30;
+
+/// The free-space floor of a disk of `capacity` bytes: [`FREE_FLOOR_PERCENT`]
+/// of the capacity, at least [`FREE_FLOOR_MIN`] and at most
+/// [`FREE_FLOOR_MAX`] (D-048).
+#[must_use]
+pub const fn free_floor(capacity: u64) -> u64 {
+    let share = capacity / 100 * FREE_FLOOR_PERCENT;
+    if share < FREE_FLOOR_MIN {
+        FREE_FLOOR_MIN
+    } else if share > FREE_FLOOR_MAX {
+        FREE_FLOOR_MAX
+    } else {
+        share
+    }
+}

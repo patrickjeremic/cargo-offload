@@ -106,7 +106,7 @@ impl Repository {
     /// The repository whose work tree holds `dir`, or `None` when git finds
     /// none. Unlike [`Repository::discover_with`], git prints nothing: a
     /// folder in no repository is an expected answer here.
-    pub(super) fn find(dir: &Path, git: fn() -> Command) -> Result<Option<Self>, SnapshotError> {
+    pub(crate) fn find(dir: &Path, git: fn() -> Command) -> Result<Option<Self>, SnapshotError> {
         let output = Self::rev_parse(dir, git)
             .stdin(Stdio::null())
             .stderr(Stdio::null())

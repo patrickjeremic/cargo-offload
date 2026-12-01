@@ -210,6 +210,12 @@ impl ScriptCleanup {
         );
         Self(text)
     }
+
+    /// The text of the cleanup, for a script of this crate that sets its
+    /// own `EXIT` trap.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The width of Cargo's progress bar in columns (`docs/transport.md`,
