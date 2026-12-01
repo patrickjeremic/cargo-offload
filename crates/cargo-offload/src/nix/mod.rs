@@ -156,7 +156,7 @@ impl NixCli {
             .arg("copy")
             .arg("--derivation")
             .arg("--to")
-            .arg(format!("ssh-ng://{}", host.as_str()))
+            .arg(host.nix_store_url())
             .arg(drv.as_str())
             // Nix puts the host first and these words after it, so the
             // value holds no `--`, which would turn the words after it

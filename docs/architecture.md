@@ -55,7 +55,7 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 
 `gc`, `doctor`, `skill`, and `tui` are reserved names. All other subcommands go to Cargo unchanged.
 
-The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both accept the forms of `ssh`, so `~/.ssh/config` host aliases work.
+The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both accept the forms of `ssh`, including `ssh://user@host:port` in both modes and `~/.ssh/config` host aliases; an alias can set `Port`. For `nix copy`, Nix mode changes an `ssh://` destination to `ssh-ng://`.
 
 - Cargo runs in the remote work tree, in the same folder relative to the worktree as the current local folder. A local folder that holds no tracked file is created in the remote work tree.
 - When `ssh` exits with 255, the connection failed or broke, or the remote watchdog stopped the call. The tool then reports a connection error and exits with 255, and does not sync the target.

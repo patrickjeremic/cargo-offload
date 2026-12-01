@@ -127,6 +127,24 @@ fn missing_host_is_an_error_except_for_the_local_commands() {
 }
 
 #[test]
+fn nix_store_url_prefixes_plain_ssh_destinations() {
+    for (destination, expected) in [
+        ("box.example.com", "ssh-ng://box.example.com"),
+        ("user@box.example.com", "ssh-ng://user@box.example.com"),
+        ("builder", "ssh-ng://builder"),
+    ] {
+        let host = Host::parse(destination.to_owned()).expect("valid host");
+        assert_eq!(host.nix_store_url(), expected);
+    }
+}
+
+#[test]
+fn nix_store_url_replaces_ssh_scheme() {
+    let host = Host::parse("ssh://user@box.example.com:2222".to_owned()).expect("valid host");
+    assert_eq!(host.nix_store_url(), "ssh-ng://user@box.example.com:2222");
+}
+
+#[test]
 fn rejects_empty_host_and_option_like_host() {
     assert_eq!(
         Host::parse(String::new()),

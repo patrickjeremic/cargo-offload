@@ -102,7 +102,7 @@ cargo offload --host buildbox clippy --all-targets -- -D warnings
 CARGO_OFFLOAD_HOST=buildbox cargo offload test
 ```
 
-The value goes directly to `ssh`. Host names, `user@host`, and aliases from `~/.ssh/config` work. Use an SSH alias with `Port` for a non-default port. Nix mode also uses the value in an `ssh-ng://` URL for `nix copy`, so an `ssh://` value is not supported in Nix mode. Remote Cargo starts in the same folder relative to the worktree as the local command.
+The value goes directly to `ssh`. Host names, `user@host`, and aliases from `~/.ssh/config` work. `ssh://user@host:port` works in both modes; an SSH alias with `Port` works too. Nix mode changes the scheme to `ssh-ng://` when it uses the value in the URL for `nix copy`. Remote Cargo starts in the same folder relative to the worktree as the local command.
 
 Examples:
 
@@ -220,7 +220,7 @@ The binary is now `cargo-offload`, and Cargo runs it as `cargo offload`. Aliases
 
 `run-remote`, `-L` and `--forward` port forwarding, `toolchain`, and `clean` are gone. The separate `target/offload/` artifact folder is also gone. Build state now syncs into the target folder that Cargo selects. `gc` removes old remote state; it is not a replacement for `clean`.
 
-The host now comes from `--host` before the Cargo subcommand or from `CARGO_OFFLOAD_HOST`. The new code passes the value to `ssh`. Use `host`, `user@host`, or an SSH alias. The old `user@host:port` form is not an SSH destination. Put a non-default port in `~/.ssh/config` and use its alias. An `ssh://user@host:port` value works only in plain mode; Nix mode cannot use it in the `ssh-ng://` URL of `nix copy`.
+The host now comes from `--host` before the Cargo subcommand or from `CARGO_OFFLOAD_HOST`. The new code passes the value to `ssh`. Use `host`, `user@host`, or an SSH alias. The old `user@host:port` form is not an SSH destination. Put a non-default port in `~/.ssh/config` and use its alias, or use `ssh://user@host:port`, which works in both modes. Nix mode changes its scheme to `ssh-ng://` for `nix copy`.
 
 The old global `--port`, `--target`, `--env`, `--sync-git`, and `--copy-all-artifacts` flags are gone. Pass Cargo options after the Cargo subcommand. The project selects the toolchain, and `+toolchain` is refused.
 

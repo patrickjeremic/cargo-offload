@@ -26,7 +26,7 @@ description: Run Cargo commands of a Rust workspace on a remote build host over 
 
 `gc`, `doctor`, `skill`, and `tui` are reserved names; every other subcommand goes to Cargo.
 
-The host comes from `--host <HOST>` before the subcommand, or from the variable `CARGO_OFFLOAD_HOST`. Any destination that `ssh` accepts works, including aliases of `~/.ssh/config`:
+The host comes from `--host <HOST>` before the subcommand, or from the variable `CARGO_OFFLOAD_HOST`. Any destination that `ssh` accepts works in both modes, including `ssh://user@host:port` and aliases of `~/.ssh/config`; an alias can set `Port`:
 
 ```sh
 cargo offload --host buildbox nextest run --workspace

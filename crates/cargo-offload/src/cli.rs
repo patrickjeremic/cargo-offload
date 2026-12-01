@@ -89,6 +89,15 @@ impl Host {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The Nix store URL of the host for `nix copy`.
+    ///
+    /// An `ssh://` destination keeps its user, host, and port; only its
+    /// scheme changes to `ssh-ng://`.
+    pub fn nix_store_url(&self) -> String {
+        let destination = self.0.strip_prefix("ssh://").unwrap_or(&self.0);
+        format!("ssh-ng://{destination}")
+    }
 }
 
 /// A parsed command, with its resolved host when it needs one.
