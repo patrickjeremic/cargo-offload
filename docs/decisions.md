@@ -380,6 +380,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Amendment (2026-12-02, user): Warm calls keep the existing target sync and sibling-worktree deduplication. Do not pull the remote mbx cache. `mbx cache export` includes the full closure of the selected build, and `mbx cache import` restores only an absent or empty target, so a naive export would add another full download. The user selected `existing_warm_sync` over expanding the plan to an incremental mbx cache transport.
 - Owning architecture section: [Commands that sync](target-sync.md#commands-that-sync)
 
+**D-062 - Show both target-sync outcomes in the README flow**
+- Status: Accepted
+- Decision: Keep the README flow diagram. Show a synced call continuing with local Cargo and a remote-only call leaving its target on the host.
+- Alternatives considered: Remove the diagram and keep prose only.
+- Rationale: The user approved the rendered diagram on 2026-12-02.
+- Consequences/constraints: Update the diagram when the synced commands or `--sync-target` behavior change.
+- Owning architecture section: [Commands that sync](target-sync.md#commands-that-sync)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**

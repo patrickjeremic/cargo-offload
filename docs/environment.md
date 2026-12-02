@@ -37,7 +37,7 @@ The client therefore does not wait for the evaluation (D-021):
 - The client waits for the evaluation before it acts on any end of the first call, also on a repair status. A `stale env` repair therefore always copies the confirmed derivation.
 - When the evaluation fails, the client also stops the call. It reports the error of Nix and exits with 1. The output of the call can already be on the terminal.
 - The client stores a path as the last known one only after the evaluation gave it.
-- The target sync starts only after the confirmation, so a local `target/` never receives outputs of a wrong dev shell.
+- The target sync of a synced call starts only after the confirmation, so a local `target/` never receives outputs of a wrong dev shell.
 - The client prints one line when it restarts a call for a new dev shell.
 - When a call fails outside Cargo, for example on a lost connection, the client reports the error at once and does not wait for the evaluation.
 - The derivation path is a hash of the whole environment. It changes exactly when the environment changes.
@@ -162,7 +162,7 @@ The installation runs after the pack read, before `ready`, under the lock `rustu
 - The step puts the `bin` folder of the toolchain first on `PATH`. Cargo then runs as the `cargo` of the toolchain, not as a rustup proxy: in the namespace of the path method, the local `CARGO_HOME` path covers a remote `~/.cargo/bin` of the same path, and its proxies are gone there (D-026).
 - When local Cargo comes from rustup, the namespace mirrors the selected remote `RUSTUP_HOME` (the host's `RUSTUP_HOME` or `~/.rustup`, or the tool's `rustup/home`) at the absolute local rustup path (D-026 amendment, 2026-12-01). The bind is writable so toolchain and component writes reach the real remote rustup home. Remote Cargo gets `RUSTUP_HOME` at the mirrored path, and the toolchain `bin` below it goes first on `PATH`; `clippy-driver` therefore has the same absolute path on both sides. Already-equal paths need no bind or environment override. Without the namespace, or with a Nix or distribution Cargo, plain-mode `clippy` warns once per host that local `cargo clippy` rebuilds the workspace crates because the driver paths differ.
 - A `+toolchain` argument is refused, as in Nix mode: local Cargo continues from the remote build only with the same toolchain, so the project owns it.
-- Local Cargo finds the units fresh only with the same toolchain release. `stable` can be another release on each machine, so a project that builds on both sides names an exact version in `rust-toolchain.toml`.
+- After a synced call, local Cargo finds the units fresh only with the same toolchain release. `stable` can be another release on each machine, so a project that builds on both sides names an exact version in `rust-toolchain.toml`.
 
 ### The rest of the call
 

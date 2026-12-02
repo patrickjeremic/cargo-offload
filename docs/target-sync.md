@@ -90,7 +90,7 @@ Fallback tests on `hetzner` on 2026-11-27:
 
 ## Commands that sync
 
-Commands that produce artifacts for local use, including `build`, `run`, and `doc`, sync the target back after Cargo exits, also when Cargo fails. Partial results of a failed build are valid units.
+Commands that produce artifacts for local use, including `build` and its alias `b`, `run` and its alias `r`, and `doc` and its alias `d`, sync the target back after Cargo exits, also when Cargo fails. Partial results of a failed build are valid units.
 
 `check` and its alias `c`, `clippy`, `test` and its alias `t`, `nextest`, and `bench` produce their result on the remote host. They skip the target sync by default (D-060). `--sync-target` before Cargo's first `--` requests the sync. After a lightweight call, the local target stays untouched and a following local Cargo command can rebuild. `test` and `nextest` still run the tests remotely (D-016).
 
@@ -114,9 +114,9 @@ Its cost on `hetzner` on 2026-11-27, with a ping round trip of 13.5 ms:
 
 ### Exit code
 
-When the sync succeeds, `cargo offload` exits with the exit code of Cargo. When the sync fails, it prints the error after the output of Cargo and exits with 74, whatever the exit code of Cargo was. 74 is `EX_IOERR` of `sysexits.h`. It differs from Cargo's 101, from the 255 of `ssh`, and from the exit codes of cargo-nextest. The output of Cargo shows its own result. A failed `cargo metadata` is a failed sync: the error names it and prints its output when Cargo succeeded or the metadata output differs from Cargo's error. When both failed with the same error, the sync prints only ``the target did not sync: `cargo metadata` failed on the remote host with the same error as Cargo``, without repeating the error text.
+When target finalization succeeds, `cargo offload` exits with the exit code of Cargo. When it fails, it prints the error after the output of Cargo and exits with 74, whatever the exit code of Cargo was. A lightweight call runs no rsync, but it validates the target metadata of its report and exits with 74 when that metadata is missing or failed. 74 is `EX_IOERR` of `sysexits.h`. It differs from Cargo's 101, from the 255 of `ssh`, and from the exit codes of cargo-nextest. The output of Cargo shows its own result. A failed `cargo metadata` fails target finalization: the error names it and prints its output when Cargo succeeded or the metadata output differs from Cargo's error. When both failed with the same error, the sync prints only ``the target did not sync: `cargo metadata` failed on the remote host with the same error as Cargo``, without repeating the error text.
 
-Before the target sync, each call checks the local `rsync --version` once (D-058). A version below 3.1.3 stops the sync with exit 74 and an error naming the found version and the required 3.1.3, because `--modify-window=-1` must compare nanoseconds on the receiving side.
+Before the target sync, each synced call checks the local `rsync --version` once (D-058). A version below 3.1.3 stops the sync with exit 74 and an error naming the found version and the required 3.1.3, because `--modify-window=-1` must compare nanoseconds on the receiving side. A lightweight call runs no rsync, so it neither probes the local version nor transfers.
 
 ## Target folder
 

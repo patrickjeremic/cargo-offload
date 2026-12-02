@@ -1,6 +1,6 @@
 # Lightweight Target Sync for Remote-Only Commands
 
-Status: Approved
+Status: Done
 Target workflow: agent-orchestration
 
 ## User Requirements
@@ -57,7 +57,7 @@ Target workflow: agent-orchestration
   Depends on: Slice 1
   Parallel: no - changes the CLI and command execution built on Slice 1.
 
-- [ ] Slice 3: Document and close out lightweight synchronization
+- [x] Slice 3: Document and close out lightweight synchronization
   Goal: Align all user documentation and project records, review the cumulative diff, and run release-grade verification.
   Acceptance: `README.md`, `CHANGELOG.md`, `cargo offload skill`, `docs/`, and the ledger describe the same defaults, flag position, local rebuild tradeoff, and manifest-free tracking. The main agent reviews the full cumulative diff against D-060 and this plan. Run the `test-cleanup` skill. Scan changed Rust types for implicit state machines and rework or record each one. In the existing end-to-end matrix from plan 001 Slice 14, every full-sync command, using `--sync-target` for remote-only commands, leaves a following local `cargo … -v` `Fresh` except the documented plain-mode clippy fallback. On `hetzner`, each of default `check`, `clippy`, `test`, `nextest`, and `bench` completes without a target-sync phase or a local target change; a following `--sync-target` call downloads the artifacts. No unrelated changes or throwaway tests remain.
   Verification: `nix develop -c cargo fmt --all --check`; `nix develop -c cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::all`; `nix develop -c cargo nextest run --workspace`; `nix develop -c cargo test --doc --workspace`; the end-to-end matrix; `dlint --diff HEAD --format json`. Run `nix build` only if a manifest or `flake.nix` changes.

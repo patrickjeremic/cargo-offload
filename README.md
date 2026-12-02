@@ -1,10 +1,10 @@
 # cargo-offload
 
-`cargo offload` runs Cargo on a remote host over SSH and syncs the build state back, so local Cargo continues without a rebuild.
+`cargo offload` runs Cargo on a remote host over SSH and can sync the build state back, so local Cargo can continue without a rebuild. `build`, `run`, and `doc` sync the target by default; remote-only commands leave it on the host unless `--sync-target` asks for it.
 
 ## Why cargo-offload?
 
-Use a remote host when Rust builds load your laptop or when the host is faster. Build scripts, proc macros, linking, and tests run there. After the target sync, a local `cargo build` or `cargo run` finds the remote units `Fresh` and compiles nothing.
+Use a remote host when Rust builds load your laptop or when the host is faster. Build scripts, proc macros, linking, and tests run there. After a synced call, a local `cargo build` or `cargo run` finds the remote units `Fresh` and compiles nothing. After a lightweight call the local target stays untouched, so the next local Cargo command can rebuild.
 
 The tool works in a terminal and in an agent or script. `cargo offload skill` prints a usage guide for coding agents. Non-terminal output has no color codes or progress lines.
 
@@ -60,8 +60,10 @@ flowchart LR
     A["Take a git snapshot"] --> B["Upload missing objects"]
     B --> C["Run remote Cargo<br/>in the dev shell or rustup"]
     C --> D["Stream Cargo output back"]
-    D --> E["Sync the target state"]
-    E --> F["Local Cargo reports Fresh"]
+    D --> E{"Sync the target state?"}
+    E -- "build, run, doc, or --sync-target" --> F["Sync the target state"]
+    F --> G["Local Cargo reports Fresh"]
+    E -- "check, clippy, test, nextest, bench" --> H["Target stays on the host"]
 ```
 
 The snapshot includes tracked files, even those that an ignore rule matches, and untracked files that git does not ignore, with uncommitted changes. It does not change your git index or refs. The host receives only the git objects that it does not have yet.
@@ -79,7 +81,7 @@ This version supports a Linux client with a Linux host.
 This machine needs:
 
 - `git`.
-- `rsync` 3.1.3 or later. Each call checks the local version before the target sync. An older version stops the sync with exit 74 and an error that names the found and required versions.
+- `rsync` 3.1.3 or later. A synced call checks the local version before the target sync. An older version stops the sync with exit 74 and an error that names the found and required versions.
 - The OpenSSH client and access to the host without a password prompt, through an SSH key or an agent.
 - Cargo for the local part of `run` and for local builds.
 - Nix with flakes for a project with a `flake.nix`. This machine evaluates the dev shell for the host.
@@ -112,13 +114,14 @@ Examples:
 cargo offload --host buildbox build --release
 cargo offload --host buildbox nextest run --workspace
 cargo offload --host buildbox run -- --config app.toml
+cargo offload --host buildbox check --sync-target
 ```
 
 ### Commands
 
 | Command | Effect |
 |---|---|
-| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the host with its arguments, then syncs the target state into the local Cargo target folder. |
+| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the host with its arguments. `build` and `b`, `run` and `r`, `doc` and `d`, and other commands sync the target state into the local Cargo target folder. `check` and `c`, `clippy`, `test` and `t`, `nextest`, and `bench` leave the target on the host; `--sync-target`, before or after the subcommand but before Cargo's first `--`, syncs it. |
 | `cargo offload run [args] [-- program args]` | Builds on the host, syncs, checks that this machine can start the program, then runs `cargo run` locally. |
 | `cargo offload tui` | Shows running and recently finished calls of this machine in a full-screen dashboard. It needs a terminal and no host. |
 | `cargo offload gc [--dry-run]` | Deletes remote workspaces and dev shells that no call used for 30 days, prunes remote repositories, and applies the free-space floor. `--dry-run` only lists the deletions. |
@@ -133,7 +136,7 @@ cargo offload --host buildbox run -- --config app.toml
 |---|---|
 | The exit code of Cargo | Cargo ran on the host. For `run`, the local program supplies the exit code. |
 | 255 | The SSH connection failed or broke, or the remote watchdog stopped the call. Nothing synced. |
-| 74 | Cargo finished, but the target sync failed. The error follows the Cargo output. |
+| 74 | Cargo finished, but target finalization failed: the target sync of a synced call, or the target metadata of a lightweight call. The error follows the Cargo output. |
 | 1 | The tool failed before or around Cargo. |
 
 `cargo offload doctor` exits with 1 when a check has an error and with 0 otherwise. Warnings keep 0.
@@ -148,12 +151,14 @@ To the host:
 
 Untracked files that git ignores, such as an untracked `.env`, do not sync. Cargo target folders and submodules without a checkout do not sync either. A file that the build needs must be tracked or not ignored.
 
-Back from the host:
+For a synced call, back from the host:
 
 - The profile folders of the remote target, such as `debug/` and `release/`, with their build state.
 - `doc/` and the outputs.
 
 `incremental/` stays on the host. A target folder outside the worktree stays on the host. When sibling worktrees have identical output files, the target sync copies their content locally before rsync transfers the remaining files.
+
+A lightweight call downloads none of this and leaves the local target untouched, so the next local Cargo command can rebuild. Its units still track for a later sync, which then includes them with their original call times.
 
 ## Dashboard
 
@@ -223,7 +228,7 @@ The binary is now `cargo-offload`, and Cargo runs it as `cargo offload`. Aliases
 | `offload test [args]` | `cargo offload --host <host> test [args]` |
 | `offload clippy [args]` | `cargo offload --host <host> clippy [args]` |
 
-`run-remote`, `-L` and `--forward` port forwarding, `toolchain`, and `clean` are gone. The separate `target/offload/` artifact folder is also gone. Build state now syncs into the target folder that Cargo selects. `gc` removes old remote state; it is not a replacement for `clean`.
+`run-remote`, `-L` and `--forward` port forwarding, `toolchain`, and `clean` are gone. The separate `target/offload/` artifact folder is also gone. A synced command now writes into the target folder that Cargo selects. `gc` removes old remote state; it is not a replacement for `clean`.
 
 The host now comes from `--host` before the Cargo subcommand or from `CARGO_OFFLOAD_HOST`. The new code passes the value to `ssh`. Use `host`, `user@host`, or an SSH alias. The old `user@host:port` form is not an SSH destination. Put a non-default port in `~/.ssh/config` and use its alias, or use `ssh://user@host:port`, which works in both modes. Nix mode changes its scheme to `ssh-ng://` for `nix copy`.
 

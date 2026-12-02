@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Run Cargo commands for a whole Rust workspace on a remote host over SSH. Cargo output streams back, and tests run on the host.
-- Sync remote target state into the local Cargo target folder. Local Cargo finds the remote units `Fresh`, and `cargo offload run` starts the program locally.
+- Sync remote target state into the local Cargo target folder for `build`, `run`, `doc`, and other commands. Local Cargo finds the remote units `Fresh`, and `cargo offload run` starts the program locally.
+- Leave the target on the host for `check`, `clippy`, `test`, `nextest`, and `bench` by default. These calls still track their units for a later sync; pass `--sync-target` before Cargo's first `--` to download the target for a warm local cache.
 - Run in the default dev shell of a project flake in Nix mode, or through rustup and the project toolchain in plain mode.
 - Share remote git objects and Nix dev shells across worktrees. Reuse identical target files from local sibling worktrees.
 - Sync initialized submodules, other nested repositories, and path dependencies outside the worktree, including path patches.

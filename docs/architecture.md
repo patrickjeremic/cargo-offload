@@ -2,7 +2,7 @@
 
 ## Overview
 
-cargo-offload compiles a Rust workspace on a remote host over SSH. Local Cargo then treats the remote build as its own build (D-015).
+cargo-offload compiles a Rust workspace on a remote host over SSH. Local Cargo then treats a synced remote build as its own build (D-015).
 
 This document describes the design of the tool. It replaced an older tool in a cleanroom rewrite (D-001).
 
@@ -59,7 +59,7 @@ The host comes from `--host` or from the `CARGO_OFFLOAD_HOST` variable. Both acc
 
 - Cargo runs in the remote work tree, in the same folder relative to the worktree as the current local folder. A local folder that holds no tracked file is created in the remote work tree.
 - When `ssh` exits with 255, the connection failed or broke, or the remote watchdog stopped the call. The tool then reports a connection error and exits with 255, and does not sync the target.
-- When the target sync fails, the tool prints the error after the output of Cargo and exits with 74 (see [Exit code](target-sync.md#exit-code)).
+- When target finalization fails, the tool prints the error after the output of Cargo and exits with 74 (see [Exit code](target-sync.md#exit-code)).
 
 ## Doctor
 

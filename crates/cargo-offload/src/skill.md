@@ -5,11 +5,12 @@ description: Run Cargo commands of a Rust workspace on a remote build host over 
 
 # cargo-offload
 
-`cargo offload <cargo args>` runs a Cargo command on a remote host over SSH. It sends the sources, runs Cargo there, prints its output, and copies the remote target state into the local `target/`. Local Cargo then treats the remote build as its own: a local `cargo build` or `cargo run` afterwards finds the units fresh and compiles nothing.
+`cargo offload <cargo args>` runs a Cargo command on a remote host over SSH. It sends the sources, runs Cargo there, prints its output, and, for `build`, `run`, and `doc`, copies the remote target state into the local `target/`. Local Cargo then treats the remote build as its own: a local `cargo build` or `cargo run` afterwards finds the units fresh and compiles nothing.
 
 ## When to use it
 
 - Use it for `build`, `check`, `clippy`, `test`, `nextest`, `doc`, and `run` when the build would load this machine or the host is faster.
+- `build`, `run`, and `doc` sync the target back by default. `check`, `clippy`, `test`, `nextest`, and `bench` leave it on the host, so a later local Cargo command can rebuild; pass `--sync-target` before Cargo's first `--` to sync the target instead.
 - Tests run on the remote host, with its CPUs and its environment.
 - Do not use it for commands that only read local state, such as `cargo metadata` or `cargo fmt`; run those locally.
 
@@ -17,7 +18,7 @@ description: Run Cargo commands of a Rust workspace on a remote build host over 
 
 | Command | Effect |
 |---|---|
-| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the host with its arguments unchanged, then syncs the target state into the local `target/`. |
+| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the host. `build` and `b`, `run` and `r`, `doc` and `d`, and other commands sync the target state into the local `target/`; `check` and `c`, `clippy`, `test` and `t`, `nextest`, and `bench` leave it on the host unless `--sync-target` is given before or after the subcommand, but before Cargo's first `--`. |
 | `cargo offload run [args] [-- program args]` | Builds on the host, syncs, checks that this machine can start the program, then runs `cargo run` locally. |
 | `cargo offload tui` | Shows the running and recently finished calls of this machine in a full-screen view. Needs a terminal. |
 | `cargo offload gc [--dry-run]` | Deletes the remote workspaces and dev shells that no call used for 30 days, prunes the remote repositories, and frees disk space when the host is low on it. `--dry-run` only lists what it would delete. |
@@ -41,7 +42,7 @@ Run the command from the folder where you would run Cargo; the remote Cargo star
 |---|---|
 | The code of Cargo | Cargo ran on the host. A test failure gives 101, as with local Cargo. For `run`, the code of the local program. |
 | 255 | The SSH connection failed or broke, or the remote watchdog stopped the call. Nothing synced. |
-| 74 | Cargo finished, but the sync of the target state failed. The error follows the Cargo output. |
+| 74 | Cargo finished, but target finalization failed: the target sync of a synced call, or the target metadata of a lightweight call. The error follows the Cargo output. |
 | 1 | An error of the tool before or around Cargo, for example no host, a refused `+toolchain`, a failed dev shell evaluation, or a missing loader for `run`. |
 
 `cargo offload doctor` exits with 1 when a check found an error, and with 0 otherwise; warnings keep 0.
@@ -60,11 +61,11 @@ The sources go as a git snapshot of the files on disk:
 - Not synced: untracked files that git ignores (for example an untracked `.env`), Cargo target folders, and submodules without a checkout. A file that the build needs must therefore be tracked or not ignored.
 - The git refs, the index, and the staging area of the repository stay unchanged.
 
-After the command, the profile folders of the remote target (`debug/`, `release/`, ...), `doc/`, and the outputs sync into the local `target/`. `incremental/` does not sync. A target folder outside the worktree stays on the host. When the host has another system than this machine, the target stays on the host and `run` is refused.
+For a synced command, the profile folders of the remote target (`debug/`, `release/`, ...), `doc/`, and the outputs sync into the local `target/` afterwards. `incremental/` does not sync. A target folder outside the worktree stays on the host. When the host has another system than this machine, the target stays on the host and `run` is refused. A lightweight command downloads none of this and leaves the local `target/` untouched, so the next local Cargo command can rebuild; its units still track for a later sync.
 
 ## Environment
 
-- The local machine needs rsync 3.1.3 or later. Each call checks it once before the target sync; an older version stops the sync with exit 74 and an error naming the found and required versions.
+- The local machine needs rsync 3.1.3 or later. A synced call checks it once before the target sync; an older version stops the sync with exit 74 and an error naming the found and required versions. A lightweight call runs no rsync and no such probe.
 - SHA-1 and SHA-256 repositories are supported. Every remote git folder uses the local repository's object format; SHA-256 needs git 2.29 or later on both machines. Nix cannot evaluate a flake in a SHA-256 git repository, so SHA-256 currently works in plain mode only.
 - A project with `flake.nix` at the top of the worktree runs Cargo in the default dev shell of the flake on the host (Nix mode). The host needs Nix with flakes; it builds the dev shell once.
 - A project without a flake runs Cargo through rustup with the toolchain of `rust-toolchain.toml` (plain mode). Pin an exact version there, so both machines use the same release; `stable` can differ.

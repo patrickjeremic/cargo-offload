@@ -313,10 +313,11 @@ Steady state, with an open connection:
 
 | Command | SSH calls | Data |
 |---|---|---|
-| Every Cargo command | 2 | Call 1: up the pack, down the Cargo output, the exit code, and the [target report](#target-report) with the target folder of `cargo metadata`. Call 2: the target sync of [Target sync](target-sync.md), rsync with delta transfer, over the shared connection. A command whose remote target folder has no profile folder or lies outside the worktree makes no call 2. |
+| A Cargo command with target sync | 2 | Call 1: up the pack, down the Cargo output, the exit code, and the [target report](#target-report) with the target folder of `cargo metadata`. Call 2: the target sync of [Target sync](target-sync.md), rsync with delta transfer, over the shared connection. A command whose remote target folder has no profile folder or lies outside the worktree makes no call 2. |
+| A lightweight Cargo command (`check`, `clippy`, `test`, `nextest`, `bench` without `--sync-target`) | 1 | Call 1 as above, with a manifest-free target report; no call 2 (D-060). |
 | `run` | 2 | As above for `cargo build`. Then `cargo run` runs locally and needs no call. |
 
-The second call starts only after the first one ended; it needs the report of the first call to know the target folder, its profile folders, the units of the call, and whether the host has rsync. A lost connection ends the command after call 1.
+The second call, of a synced command, starts only after the first one ended; it needs the report of the first call to know the target folder, its profile folders, the units of the call, and whether the host has rsync. A lost connection ends the command after call 1.
 
 Measured on `hetzner` on 2026-11-27, ping 13.5 ms: one call over the shared connection takes about 68 ms. A target sync without changes of a 37-unit project takes about 290 ms with the timestamp rule of [Timestamps](target-sync.md#timestamps).
 
