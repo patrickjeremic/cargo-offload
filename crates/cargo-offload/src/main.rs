@@ -53,8 +53,8 @@ fn main() -> ExitCode {
         },
         Invocation::Remote {
             host,
-            command: RemoteCommand::Cargo(args),
-        } => match cargo_command::run(host, &args) {
+            command: RemoteCommand::Cargo(request),
+        } => match cargo_command::run(host, request) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 report(&error);

@@ -310,7 +310,14 @@ impl LaneCandidate {
 /// (`cargo_subcommand_at`, `crates/mbx/src/cli/launch.rs:160-176`): the
 /// first argument that is no option, skipping the values of the global
 /// options that take one.
-fn subcommand_at(args: &[&str]) -> Option<usize> {
+///
+/// ```
+/// use offload_core::subcommand_at;
+///
+/// let args = ["--color", "always", "test"];
+/// assert_eq!(subcommand_at(&args), Some(2));
+/// ```
+pub fn subcommand_at(args: &[&str]) -> Option<usize> {
     let mut indexed = args.iter().enumerate();
     while let Some((index, arg)) = indexed.next() {
         match *arg {

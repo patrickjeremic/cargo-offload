@@ -10,7 +10,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use offload_core::GcRun;
+use offload_core::{GcRun, subcommand_at};
 
 /// Top level as Cargo calls the binary.
 #[derive(Debug, Parser)]
@@ -28,6 +28,10 @@ pub struct OffloadArgs {
     /// host aliases of `~/.ssh/config`.
     #[arg(long, env = "CARGO_OFFLOAD_HOST", hide_env_values = true)]
     host: Option<String>,
+
+    /// Sync the remote target even for a remote-only Cargo command.
+    #[arg(long)]
+    sync_target: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -60,13 +64,92 @@ pub struct GcArgs {
     dry_run: bool,
 }
 
+/// Whether a same-system Cargo call downloads its target or only tracks
+/// units for a later full sync (D-060).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSyncPolicy {
+    /// Keep the target remote and retain its call and unit metadata.
+    Lightweight,
+    /// Run the existing full target sync.
+    Full,
+}
+
+/// A Cargo subcommand and its arguments, with the target policy selected
+/// from the command line.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CargoRequest {
+    args: Vec<OsString>,
+    target: TargetSyncPolicy,
+}
+
+impl CargoRequest {
+    /// Removes `--sync-target` before Cargo's first `--` and resolves the
+    /// command's target policy. The same argument after the separator belongs
+    /// to the test binary or program and stays verbatim.
+    pub(crate) fn new(args: Vec<OsString>, sync_target: bool) -> Self {
+        let subcommand = args
+            .iter()
+            .map(|arg| arg.to_str())
+            .collect::<Option<Vec<_>>>()
+            .and_then(|args| {
+                let subcommand = subcommand_at(&args)?;
+                args.into_iter().nth(subcommand)
+            });
+        let remote_only = matches!(
+            subcommand,
+            Some("check" | "c" | "clippy" | "test" | "t" | "nextest" | "bench")
+        );
+        let mut target = if sync_target || !remote_only {
+            TargetSyncPolicy::Full
+        } else {
+            TargetSyncPolicy::Lightweight
+        };
+        let mut after_separator = false;
+        let args = args
+            .into_iter()
+            .filter(|arg| {
+                if after_separator {
+                    return true;
+                }
+                if arg == "--" {
+                    after_separator = true;
+                    return true;
+                }
+                if arg == "--sync-target" {
+                    target = TargetSyncPolicy::Full;
+                    return false;
+                }
+                true
+            })
+            .collect();
+        Self { args, target }
+    }
+
+    /// The arguments to send to remote Cargo.
+    pub(crate) fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// The target finalization selected for this call.
+    pub(crate) fn target_policy(&self) -> TargetSyncPolicy {
+        self.target
+    }
+
+    /// Replaces the arguments after the existing command-lane transforms,
+    /// keeping the selected target policy.
+    pub(crate) fn with_args(mut self, args: Vec<OsString>) -> Self {
+        self.args = args;
+        self
+    }
+}
+
 /// A command that works on the remote host.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RemoteCommand {
     Gc(GcRun),
     Doctor,
-    /// The Cargo subcommand and its arguments.
-    Cargo(Vec<OsString>),
+    /// The Cargo request.
+    Cargo(CargoRequest),
 }
 
 /// SSH destination of the remote host.
@@ -121,7 +204,7 @@ impl OffloadArgs {
             Command::Gc(GcArgs { dry_run: true }) => RemoteCommand::Gc(GcRun::DryRun),
             Command::Gc(GcArgs { dry_run: false }) => RemoteCommand::Gc(GcRun::Delete),
             Command::Doctor => RemoteCommand::Doctor,
-            Command::Cargo(args) => RemoteCommand::Cargo(args),
+            Command::Cargo(args) => RemoteCommand::Cargo(CargoRequest::new(args, self.sync_target)),
         };
         let host = self.host.ok_or(CliError::MissingHost)?;
         Ok(Invocation::Remote {

@@ -44,7 +44,10 @@ use self::{
     local_run::{LocalRun, check_interpreter},
     remote::SshRemote,
     repair::{PreparedSync, Repairs},
-    target::{SyncEvent, TargetSync, TargetSyncError, sync_target, tracked_env_differences},
+    target::{
+        SyncEvent, TargetSync, parse_target_report, sync_target, tracked_env_differences,
+        validate_target_metadata,
+    },
 };
 pub use self::{
     error::CargoError,
@@ -54,7 +57,7 @@ pub use self::{
     target::{LocalTarget, TargetCreation},
 };
 use crate::{
-    cli::Host,
+    cli::{CargoRequest, Host, TargetSyncPolicy},
     dashboard::{CallInfo, Publisher},
     local_state::{load_or_create_client_id, random_bytes, state_dir},
     nix::{EnvMode, NixCli, NixState, NixSystem},
@@ -76,15 +79,15 @@ pub fn remote_housekeeping() -> Housekeeping {
     )
 }
 
-/// Runs `cargo <args>` on `host` in the folder that matches the current
-/// folder, syncs the target, and returns the exit code of Cargo. For `run`
-/// and its alias `r`, it builds remotely and returns the exit code of the
-/// local `cargo run` (D-007).
+/// Runs the Cargo `request` on `host` in the folder that matches the current
+/// folder, finalizes its target according to its policy, and returns the exit
+/// code of Cargo. For `run` and its alias `r`, it builds remotely and returns
+/// the exit code of the local `cargo run` (D-007).
 ///
 /// The call publishes its state for `cargo offload tui` from the moment it
 /// knows its worktree. It finishes with the exit code of the remote part,
 /// before a local `cargo run` starts (D-042).
-pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
+pub fn run(host: Host, request: CargoRequest) -> Result<u8, CargoError> {
     let current_dir = env::current_dir().map_err(CargoError::CurrentDir)?;
     let home = env::var_os("HOME");
     // The Cargo that started this subcommand, as for the check lane.
@@ -108,19 +111,20 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
         cargo,
     };
 
-    let local_run = LocalRun::split(args);
+    let local_run = LocalRun::split(request.args());
     let repository = Repository::discover(&current_dir)?;
     let publisher = Publisher::start(CallInfo {
         project: repository.worktree().display().to_string(),
         host: host.as_str().to_owned(),
-        command: args
+        command: request
+            .args()
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect(),
     });
     let remote = run_remote(
         host,
-        args,
+        request,
         &current_dir,
         &local,
         local_run.as_ref(),
@@ -142,24 +146,30 @@ pub fn run(host: Host, args: &[OsString]) -> Result<u8, CargoError> {
     }
 }
 
-/// The remote part of [`run`]: the remote call and the target sync.
+/// The remote part of [`run`]: the remote call and target finalization.
 fn run_remote(
     host: Host,
-    args: &[OsString],
+    request: CargoRequest,
     current_dir: &Path,
     local: &LocalContext,
     local_run: Option<&LocalRun>,
     repository: Repository,
     publisher: &Publisher,
 ) -> Result<u8, CargoError> {
-    let remote_args = local_run.map(LocalRun::remote_args);
-    let remote_args = remote_args.as_deref().unwrap_or(args);
+    let request = match local_run.map(LocalRun::remote_args) {
+        Some(args) => request.with_args(args),
+        None => request,
+    };
     let laned = with_check_lane(
-        remote_args,
+        request.args(),
         &local.target_creation,
         repository.worktree(),
         current_dir,
     )?;
+    let request = match laned {
+        Some(args) => request.with_args(args),
+        None => request,
+    };
     let client = load_or_create_client_id(&local.state_dir)?;
     let command = CargoCommand::new(
         repository,
@@ -167,7 +177,7 @@ fn run_remote(
         local,
         &host,
         client,
-        laned.as_deref().unwrap_or(remote_args),
+        &request,
         local_progress_width(),
     )?;
 
@@ -300,6 +310,7 @@ pub struct CargoCommand {
     remote_tree: String,
     local_target: LocalTarget,
     local_system: NixSystem,
+    target_policy: TargetSyncPolicy,
 }
 
 /// Where the target of a call goes.
@@ -313,28 +324,36 @@ enum TargetPlan {
         synced_through: Option<CallTime>,
         manifest: ManifestScope,
     },
+    /// The target stays remote, but its manifest-free report tracks the
+    /// units and their original call times for a later full sync (D-060).
+    Track {
+        marker: ReportMarker,
+        synced_through: Option<CallTime>,
+    },
     /// The remote host has another system, so the target stays there
     /// (D-025).
     StaysRemote,
 }
 
 impl CargoCommand {
-    /// The command `cargo <args>` from `current_dir`, inside the worktree
-    /// of `repository`, for `host`. Remote Cargo sees the local
-    /// `CARGO_HOME` and the local worktree path where the host allows it.
+    /// The Cargo `request` from `current_dir`, inside the worktree of
+    /// `repository`, for `host`. Remote Cargo sees the local `CARGO_HOME` and
+    /// the local worktree path where the host allows it.
     ///
     /// The project selects Nix mode with a `flake.nix` at the top of the
-    /// worktree, else plain mode (D-003). Every argument goes into the
-    /// remote script quoted, so it must be valid UTF-8.
+    /// worktree, else plain mode (D-003). The request selects full sync or
+    /// manifest-free tracking on a same-system call. Every argument goes into
+    /// the remote script quoted, so it must be valid UTF-8.
     pub fn new(
         repository: Repository,
         current_dir: &Path,
         local: &LocalContext,
         host: &Host,
         client: ClientId,
-        args: &[OsString],
+        request: &CargoRequest,
         progress: ProgressWidth,
     ) -> Result<Self, CargoError> {
+        let args = request.args();
         EnvMode::check_cargo_args(args)?;
         let mode = EnvMode::detect(repository.worktree())?;
 
@@ -421,12 +440,13 @@ impl CargoCommand {
             build_env: local.build_env.clone(),
             remote_tree,
             local_system: local.system.clone(),
+            target_policy: request.target_policy(),
         })
     }
 
     /// Runs the command on `remote` in the environment of the project for
     /// the remote system of `context`, copies the output of Cargo to
-    /// `output`, syncs the target, and returns the exit code of Cargo. It
+    /// `output`, applies the target policy, and returns the exit code of Cargo. It
     /// records the path method that the host reported in the path methods
     /// of `context`, and prints its warning when it has one. In plain mode,
     /// `prompt` asks before the host gets rustup.
@@ -450,10 +470,18 @@ impl CargoCommand {
         } = *context;
         let target = if *system == self.local_system {
             let nonce = random_bytes::<MARKER_NONCE_LEN>().map_err(CargoError::Random)?;
-            TargetPlan::Sync {
-                marker: ReportMarker::new(nonce),
-                synced_through: self.local_target.synced_through()?,
-                manifest: self.local_target.manifest_scope(),
+            let marker = ReportMarker::new(nonce);
+            let synced_through = self.local_target.synced_through()?;
+            match self.target_policy {
+                TargetSyncPolicy::Full => TargetPlan::Sync {
+                    marker,
+                    synced_through,
+                    manifest: self.local_target.manifest_scope(),
+                },
+                TargetSyncPolicy::Lightweight => TargetPlan::Track {
+                    marker,
+                    synced_through,
+                },
             }
         } else {
             TargetPlan::StaysRemote
@@ -568,10 +596,14 @@ impl CargoCommand {
                 );
                 Ok(())
             }
+            TargetPlan::Track { .. } => {
+                let report = parse_target_report(report.as_deref())?;
+                validate_target_metadata(&report)?;
+                Ok(())
+            }
             TargetPlan::Sync { .. } => {
                 publisher.phase(Phase::TargetSync(Transfer::new(None)));
-                let report = report.ok_or(TargetSyncError::NoReport)?;
-                let report = TargetReport::parse(&report).map_err(TargetSyncError::Report)?;
+                let report = parse_target_report(report.as_deref())?;
                 let synced = sync_target(
                     &report,
                     &self.local_target,
@@ -658,23 +690,29 @@ impl CargoCommand {
             .progress_width(self.progress)
             .cargo_build_env(self.build_env.clone())
             .after_command(remote_housekeeping().floor_step());
-        match target {
+        let (marker, synced_through, manifest) = match target {
             TargetPlan::Sync {
                 marker,
                 synced_through,
                 manifest,
-            } => builder.target_report(TargetReportStep::new(
+            } => (marker, *synced_through, *manifest),
+            TargetPlan::Track {
+                marker,
+                synced_through,
+            } => (marker, *synced_through, ManifestScope::None),
+            TargetPlan::StaysRemote => return builder.build(),
+        };
+        builder
+            .target_report(TargetReportStep::new(
                 marker.clone(),
                 ShellWord::home_path(&self.remote_tree)
                     .expect("a relative path under REMOTE_ROOT holds no NUL byte"),
                 sync.call,
-                *synced_through,
+                synced_through,
                 self.target_args.clone(),
-                *manifest,
-            )),
-            TargetPlan::StaysRemote => builder,
-        }
-        .build()
+                manifest,
+            ))
+            .build()
     }
 }
 

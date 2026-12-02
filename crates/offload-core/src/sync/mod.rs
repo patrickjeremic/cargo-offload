@@ -23,6 +23,7 @@ pub use file_times::{FileTimes, TimeScope, touch_stamp};
 pub use steps::{CommitId, CommitIdError, ObjectFormat, OutsideTree, SourceSync, SyncPlan};
 pub use target_args::{
     CargoRoots, CargoRootsError, CheckLane, LaneCandidate, LaneEnv, MbxTargetSettings, TargetArgs,
+    subcommand_at,
 };
 pub use target_report::{
     CargoTarget, MARKER_NONCE_LEN, RemoteRsync, ReportMarker, TargetReport, TargetReportError,

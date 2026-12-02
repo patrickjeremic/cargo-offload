@@ -349,6 +349,22 @@ pub struct TargetTransfer {
     pub source: OsString,
 }
 
+/// Parses the complete report of a call, whether its target syncs or only
+/// its units are tracked for a later sync (D-060).
+pub(super) fn parse_target_report(report: Option<&[u8]>) -> Result<TargetReport, TargetSyncError> {
+    let report = report.ok_or(TargetSyncError::NoReport)?;
+    TargetReport::parse(report).map_err(TargetSyncError::Report)
+}
+
+/// Validates the target metadata without doing any local target work.
+pub(super) fn validate_target_metadata(report: &TargetReport) -> Result<(), TargetSyncError> {
+    match report.target() {
+        CargoTarget::Unknown(error) => Err(TargetSyncError::Metadata(error.clone())),
+        CargoTarget::Repeated => Err(TargetSyncError::RepeatedMetadata),
+        CargoTarget::Worktree(_) | CargoTarget::Outside(_) => Ok(()),
+    }
+}
+
 /// Copies the remote target folder into the local target folder, as
 /// `report` describes them, and sets every file of each unit that remote
 /// Cargo wrote since the last finished sync to the local time of its call
@@ -381,14 +397,17 @@ pub fn sync_target(
     transfer: impl FnOnce(&str) -> TargetTransfer,
     mut on_event: impl FnMut(SyncEvent<'_>),
 ) -> Result<TargetSync, TargetSyncError> {
+    validate_target_metadata(report)?;
     let folder = match report.target() {
         CargoTarget::Worktree(folder) => folder,
         CargoTarget::Outside(path) => {
             local.record_synced(call)?;
             return Ok(TargetSync::Outside(local.worktree.join(path)));
         }
-        CargoTarget::Unknown(error) => return Err(TargetSyncError::Metadata(error.clone())),
-        CargoTarget::Repeated => return Err(TargetSyncError::RepeatedMetadata),
+        CargoTarget::Unknown(_) | CargoTarget::Repeated => {
+            debug_assert!(false, "target metadata was validated above");
+            unreachable!("target metadata was validated above");
+        }
     };
     let profiles = report.profiles();
     if report.rsync() == RemoteRsync::Missing || profiles.is_empty() {

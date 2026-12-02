@@ -34,6 +34,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     cargo_command::target::{TargetSyncError, TargetTransfer},
+    cli::CargoRequest,
     nix::NixError,
     plain::PlainError,
 };
@@ -311,6 +312,12 @@ exit "$(cat '{ctl}'/exit)"
                  PATH=${{PATH#*:}} exec flock \"$@\"\n"
             ),
         );
+        executable(
+            &rbin.join("sha256sum"),
+            &format!(
+                "printf 'sha256sum\\n' >>'{log}'\nPATH=${{PATH#*:}}\nexport PATH\nexec sha256sum \"$@\"\n"
+            ),
+        );
         // Refuses user namespaces, so the tests do not depend on the test
         // host; the direct method then gives Cargo the local CARGO_HOME.
         executable(&rbin.join("unshare"), "exit 1\n");
@@ -370,13 +377,14 @@ fi
             build_env: CargoBuildEnv::default(),
             cargo: self.path("lcargo").into_os_string(),
         };
+        let request = CargoRequest::new(args.to_vec(), false);
         CargoCommand::new(
             repository,
             dir,
             &local,
             &host(),
             CLIENT,
-            args,
+            &request,
             ProgressWidth::WITHOUT_TERMINAL,
         )
     }
@@ -599,10 +607,15 @@ impl RemoteHost for Fixture {
         };
         let mut source = self.path("home").join(dir).into_os_string();
         source.push("/");
-        TargetTransfer {
-            rsync: Command::new("rsync"),
-            source,
-        }
+        let mut rsync = Command::new("sh");
+        rsync
+            .arg("-c")
+            .arg(format!(
+                "printf 'local-rsync %s\\n' \"$*\" >>'{}'\nexec rsync \"$@\"",
+                path_str(&self.path("log"))
+            ))
+            .arg("rsync");
+        TargetTransfer { rsync, source }
     }
 }
 
@@ -1143,6 +1156,110 @@ fn set_mtime(path: &Path, time: SystemTime) {
         .expect("set the file time");
 }
 
+#[test]
+fn a_lightweight_test_tracks_units_for_a_later_full_sync() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    fixture.control("units", &format!("{TEST_UNIT} test-v1"));
+    let dashboard = fixture.path("lightweight-dashboard");
+    let process = CallProcess {
+        pid: 10,
+        start: ProcessStart::new(90),
+    };
+    let publisher = Publisher::in_dir(
+        &dashboard,
+        process,
+        CallInfo {
+            project: path_str(&fixture.user()).to_owned(),
+            host: "test-host".to_owned(),
+            command: vec!["test".to_owned()],
+        },
+    );
+    let command = fixture
+        .command(&fixture.user(), &["test"])
+        .expect("command");
+
+    println!("step: a default test builds remotely without a local target sync");
+    let before = SystemTime::now();
+    let (result, output) = fixture.run_published(&command, &publisher);
+    let after = SystemTime::now();
+    let code = result.expect("lightweight call");
+    assert_eq!((code, output.as_str()), (0, "ran test\n"));
+    publisher.finish(code);
+
+    assert!(
+        fixture.remote_src().join("target").join(TEST_UNIT).is_dir(),
+        "Cargo built the test unit remotely"
+    );
+    assert!(!fixture.local_target().exists(), "no local target");
+    assert_eq!(fixture.log_count("local-rsync"), 0, "no probe or copy");
+    assert_eq!(fixture.log_count("sha256sum"), 0, "no file manifest");
+    for record in ["target-sync", "target-folder", "target-index"] {
+        assert!(
+            !fixture.path("state").join(record).exists(),
+            "no local {record} write"
+        );
+    }
+    let text = fs::read_to_string(dashboard.join(process.file_name())).expect("state file");
+    let call = CallState::parse(&text).expect("parse");
+    assert_eq!(call.phase, Phase::Build, "no target-sync phase");
+
+    let markers = fixture.marker_names();
+    assert_eq!(markers.len(), 1, "the lightweight call leaves its marker");
+    let lightweight_name = markers[0].clone();
+    let lightweight_nanos = lightweight_name.parse::<u64>().expect("call time");
+    let lightweight_call = UNIX_EPOCH + Duration::from_nanos(lightweight_nanos);
+    assert!(
+        before <= lightweight_call && lightweight_call <= after,
+        "the marker has the lightweight call's local time"
+    );
+
+    println!("step: a warm build downloads the unit with its original call time");
+    fixture.control("units", "");
+    let warm_before = SystemTime::now();
+    assert_eq!(fixture.run(&fixture.user(), &["build"]).0.expect("call"), 0);
+    let warm_after = SystemTime::now();
+    let synced = mtime(&fingerprint(&fixture.local_target(), TEST_UNIT));
+    assert_eq!(output_of(&fixture.local_target(), TEST_UNIT), "test-v1\n");
+    assert_eq!(synced, lightweight_call);
+    assert!(before <= synced && synced <= after);
+    assert!(fixture.log_count("local-rsync") >= 2, "probe and copy");
+    assert!(fixture.log_count("sha256sum") > 0, "the warm call hashes");
+
+    let markers = fixture.marker_names();
+    assert_eq!(markers.len(), 2, "the lightweight and warm markers remain");
+    assert!(markers.contains(&lightweight_name));
+    let warm_name = markers
+        .iter()
+        .find(|name| name.as_str() != lightweight_name.as_str())
+        .expect("warm marker");
+    let warm_nanos = warm_name.parse::<u64>().expect("warm call time");
+    let warm_call = UNIX_EPOCH + Duration::from_nanos(warm_nanos);
+    assert!(warm_before <= warm_call && warm_call <= warm_after);
+    assert_ne!(synced, warm_call, "not the warm call's time");
+}
+
+#[test]
+fn a_lightweight_metadata_failure_stays_actionable() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+    fixture.control("metadata-fail", "");
+
+    let (result, _) = fixture.run(&fixture.user(), &["test"]);
+
+    let error = result.expect_err("metadata failure");
+    assert!(
+        matches!(
+            &error,
+            CargoError::TargetSync(TargetSyncError::Metadata(text))
+                if text == "error: could not find `Cargo.toml`\n"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), TargetSyncError::EXIT_CODE);
+    assert_eq!(fixture.log_count("local-rsync"), 0);
+    assert!(!fixture.local_target().exists());
+}
+
 /// The timestamp rule of D-039 end to end. The check that stands in for
 /// Cargo: a unit is fresh when its fingerprint is newer than its source.
 #[test]
@@ -1155,7 +1272,13 @@ fn a_unit_outside_the_command_keeps_its_local_state() {
     println!("step: `test` builds the test unit and the library");
     fixture.control("units", &format!("{TEST_UNIT} test-v1\n{LIB_UNIT} lib-v1"));
     let before = SystemTime::now();
-    assert_eq!(fixture.run(&fixture.app(), &["test"]).0.expect("call"), 0);
+    assert_eq!(
+        fixture
+            .run(&fixture.app(), &["test", "--sync-target"])
+            .0
+            .expect("call"),
+        0
+    );
     let after = SystemTime::now();
     let t1 = mtime(&fingerprint(&target, TEST_UNIT));
     assert!(

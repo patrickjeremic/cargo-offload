@@ -39,7 +39,7 @@ Target workflow: agent-orchestration
 - `crates/offload-core/src/sync/target_report.rs`: call markers, metadata, unit settlement, and report generation.
 - `crates/offload-core/tests/target_report_sh.rs` and `target_manifest_sh.rs`: shell-level report and manifest coverage.
 - `crates/cargo-offload/src/cli_tests.rs` and `cargo_command/run_tests.rs`: parser and end-to-end command coverage.
-- `docs/target-sync.md`, `docs/transport.md`, `README.md`, and `crates/cargo-offload/src/skill.md`: user-facing and architecture behavior.
+- `docs/target-sync.md`, `docs/transport.md`, `README.md`, `CHANGELOG.md`, and `crates/cargo-offload/src/skill.md`: user-facing and architecture behavior.
 
 ## Slice Plan
 
@@ -50,16 +50,16 @@ Target workflow: agent-orchestration
   Depends on: none
   Parallel: no - the command policy uses this report mode.
 
-- [ ] Slice 2: Add lightweight defaults and `--sync-target`
+- [x] Slice 2: Add lightweight defaults and `--sync-target`
   Goal: Select full or lightweight target finalization from the parsed Cargo command.
-  Acceptance: `check`/`c`, `clippy`, `test`/`t`, `nextest`, and `bench` omit the manifest and local target sync by default. `--sync-target` before or after the Cargo subcommand, but before Cargo's first `--`, requests full sync and is removed from remote Cargo arguments. The same text after `--` reaches the test or program unchanged. `build`/`b`, `run`/`r`, `doc`/`d`, and unrelated Cargo commands retain full sync. A lightweight call performs no local rsync version probe or target transfer, creates no local target, writes no target index, and does not advance the last-finished-sync record. Its metadata errors remain actionable. A later full sync downloads the lightweight units with their original call times. Update existing tests that require a warm `test` sync to request it explicitly.
+  Acceptance: `check`/`c`, `clippy`, `test`/`t`, `nextest`, and `bench` omit the manifest and local target sync by default. `--sync-target` before or after the Cargo subcommand, but before Cargo's first `--`, requests full sync and is removed from remote Cargo arguments. The same text after `--` reaches the test or program unchanged. Global Cargo options before the subcommand do not change its policy. `build`/`b`, `run`/`r`, `doc`/`d`, and unrelated Cargo commands retain full sync. A lightweight call performs no local rsync version probe or target transfer, creates no local target, writes no target index, and does not advance the last-finished-sync record. Its metadata errors remain actionable. A later full sync downloads the lightweight units with their original call times. Update existing tests that require a warm `test` sync to request it explicitly.
   Verification: `nix develop -c cargo nextest run -p cargo-offload`.
   Depends on: Slice 1
   Parallel: no - changes the CLI and command execution built on Slice 1.
 
 - [ ] Slice 3: Document and close out lightweight synchronization
   Goal: Align all user documentation and project records, review the cumulative diff, and run release-grade verification.
-  Acceptance: `README.md`, `cargo offload skill`, `docs/`, and the ledger describe the same defaults, flag position, local rebuild tradeoff, and manifest-free tracking. The main agent reviews the full cumulative diff against D-060 and this plan. Run the `test-cleanup` skill. Scan changed Rust types for implicit state machines and rework or record each one. In the existing end-to-end matrix from plan 001 Slice 14, every full-sync command, using `--sync-target` for remote-only commands, leaves a following local `cargo … -v` `Fresh` except the documented plain-mode clippy fallback. On `hetzner`, each of default `check`, `clippy`, `test`, `nextest`, and `bench` completes without a target-sync phase or a local target change; a following `--sync-target` call downloads the artifacts. No unrelated changes or throwaway tests remain.
+  Acceptance: `README.md`, `CHANGELOG.md`, `cargo offload skill`, `docs/`, and the ledger describe the same defaults, flag position, local rebuild tradeoff, and manifest-free tracking. The main agent reviews the full cumulative diff against D-060 and this plan. Run the `test-cleanup` skill. Scan changed Rust types for implicit state machines and rework or record each one. In the existing end-to-end matrix from plan 001 Slice 14, every full-sync command, using `--sync-target` for remote-only commands, leaves a following local `cargo … -v` `Fresh` except the documented plain-mode clippy fallback. On `hetzner`, each of default `check`, `clippy`, `test`, `nextest`, and `bench` completes without a target-sync phase or a local target change; a following `--sync-target` call downloads the artifacts. No unrelated changes or throwaway tests remain.
   Verification: `nix develop -c cargo fmt --all --check`; `nix develop -c cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::all`; `nix develop -c cargo nextest run --workspace`; `nix develop -c cargo test --doc --workspace`; the end-to-end matrix; `dlint --diff HEAD --format json`. Run `nix build` only if a manifest or `flake.nix` changes.
   Depends on: Slice 2
   Parallel: no - final closeout and cleanup.

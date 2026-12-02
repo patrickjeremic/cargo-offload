@@ -63,7 +63,7 @@ pub use sync::{
     HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN, MbxTargetSettings,
     ObjectFormat, OutsideTree, ProfileDir, RemoteRsync, RemoteTime, ReportMarker, SourceSync,
     SyncPlan, TargetArgs, TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope,
-    WrittenUnit, output_name_hashes, touch_stamp, unit_call_times,
+    WrittenUnit, output_name_hashes, subcommand_at, touch_stamp, unit_call_times,
 };
 pub use transport::{
     AgentKeys, BOOTSTRAP_COMMAND, CargoBuildEnv, CargoBuildEnvError, ControlDir, ControlDirError,
