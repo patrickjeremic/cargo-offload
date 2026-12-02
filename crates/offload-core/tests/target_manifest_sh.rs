@@ -278,3 +278,22 @@ fn the_manifest_lists_the_copy_and_hashes_only_new_content() {
         "one line for each file"
     );
 }
+
+/// A manifest-free report lists and hashes no file and writes no hash
+/// cache, and the report still parses; the metadata and unit settlement of
+/// the same report are covered by the report tests (D-060).
+#[test]
+fn a_manifest_free_report_lists_and_hashes_nothing() {
+    let host = Host::new();
+    let (manifest, hashed) = host.run(ManifestScope::None);
+    assert!(manifest.is_empty(), "no `file` line: {manifest:?}");
+    assert!(hashed.is_empty(), "no `sha256sum` call: {hashed:?}");
+    assert!(
+        !host.root.join("ws/hashes").exists(),
+        "a manifest-free call writes no hash cache"
+    );
+    assert!(
+        !host.root.join("ws/manifest-files").exists(),
+        "a manifest-free call lists no file"
+    );
+}

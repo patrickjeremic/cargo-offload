@@ -79,7 +79,9 @@ impl TargetReportStep {
     /// `tree`, with `marker`. `synced_through` is the local time of the last
     /// call whose sync finished: the script removes the call markers up to
     /// it. `args` are the arguments of the command that decide its target
-    /// folder. `manifest` says which files the manifest lists (D-019).
+    /// folder. `manifest` says which files the manifest lists (D-019);
+    /// [`ManifestScope::None`] makes a manifest-free report, which lists and
+    /// hashes no file (D-060).
     #[must_use]
     pub const fn new(
         marker: ReportMarker,
@@ -193,10 +195,11 @@ impl TargetReportStep {
     /// as `settled <unit> <T>`, any other unit with one line for each
     /// fingerprint file whose ctime is not before the oldest marker, as its
     /// unit folder and its ctime, marked `doc` for a doc unit. Then the
-    /// manifest of the files that the copy takes (see [`push_manifest`]).
-    /// `end` closes the report, so the client can tell a complete report
-    /// from a cut one. A failure here does not change the exit code of the
-    /// script.
+    /// manifest of the files that the copy takes (see [`push_manifest`]): a
+    /// [`ManifestScope::None`] adds no `file` line and does no hashing
+    /// (D-060). `end` closes the report, so the client can tell a complete
+    /// report from a cut one. A failure here does not change the exit code
+    /// of the script.
     ///
     /// Before the listing, the units of this call get its T on the remote
     /// host as well, so the next remote Cargo sees an edit made during this

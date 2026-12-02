@@ -47,11 +47,11 @@ The script runs these steps in this order:
 6. Path method: select how Cargo sees the local paths, by an attempt in a throwaway namespace. See [Same paths](target-sync.md#same-paths). Its standard output goes to `/dev/null`.
 7. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
 8. `ready`: reset the heartbeat count and print the status line `ready` with the path method.
-9. Call marker: with a target report, remove the call markers up to the last finished sync, then create the marker of this call, `$ws/calls/<T>`, as a new file (see [Timestamps](target-sync.md#timestamps)), and open descriptor 4 on `$ws/metadata`.
-10. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method. With a target report, a wrapper `sh` runs the command with descriptor 4 closed, then `cargo metadata --no-deps --format-version 1` with both outputs on descriptor 4, and exits with the exit code of the command (D-040).
+9. Call marker: with target tracking, remove the call markers up to the last finished sync, then create the marker of this call, `$ws/calls/<T>`, as a new file (see [Timestamps](target-sync.md#timestamps)), and open descriptor 4 on `$ws/metadata`.
+10. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method. With target tracking, a wrapper `sh` runs the command with descriptor 4 closed, then `cargo metadata --no-deps --format-version 1` with both outputs on descriptor 4, and exits with the exit code of the command (D-040).
 11. Watcher: stop the call at end of standard input.
 12. Watchdog: stop the call when the heartbeat stops (D-027).
-13. Target report: after the command exits, print the [target report](#target-report).
+13. Target finalization: after the command exits, settle its units and print the [target report](#target-report). A lightweight call omits only the file manifest from that report (D-060).
 14. After-command steps: the start of the [free-space floor](target-sync.md#free-space-floor) check, detached, and the warning of an earlier check that could not reach the floor. Then exit with the exit code of the command; a failure of these steps does not change it.
 
 - The guards, the after-pack steps, and the path method selection run in the start folder of the script. Before the terminal exports, the script changes to the work folder.
@@ -184,7 +184,7 @@ After `ready`, the exit code of the SSH call is the exit code of Cargo. Cargo te
 
 ## Target report
 
-The script of a Cargo call appends the state of the remote target folder to standard output after Cargo exits, whatever its exit code (D-011, D-039, D-040). The client reads it to sync the target without another round trip (see [Target sync](target-sync.md#commands-that-sync)).
+The script of a tracked Cargo call appends the state of the remote target folder to standard output after Cargo exits, whatever its exit code (D-011, D-039, D-040). The client reads it to validate target tracking and, for a synced call, to sync the target without another round trip (see [Target sync](target-sync.md#commands-that-sync)). A lightweight call emits the same report without `file` manifest lines, so it does no manifest hashing (D-060).
 
 The report starts with a marker line: an ASCII record separator (byte 0x1e), `cargo-offload target `, 16 random bytes of the client for this command in hexadecimal, and a newline. The random value keeps output of Cargo that copies the fixed text, for example a test of this tool, from looking like a report. The lines after it:
 

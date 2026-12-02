@@ -153,6 +153,9 @@ pub enum ManifestScope {
     /// Every file: the client keeps no index of the worktree yet, or it
     /// discarded one that did not parse.
     All,
+    /// No file: a manifest-free report omits the `file` lines and hashes
+    /// nothing, while it keeps every other part of the report (D-060).
+    None,
 }
 
 /// The `find` action of the listing: `<inode> <size> <mtime> <ctime>
@@ -200,15 +203,22 @@ $1 == "N" { p = $0; sub(/^N [0-9a-f]+ [ *]/, "", p); n[p] = $2; next }
 /// the number of files of the target, not with the calls. The files are
 /// those of the copy, whatever `doc/` does in this call; the client drops
 /// what the copy does not take. A failed step prints fewer lines and does
-/// not fail the report: rsync copies a file without a line.
+/// not fail the report: rsync copies a file without a line. A scope of
+/// [`ManifestScope::None`] prints nothing, so a manifest-free report lists
+/// and hashes no file (D-060).
 pub(crate) fn push_manifest(text: &mut String, scope: ManifestScope) {
+    let all = match scope {
+        ManifestScope::None => return,
+        ManifestScope::Changed => "awk -v all=0",
+        ManifestScope::All => "awk -v all=1",
+    };
     text.push_str("  (\n    cd -- \"$t\" || exit 0\n    LC_ALL=C\n    export LC_ALL\n");
     push_listing(text);
 
     text.push_str(
         "    { sed 's/^/H /' \"$ws/hashes\" 2>/dev/null; sed 's/^/F /' \"$ws/manifest-files\"; } |\n      ",
     );
-    push_scoped_awk(text, scope, "", SELECT_AWK);
+    push_scoped_awk(text, all, "", SELECT_AWK);
     text.push_str(
         " |\n      xargs -r -d '\\n' sha256sum -- 2>/dev/null >\"$ws/manifest-hashes\"\n",
     );
@@ -218,20 +228,17 @@ pub(crate) fn push_manifest(text: &mut String, scope: ManifestScope) {
          { sed 's/^/H /' \"$ws/hashes\" 2>/dev/null; sed 's/^/N /' \"$ws/manifest-hashes\"; \
          sed 's/^/F /' \"$ws/manifest-files\"; } |\n      ",
     );
-    push_scoped_awk(text, scope, " -v cache=\"$ws/hashes.new\"", JOIN_AWK);
+    push_scoped_awk(text, all, " -v cache=\"$ws/hashes.new\"", JOIN_AWK);
     text.push_str(
         "\n    mv -f -- \"$ws/hashes.new\" \"$ws/hashes\"\n    \
          rm -f -- \"$ws/manifest-files\" \"$ws/manifest-hashes\"\n  )\n",
     );
 }
 
-/// `awk` with `program`, the variable `all` of `scope`, the file time `m`
-/// of the oldest call marker, and the variables `vars`.
-fn push_scoped_awk(text: &mut String, scope: ManifestScope, vars: &str, program: &str) {
-    text.push_str(match scope {
-        ManifestScope::Changed => "awk -v all=0",
-        ManifestScope::All => "awk -v all=1",
-    });
+/// `awk` with `program`, the `all` variable of the manifest scope, the
+/// file time `m` of the oldest call marker, and the variables `vars`.
+fn push_scoped_awk(text: &mut String, all: &str, vars: &str, program: &str) {
+    text.push_str(all);
     text.push_str(" -v m=\"$om\"");
     text.push_str(vars);
     text.push(' ');

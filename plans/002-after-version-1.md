@@ -15,7 +15,7 @@ This plan is the backlog after version 1. It collects every follow-up that the c
 - All decisions in [`docs/decisions.md`](../docs/decisions.md) stay binding. An item that changes a recorded decision supersedes or amends its entry first.
 - Every new limit needs the agreement of the user, with a ledger entry.
 - Formats that outlive one binary follow D-055: each carries a version, and a binary replaces data of another version and never migrates it.
-- Every change keeps local Cargo `Fresh` after a remote call. The end-to-end matrix of plan 001 (Slice 14) is the regression check for changes to the sync, the paths, or the environment.
+- Every change keeps local Cargo `Fresh` after a remote call whose target syncs. A lightweight remote-only call deliberately leaves the local target untouched (D-060). The end-to-end matrix of plan 001 (Slice 14), with `--sync-target` where needed, is the regression check for changes to the sync, the paths, or the environment.
 
 ## Non-Goals
 

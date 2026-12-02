@@ -22,7 +22,7 @@ The unit of remote work is the whole workspace (D-002). One command does these s
 2. Send only the objects that the remote host does not have.
 3. Enter the project environment on the remote host.
 4. Run Cargo on the remote host and stream its output.
-5. Sync the remote target state into the local `target/`, as rsync deltas (D-015).
+5. For a command with target sync, copy the remote target state into the local `target/` as rsync deltas (D-015). A remote-only command skips this step by default (D-060).
 6. For `run`, run `cargo run` locally. Local Cargo finds every unit fresh.
 
 Build scripts, proc macros, linking, and tests run on the remote host. The local machine does not intercept rustc.
@@ -46,7 +46,7 @@ Version 1 compiles remotely and continues locally (D-007, D-015).
 
 | Command | Effect |
 |---|---|
-| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host. Streams the output, syncs the target state, and returns the exit code of Cargo unless the target sync fails (exit 74). `test` and `nextest` run the tests on the remote host (D-016). |
+| `cargo offload <cargo subcommand> [args]` | Runs the Cargo subcommand on the remote host and streams its output. `check`, `clippy`, `test`, `nextest`, and `bench` leave the target on the host by default (D-060). `--sync-target` downloads it; `build`, `run`, and `doc` download it by default. Returns the exit code of Cargo unless target finalization fails (exit 74). |
 | `cargo offload run [args] [-- program args]` | Runs `cargo build` on the remote host, syncs the target state, checks that this machine has the ELF interpreter of the program (D-054, see [Plain mode on NixOS clients](environment.md#plain-mode-on-nixos-clients)), and runs `cargo run` locally. |
 | `cargo offload gc [--dry-run]` | Deletes remote workspaces and dev shell profiles that are unused for 30 days (D-014), prunes the remote repositories, and applies the free-space floor (D-048). Prints each deletion and the freed size; `--dry-run` only lists. See [Housekeeping](#housekeeping). |
 | `cargo offload doctor` | Checks this machine, the SSH connection, and the remote host, and prints one line for each check with a mark and a fix hint. See [Doctor](#doctor). |

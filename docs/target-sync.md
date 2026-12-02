@@ -2,7 +2,7 @@
 
 ## Goal
 
-A remote build counts as a local build (D-015). After each remote Cargo command, the local target folder holds the same state as the remote one. Local Cargo, rust-analyzer, and debuggers then continue without a rebuild.
+A remote build counts as a local build when its target syncs (D-015). After a synced remote Cargo command, the local target folder holds the same state as the remote one. Local Cargo, rust-analyzer, and debuggers then continue without a rebuild. Remote-only commands skip the target sync by default, and `--sync-target` requests it (D-060).
 
 The target folder is the one that Cargo names, not a fixed `target/` (D-040): see [Target folder](#target-folder).
 
@@ -90,13 +90,15 @@ Fallback tests on `hetzner` on 2026-11-27:
 
 ## Commands that sync
 
-Every Cargo command syncs the target back after Cargo exits, also when Cargo fails. Partial results of a failed build are valid units.
+Commands that produce artifacts for local use, including `build`, `run`, and `doc`, sync the target back after Cargo exits, also when Cargo fails. Partial results of a failed build are valid units.
 
-`test` and `nextest` run on the remote host (D-016). Their test binaries sync back like all other units, so a local `cargo test` afterwards does not rebuild.
+`check` and its alias `c`, `clippy`, `test` and its alias `t`, `nextest`, and `bench` produce their result on the remote host. They skip the target sync by default (D-060). `--sync-target` before Cargo's first `--` requests the sync. After a lightweight call, the local target stays untouched and a following local Cargo command can rebuild. `test` and `nextest` still run the tests remotely (D-016).
 
-The sync is a second SSH call after the Cargo call:
+Every tracked call creates its call marker, runs `cargo metadata`, settles its units, and emits a target report. A lightweight report omits the file manifest, so it neither hashes nor lists the files for a download. The client validates the report but runs no target rsync and does not advance the last-finished-sync record. A later synced call therefore includes the units of lightweight calls with their original call times.
 
-- After Cargo exits, the script of the Cargo call runs `cargo metadata` and appends a target report to its standard output (see [Target report](transport.md#target-report)). The report names the target folder of Cargo, its profile folders, the units that Cargo wrote in this call, which of them are doc units, and whether the host has rsync.
+The sync of a target is a second SSH call after the Cargo call:
+
+- After Cargo exits, the script appends the target report to its standard output (see [Target report](transport.md#target-report)). The report names the target folder of Cargo, its profile folders, the units that Cargo wrote in this call, which of them are doc units, and whether the host has rsync. Only a report of a synced call includes the file manifest.
 - When the remote target folder has no profile folder, for example after `cargo offload metadata` in a new worktree, the client makes no second call.
 - When the target folder lies outside the worktree, the client makes no second call either (see [Target folder](#target-folder)).
 - A host without rsync gives a clear error. The client does not try rsync then.

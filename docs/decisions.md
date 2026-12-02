@@ -117,6 +117,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Copy selected binaries to `target/offload/`, as the old tool did. Copy them to `.offload/` in the checkout. Copy them to a cache folder outside the checkout.
 - Rationale: User: "Ideally i want to build remotely and continue locally whenever i want to. a seamless well built integration not something bolted on? That was one of the big issues iwth the old approach". The user also rejected a separate folder: "pushing it to a seperate folder is just a workaround and doesnt work well with local tooling".
 - Consequences/constraints: Both sides must give Cargo the same fingerprint inputs: toolchain, flags, environment, output layout, and crate source paths (D-017). The tool never adds `--target` by itself.
+- Amendment (2026-12-02, user): Remote-only commands skip the target sync by default under D-060. `--sync-target` keeps the seamless local continuation for those calls. `build`, `run`, and `doc` keep the original behavior.
 - Owning architecture section: [Target sync](target-sync.md#goal)
 
 **D-016 - `test` and `nextest` run on the remote host**
@@ -125,6 +126,7 @@ This file records the decisions of the user, with the reason and the history of 
 - Alternatives considered: Build remotely and run the tests locally after the sync.
 - Rationale: User: "test should run remotely ideally, yes. same as nextest".
 - Consequences/constraints: The test binaries still sync back, so a later local `cargo test` does not rebuild.
+- Amendment (2026-12-02, user): By default, the test binaries stay on the host under D-060, so a later local `cargo test` can rebuild. `cargo offload test --sync-target` and `cargo offload nextest --sync-target` sync them as before.
 - Owning architecture section: [Commands that sync](target-sync.md#commands-that-sync)
 
 **D-017 - The remote Cargo uses the local crate path**
@@ -369,6 +371,15 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: The values reach the remote host; none of them is secret by Cargo's design. The remote shell script quotes them as all other values. The test run repeats every setup with and without `CI`.
 - Owning architecture section: [Target sync](target-sync.md)
 
+**D-060 - Remote-only commands skip the target sync by default**
+- Status: Accepted
+- Decision: `check` and its alias `c`, `clippy`, `test` and its alias `t`, `nextest`, and `bench` run remotely without downloading the target by default. `--sync-target` before Cargo's first `--` requests the full target sync. `build`, `run`, `doc`, their aliases, and other Cargo commands keep the full sync.
+- Alternatives considered: Keep the full sync by default and add `--no-sync-target`. Sync only the profile of the current command.
+- Rationale: The user values seamless local continuation but not its cost on every call: "sometimes this is overkill and we just dont need to transfer gigabytes of files (because its a big bottleneck)". The user selected lightweight mode by default for remote-only commands, with `--sync-target` for the warm local cache.
+- Consequences/constraints: A lightweight call leaves the local target untouched, so a following local Cargo command can rebuild. It still records remote call markers, target metadata, and unit times, but its report omits the file manifest and the client runs no target rsync. It does not advance the last-finished-sync record. A later synced call therefore includes its units with their original call times. An argument after Cargo's first `--` stays untouched.
+- Amendment (2026-12-02, user): Warm calls keep the existing target sync and sibling-worktree deduplication. Do not pull the remote mbx cache. `mbx cache export` includes the full closure of the selected build, and `mbx cache import` restores only an absent or empty target, so a naive export would add another full download. The user selected `existing_warm_sync` over expanding the plan to an incremental mbx cache transport.
+- Owning architecture section: [Commands that sync](target-sync.md#commands-that-sync)
+
 ## Workflow
 
 **D-037 - Build this project with cargo-offload as well**
@@ -407,6 +418,14 @@ This file records the decisions of the user, with the reason and the history of 
 - Rationale: The global rule D-104 of the user.
 - Consequences/constraints: `cargo nextest run` skips doctests, so `cargo test --doc` runs separately.
 - Owning architecture section: [AGENTS.md, Repo Facts](../AGENTS.md#repo-facts)
+
+**D-061 - Execute the lightweight sync plan on `main`**
+- Status: Accepted
+- Decision: Execute `plans/003-lightweight-target-sync.md` through `agent-orchestration` in the current checkout on `main`. Do not create a plan worktree.
+- Alternatives considered: `manual-review`. A separate plan worktree at `../cargo-offload-wt/lightweight-target-sync`.
+- Rationale: The user selected `agent-orchestration` and then `main` for the checkout.
+- Consequences/constraints: Commit each reviewed slice on `main`. Skip the plan-worktree merge and cleanup. Reinstall the binary after each slice commit under D-037.
+- Owning architecture section: [Execution model](architecture.md#execution-model)
 
 ## Limits
 
